@@ -83,9 +83,12 @@ constexpr uint16_t LCD_VIGNETTE[LCD_VIGNETTE_W] = {
   0x6A40, 0x9B40, 0xC440, 0xED00  // #6B4900 → #ECA100
 };
 constexpr int LCD_RADIUS = 6;
-constexpr int LCD_DIGIT_W = 16;
-constexpr int LCD_DIGIT_H = 26;
-constexpr int LCD_DIGIT_T = 3;
+// Цифры нижнего ЖК: шире и толще, с минимальным зазором между сегментами —
+// на 360 px по кругу мелкая семисегментная цифра читалась плохо.
+constexpr int LCD_DIGIT_W = 20;
+constexpr int LCD_DIGIT_H = 28;
+constexpr int LCD_DIGIT_T = 4;
+constexpr int LCD_DIGIT_GAP = 1;
 
 // Статус ELM выводится сразу под ЖК-окном (дуга RPM проходит по верхней
 // половине, поэтому под окном свободно).
@@ -430,29 +433,34 @@ void update_rpm(int oldRpm, int newRpm) {
 
 // Семисегментная цифра из скруглённых прямоугольников. Битовые маски — классическая
 // раскладка abcdefg: бит0=A (верх), бит1=B (верхний правый), ... бит6=G (середина).
-// draw_seg_mask рисует произвольную маску — она нужна для букв C/V на ЖК-экране.
+// draw_seg_mask рисует произвольную маску; gap задаёт зазор между сегментами.
 uint8_t digitMask(int digit) {
   static const uint8_t seg[10] = {0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F};
   return (digit >= 0 && digit <= 9) ? seg[digit] : 0;
 }
 
-void draw_seg_mask(lgfx::LGFX_Device& d, int x, int y, int w, int h, int t, uint8_t m, uint16_t on, uint16_t off) {
-  int gap = 2;
-  int hh = (h - 3 * t) / 2;
-  int mid = y + h / 2 - t / 2;
+void draw_seg_mask(lgfx::LGFX_Device& d, int x, int y, int w, int h, int t,
+                   uint8_t m, uint16_t on, uint16_t off, int gap,
+                   bool evenGaps = false) {
   auto col = [&](bool en) { return en ? on : off; };
   int r = t / 3;
-  d.fillRoundRect(x + t + gap, y, w - 2 * t - 2 * gap, t, r, col(m & 0x01));                 // A
-  d.fillRoundRect(x + w - t, y + t + gap, t, hh - gap, r, col(m & 0x02));                     // B
-  d.fillRoundRect(x + w - t, mid + t / 2 + gap, t, hh - gap, r, col(m & 0x04));               // C
-  d.fillRoundRect(x + t + gap, y + h - t, w - 2 * t - 2 * gap, t, r, col(m & 0x08));         // D
-  d.fillRoundRect(x, mid + t / 2 + gap, t, hh - gap, r, col(m & 0x10));                       // E
-  d.fillRoundRect(x, y + t + gap, t, hh - gap, r, col(m & 0x20));                             // F
-  d.fillRoundRect(x + t + gap, mid, w - 2 * t - 2 * gap, t, r, col(m & 0x40));               // G
+  int mid = evenGaps ? y + (h - t) / 2 : y + h / 2 - t / 2;
+  int vTop = y + t + gap;
+  int upperH = evenGaps ? mid - vTop - gap : (h - 3 * t) / 2 - gap;
+  int lowerTop = evenGaps ? mid + t + gap : mid + t / 2 + gap;
+  int lowerH = evenGaps ? y + h - t - gap - lowerTop : upperH;
+
+  d.fillRoundRect(x + t + gap, y, w - 2 * t - 2 * gap, t, r, col(m & 0x01));             // A
+  d.fillRoundRect(x + w - t, vTop, t, upperH, r, col(m & 0x02));                         // B
+  d.fillRoundRect(x + w - t, lowerTop, t, lowerH, r, col(m & 0x04));                     // C
+  d.fillRoundRect(x + t + gap, y + h - t, w - 2 * t - 2 * gap, t, r, col(m & 0x08));     // D
+  d.fillRoundRect(x, lowerTop, t, lowerH, r, col(m & 0x10));                             // E
+  d.fillRoundRect(x, vTop, t, upperH, r, col(m & 0x20));                                 // F
+  d.fillRoundRect(x + t + gap, mid, w - 2 * t - 2 * gap, t, r, col(m & 0x40));           // G
 }
 
 void draw_seg_digit(lgfx::LGFX_Device& d, int x, int y, int w, int h, int t, int digit, uint16_t on, uint16_t off) {
-  draw_seg_mask(d, x, y, w, h, t, digitMask(digit), on, off);
+  draw_seg_mask(d, x, y, w, h, t, digitMask(digit), on, off, 2);
 }
 
 // Блок скорости. Подпись "km/h" рисуется один раз в draw_static(), поэтому здесь
@@ -549,7 +557,8 @@ void draw_bottom(int coolant_c, float volt, bool connected) {
   const uint16_t on = TFT_BLACK;
   const uint16_t off = LCD_SEG_OFF_COLOR;
   auto seg = [&](int x, int w, int h, int t, uint8_t m) {
-    draw_seg_mask(d, x, y + (LCD_DIGIT_H - h) / 2, w, h, t, m, on, off);
+    draw_seg_mask(d, x, y + (LCD_DIGIT_H - h) / 2, w, h, t, m, on, off,
+                  LCD_DIGIT_GAP, true);
   };
 
   // Температура: градусник, две цифры и «°». Группа сдвинута вправо,
@@ -557,10 +566,10 @@ void draw_bottom(int coolant_c, float volt, bool connected) {
   draw_lcd_temp_icon(d, 100, y + LCD_DIGIT_H - TEMP_ICON_H / 2);
   const int t1 = coolant_c >= 10 ? coolant_c / 10 : -1;
   const int t2 = coolant_c >= 0 ? coolant_c % 10 : -1;
-  seg(114, LCD_DIGIT_W, LCD_DIGIT_H, LCD_DIGIT_T, digitMask(t1));
-  seg(133, LCD_DIGIT_W, LCD_DIGIT_H, LCD_DIGIT_T, digitMask(t2));
-  d.drawCircle(154, y + 3, 3, TFT_BLACK);
-  d.drawFastVLine(166, y + 3, 20, LCD_SEG_OFF_COLOR);
+  seg(112, LCD_DIGIT_W, LCD_DIGIT_H, LCD_DIGIT_T, digitMask(t1));
+  seg(134, LCD_DIGIT_W, LCD_DIGIT_H, LCD_DIGIT_T, digitMask(t2));
+  d.drawCircle(159, y + 3, 3, TFT_BLACK);
+  d.drawFastVLine(168, y + 2, 24, LCD_SEG_OFF_COLOR);
 
   // Напряжение: батарея и три цифры с десятичной точкой. Группа сдвинута вправо.
   // Иконка прижата к нижнему краю цифр: её последний ряд совпадает с нижним
@@ -573,10 +582,10 @@ void draw_bottom(int coolant_c, float volt, bool connected) {
   const int v1 = tenths >= 100 ? tenths / 100 : -1;
   const int v2 = (tenths / 10) % 10;
   const int v3 = tenths % 10;
-  seg(211, LCD_DIGIT_W, LCD_DIGIT_H, LCD_DIGIT_T, digitMask(v1));
+  seg(208, LCD_DIGIT_W, LCD_DIGIT_H, LCD_DIGIT_T, digitMask(v1));
   seg(230, LCD_DIGIT_W, LCD_DIGIT_H, LCD_DIGIT_T, digitMask(v2));
-  d.fillCircle(249, y + LCD_DIGIT_H - 3, 2, TFT_BLACK);
-  seg(252, LCD_DIGIT_W, LCD_DIGIT_H, LCD_DIGIT_T, digitMask(v3));
+  d.fillCircle(252, y + LCD_DIGIT_H - 3, 2, TFT_BLACK);
+  seg(254, LCD_DIGIT_W, LCD_DIGIT_H, LCD_DIGIT_T, digitMask(v3));
 
   // Индикатор ELM: три точки загораются по очереди во время подключения.
   if (connected) {
