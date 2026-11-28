@@ -4,12 +4,15 @@
 #include <Arduino.h>
 
 // Снимок значений из BLE-задачи (или из стартовой анимации).
-// coolant = -1 означает "данных ещё нет" и выводится как "--"; напряжение
+// Отрицательные значения температуры теперь реальные (°C); "нет данных" —
+// отдельное значение COOLANT_NO_DATA, которое выводится как 0 °C. Напряжение
 // при отсутствии данных показывается как 0.0.
+constexpr int COOLANT_NO_DATA = -1000;
+
 struct DashData {
-  int speed_kmh = 0;   // 0..99 км/ч
-  int rpm = 0;         // 0..RPM_MAX
-  int coolant_c = -1;  // °C, отрицательное значение = нет данных
+  int speed_kmh = 0;          // 0..99 км/ч
+  int rpm = 0;                // 0..RPM_MAX
+  int coolant_c = COOLANT_NO_DATA;  // °C, COOLANT_NO_DATA = нет данных
   float volt = 0.0f;   // В, нет данных → 0.0
   bool connected = false;
   // Время ответа OBD: t_ms — середина интервала запрос→ответ, tx/rx — его границы.

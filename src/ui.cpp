@@ -26,8 +26,10 @@
 #include "elm327.h"
 #include "font_euro_digits.h"
 #include "perf.h"
+#include "segment_digits.h"
 #include "settings.h"
 #include "sim.h"
+#include "snowflake_icon.h"
 #include "storage.h"
 #include "temp_icon.h"
 #include "web.h"
@@ -65,13 +67,14 @@ constexpr int SPEED_CLEAR_Y = 118;
 constexpr int SPEED_CLEAR_W = 140;
 constexpr int SPEED_CLEAR_H = 104;  // до y=221; подпись km/h начинается с y=225
 
-// ЖК-блок в стиле Honda Dunk: одно окно 200x50 (4:1), утопленное в чёрную
-// рамку и поднятое выше подписи скорости. Фон — приглушённый желтоватый
-// «old-school LCD», символы — чёрные сегменты; погашенные сегменты чуть темнее.
-constexpr int BOTTOM_X = 80;
-constexpr int BOTTOM_Y = 262;
-constexpr int BOTTOM_W = 200;
-constexpr int BOTTOM_H = 50;
+// ЖК-блок в стиле Honda Dunk: окно 206x56 (на 3 пикселя шире и выше с каждой
+// стороны), утопленное в чёрную рамку и поднятое выше подписи скорости.
+// Фон — приглушённый желтоватый «old-school LCD», символы — чёрные сегменты;
+// погашенные сегменты чуть темнее.
+constexpr int BOTTOM_X = 77;
+constexpr int BOTTOM_Y = 259;
+constexpr int BOTTOM_W = 206;
+constexpr int BOTTOM_H = 56;
 constexpr uint16_t LCD_BG_COLOR = 0xFD80;        // #FFB300, оранжевая подсветка
 constexpr uint16_t LCD_SEG_OFF_COLOR = 0xDCC0;   // #D99A00, погашенные сегменты
 constexpr uint16_t LCD_EDGE_DARK = 0x7AA0;       // #7A5400, тёмная кромка по всему периметру
@@ -83,18 +86,15 @@ constexpr uint16_t LCD_VIGNETTE[LCD_VIGNETTE_W] = {
   0x6A40, 0x9B40, 0xC440, 0xED00  // #6B4900 → #ECA100
 };
 constexpr int LCD_RADIUS = 6;
-// Цифры нижнего ЖК: шире и толще, с минимальным зазором между сегментами —
-// на 360 px по кругу мелкая семисегментная цифра читалась плохо.
+// Габарит цифр нижнего блока; сами сегменты заданы масками в
+// tools/segment-digit-mask.txt (получаются 20×28 пикселей).
 constexpr int LCD_DIGIT_W = 20;
 constexpr int LCD_DIGIT_H = 28;
-constexpr int LCD_DIGIT_T = 4;
-constexpr int LCD_DIGIT_GAP = 1;
 
 // Цвета варианта LED: активный сегмент — как у статуса ELM, погашенный —
 // такой же тёмно-серый, как у цифр скорости.
 constexpr uint16_t LED_SEG_ON_COLOR = TFT_ORANGE;
 constexpr uint16_t LED_SEG_OFF_COLOR = 0x1082;
-constexpr uint16_t LED_NO_DATA_COLOR = 0xC618;
 
 // Красная зона иконки батареи зафиксирована на 11 В, как в README.
 constexpr float LED_BATT_RED_V = 11.0f;
@@ -105,7 +105,7 @@ constexpr int STATUS_CLEAR_X = 110;
 constexpr int STATUS_CLEAR_Y = 328;
 constexpr int STATUS_CLEAR_W = 140;
 constexpr int STATUS_CLEAR_H = 18;
-constexpr int STATUS_Y = 336;  // середина между нижним краем ЖК (312) и краем экрана (360)
+constexpr int STATUS_Y = 336;  // между нижним краем ЖК (315) и краем экрана (360)
 
 // Полноэкранный back-буфер. PSRAM разгружает внутреннюю ОЗУ от кадра ~252 КБ;
 // pushSprite() — единственная прямая запись в панель за кадр.
@@ -537,8 +537,32 @@ void draw_icon_mask(lgfx::LGFX_Device& d, int x, int y, int w, int h,
   }
 }
 
+// Цифры нижнего блока тоже рисуются из редактируемых текстовых масок:
+// один '#' = один пиксель. Сначала выводим погашенную основу (все сегменты),
+// затем поверх — горящие сегменты выбранной цифры.
+void draw_digit_mask(lgfx::LGFX_Device& d, int x, int y, int w,
+                     const char* const* rows, uint16_t color) {
+  for (int row = 0; row < SEG_DIGIT_H; ++row) {
+    const char* bits = rows[row];
+    int run = -1;
+    for (int col = 0; col <= w; ++col) {
+      const bool ink = col < w && bits[col] == '#';
+      if (ink && run < 0) run = col;
+      if (!ink && run >= 0) {
+        d.drawFastHLine(x + run, y + row, col - run, color);
+        run = -1;
+      }
+    }
+  }
+}
+
 void draw_temp_icon(lgfx::LGFX_Device& d, int x, int y, uint16_t color) {
   draw_icon_mask(d, x, y, TEMP_ICON_W, TEMP_ICON_H, TEMP_ICON_ROWS, color);
+}
+
+// Отрицательная температура обозначается снежинкой вместо градусника.
+void draw_snowflake_icon(lgfx::LGFX_Device& d, int x, int y, uint16_t color) {
+  draw_icon_mask(d, x, y, SNOWFLAKE_ICON_W, SNOWFLAKE_ICON_H, SNOWFLAKE_ICON_ROWS, color);
 }
 
 void draw_batt_icon(lgfx::LGFX_Device& d, int x, int y, uint16_t color) {
@@ -551,36 +575,66 @@ void draw_batt_icon(lgfx::LGFX_Device& d, int x, int y, uint16_t color) {
 void draw_bottom_content(lgfx::LGFX_Device& d, int coolant_c, float volt,
                          uint16_t segOn, uint16_t segOff,
                          uint16_t tempIconColor, uint16_t voltIconColor,
-                         uint16_t degreeColor, uint16_t dotColor) {
-  const int y = BOTTOM_Y + 10;
-  auto seg = [&](int x, uint8_t mask) {
-    draw_seg_mask(d, x, y, LCD_DIGIT_W, LCD_DIGIT_H, LCD_DIGIT_T, mask,
-                  segOn, segOff, LCD_DIGIT_GAP, true);
+                         uint16_t dotColor) {
+  // Содержимое осталось на прежних абсолютных координатах: рамка выросла
+  // на 3 px во все стороны, поэтому верхний отступ стал 10 + 3 = 13.
+  const int y = BOTTOM_Y + 13;
+  // Маска каждой цифры хранится в tools/segment-digit-mask.txt и правится вручную,
+  // как маски иконок. Размер разряда — 20×28; -1 гасит разряд.
+  auto seg = [&](int x, int digit) {
+    draw_digit_mask(d, x, y, SEG_DIGIT_W, SEG_DIGIT_BASE_ROWS, segOff);
+    const int idx = digit >= 0 && digit <= 9 ? digit : SEG_DIGIT_BLANK;
+    draw_digit_mask(d, x, y, SEG_DIGIT_W, SEG_DIGIT_ROWS[idx], segOn);
   };
 
-  // Температура: градусник, две цифры и «°». Буква C убрана.
-  draw_temp_icon(d, 100, y + LCD_DIGIT_H - TEMP_ICON_H / 2, tempIconColor);
-  const int t1 = coolant_c >= 10 ? coolant_c / 10 : -1;
-  const int t2 = coolant_c >= 0 ? coolant_c % 10 : -1;
-  seg(112, digitMask(t1));
-  seg(134, digitMask(t2));
-  d.drawCircle(159, y + 3, 3, degreeColor);
-  d.drawFastVLine(168, y + 2, 24, segOff);
+  // Иконку сдвинули влево, чтобы перед двухразрядным числом поместился третий
+  // разряд «1» — тот же семисегментный символ, что и у остальных цифр.
+  // Отрицательную температуру показывает снежинка, цифры — абсолютное значение.
+  const int shownCoolant = coolant_c <= COOLANT_NO_DATA ? 0 : coolant_c;
+  const bool negative = shownCoolant < 0;
+  // Максимум 199 °C, минимум −99 °C (старший разряд занят иконкой-снежинкой).
+  const int absC = constrain(negative ? -shownCoolant : shownCoolant, 0,
+                             negative ? 99 : 199);
+  if (negative) {
+    draw_snowflake_icon(d, 94, y + LCD_DIGIT_H - SNOWFLAKE_ICON_H / 2, tempIconColor);
+  } else {
+    draw_temp_icon(d, 94, y + LCD_DIGIT_H - TEMP_ICON_H / 2, tempIconColor);
+  }
+  // Третий разряд всегда виден: два правых вертикальных сегмента DIGIT 1.
+  // В неактивном состоянии они тусклые, для 100…199 °C загораются поверх.
+  // x=94 даёт шаг 24 px до десятков — такой же, как у остальных разрядов.
+  draw_digit_mask(d, 94, y, SEG_DIGIT_W, SEG_DIGIT_ROWS[1], segOff);
+  if (!negative && absC >= 100) {
+    draw_digit_mask(d, 94, y, SEG_DIGIT_W, SEG_DIGIT_ROWS[1], segOn);
+  }
+  // Две младшие цифры: для 123 это «2» и «3», старшая единица рисуется выше.
+  const int t1 = absC >= 10 ? (absC / 10) % 10 : -1;
+  const int t2 = absC % 10;
+  seg(118, t1);
+  seg(142, t2);
+  // Знак «°» — цвет активных цифр, а не цвет иконки температуры.
+  d.drawCircle(167, y + 3, 3, segOn);
+  // Разделитель по центру между температурой и напряжением.
+  d.drawFastVLine(179, y + 2, 24, segOff);
 
   // Напряжение: батарея, три цифры с десятичной точкой. Иконка прижата к
   // нижнему краю цифр: её последний ряд совпадает с нижним сегментом.
-  draw_batt_icon(d, 192, y + LCD_DIGIT_H - BATTERY_ICON_H / 2, voltIconColor);
+  draw_batt_icon(d, 198, y + LCD_DIGIT_H - BATTERY_ICON_H / 2, voltIconColor);
   // Напряжение показываем всегда: при отсутствии данных (volt <= 0.1, NaN,
   // отрицательное значение) выводим 0.0, а не погашенные разряды.
   const float shownVolt = isfinite(volt) && volt > 0.0f ? volt : 0.0f;
-  const int tenths = constrain((int)lroundf(shownVolt * 10.0f), 0, 999);
-  const int v1 = tenths >= 100 ? tenths / 100 : -1;
+  const int tenths = constrain((int)lroundf(shownVolt * 10.0f), 0, 199);
+  // Старший разряд — только «1», как у температуры: два правых вертикальных
+  // сегмента всегда тусклые и загораются для 10.0…19.9 В.
+  draw_digit_mask(d, 200, y, SEG_DIGIT_W, SEG_DIGIT_ROWS[1], segOff);
+  if (tenths >= 100) {
+    draw_digit_mask(d, 200, y, SEG_DIGIT_W, SEG_DIGIT_ROWS[1], segOn);
+  }
   const int v2 = (tenths / 10) % 10;
   const int v3 = tenths % 10;
-  seg(208, digitMask(v1));
-  seg(230, digitMask(v2));
-  d.fillCircle(252, y + LCD_DIGIT_H - 3, 2, dotColor);
-  seg(254, digitMask(v3));
+  seg(224, v2);
+  d.fillCircle(246, y + LCD_DIGIT_H - 1, 1, dotColor);
+  seg(248, v3);
 }
 
 // Индикатор ELM под нижним блоком — одинаковый у LCD и LED вариантов.
@@ -601,9 +655,10 @@ void draw_elm_status(bool connected) {
 // Цвета иконок в LED-варианте — по тем же порогам, что были в самом первом
 // варианте нижней полосы (см. README). Нет данных — светло-серый.
 uint16_t temp_status_color(int coolant_c) {
-  if (coolant_c < 0) return LED_NO_DATA_COLOR;
-  if (coolant_c < gSettings.coolantLow) return TFT_CYAN;
-  if (coolant_c <= gSettings.coolantHigh) return TFT_GREEN;
+  // Нет данных = 0 °C, то есть ниже порога «холодно»: иконка голубая.
+  const int shownCoolant = coolant_c <= COOLANT_NO_DATA ? 0 : coolant_c;
+  if (shownCoolant < gSettings.coolantLow) return TFT_CYAN;
+  if (shownCoolant <= gSettings.coolantHigh) return TFT_GREEN;
   return TFT_RED;
 }
 
@@ -625,7 +680,7 @@ void draw_bottom_lcd(int coolant_c, float volt, bool connected) {
   addDirtyRect(STATUS_CLEAR_X, STATUS_CLEAR_Y, STATUS_CLEAR_W, STATUS_CLEAR_H);
 
   draw_bottom_content(d, coolant_c, volt, TFT_BLACK, LCD_SEG_OFF_COLOR,
-                      TFT_BLACK, TFT_BLACK, TFT_BLACK, TFT_BLACK);
+                      TFT_BLACK, TFT_BLACK, TFT_BLACK);
   draw_elm_status(connected);
 }
 
@@ -641,7 +696,7 @@ void draw_bottom_led(int coolant_c, float volt, bool connected) {
   const uint16_t tColor = temp_status_color(coolant_c);
   const uint16_t vColor = volt_status_color(volt);
   draw_bottom_content(d, coolant_c, volt, LED_SEG_ON_COLOR, LED_SEG_OFF_COLOR,
-                      tColor, vColor, tColor, LED_SEG_ON_COLOR);
+                      tColor, vColor, LED_SEG_ON_COLOR);
   draw_elm_status(connected);
 }
 
@@ -675,7 +730,7 @@ void draw_static() {
   // остальные — обычным сравнением с sentinel-значениями.
   drawn.rpm = -999;
   drawn.speed_kmh = -999;
-  drawn.coolant_c = -999;
+  drawn.coolant_c = COOLANT_NO_DATA;
   drawn.volt = -999;
   drawn.connected = !cur.connected;
   drawn_dot_phase = -1;
@@ -1160,7 +1215,7 @@ void switchScreen(Screen next) {
   static_drawn = false;
   drawn.rpm = -999;
   drawn.speed_kmh = -999;
-  drawn.coolant_c = -999;
+  drawn.coolant_c = COOLANT_NO_DATA;
   drawn.volt = -999;
   drawn.connected = !cur.connected;
   drawn_dot_phase = -1;
@@ -1208,7 +1263,7 @@ void ui_init() {
   drawn = {};
   drawn.speed_kmh = -999;
   drawn.rpm = -999;
-  drawn.coolant_c = -999;
+  drawn.coolant_c = COOLANT_NO_DATA;
   drawn.volt = -999;
   drawn.connected = !cur.connected;
   static_drawn = false;
@@ -1345,7 +1400,7 @@ void ui_loop() {
     static_drawn = false;
     drawn.rpm = -999;
     drawn.speed_kmh = -999;
-    drawn.coolant_c = -999;
+    drawn.coolant_c = COOLANT_NO_DATA;
     drawn.volt = -999;
     drawn.connected = !cur.connected;
     drawn_dot_phase = -1;

@@ -80,7 +80,7 @@ bool setField(const char* tok) {
   } else if (strcmp(key, "spd") == 0 || strcmp(key, "speed") == 0) {
     simData.speed_kmh = clampInt(atoi(val), 0, 99);
   } else if (strcmp(key, "coolant") == 0 || strcmp(key, "temp") == 0) {
-    simData.coolant_c = clampInt(atoi(val), -1, 199);
+    simData.coolant_c = clampInt(atoi(val), -40, 199);
   } else if (strcmp(key, "volt") == 0) {
     simData.volt = clampFloat((float)atof(val), 0.0f, 20.0f);
   } else {
@@ -159,7 +159,7 @@ bool sim_handle_line(const char* line) {
     }
     simData.rpm = clampInt(atoi(tok[1]), 0, RPM_MAX);
     simData.speed_kmh = clampInt(atoi(tok[2]), 0, 99);
-    simData.coolant_c = clampInt(atoi(tok[3]), -1, 199);
+    simData.coolant_c = clampInt(atoi(tok[3]), -40, 199);
     simData.volt = clampFloat((float)atof(tok[4]), 0.0f, 20.0f);
     active = true;
     publish();
