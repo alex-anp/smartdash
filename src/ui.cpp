@@ -19,6 +19,7 @@
 #include <freertos/FreeRTOS.h>
 #include <esp_heap_caps.h>
 
+#include "battery_icon.h"
 #include "config.h"
 #include "display.h"
 #include "dragrace.h"
@@ -28,6 +29,7 @@
 #include "settings.h"
 #include "sim.h"
 #include "storage.h"
+#include "temp_icon.h"
 #include "web.h"
 
 namespace {
@@ -498,23 +500,43 @@ void draw_lcd_frame(lgfx::LGFX_Device& d) {
   d.drawRoundRect(ix, iy, iw, ih, ir, LCD_EDGE_DARK);
 }
 
-// Иконки на ЖК-экране — те же градусник и батарея, но чёрным контуром.
+// Иконки на ЖК-экране рисуем из редактируемых текстовых масок:
+// один '#' = один пиксель экрана, без масштабирования.
 void draw_lcd_temp_icon(lgfx::LGFX_Device& d, int x, int y) {
-  d.drawRoundRect(x - 4, y - 15, 8, 21, 3, TFT_BLACK);
-  d.drawCircle(x, y + 10, 6, TFT_BLACK);
-  d.fillCircle(x, y + 10, 3, TFT_BLACK);
-  d.fillRect(x - 1, y + 2, 2, 10, TFT_BLACK);
+  const int x0 = x - TEMP_ICON_W / 2;
+  const int y0 = y - TEMP_ICON_H / 2;
+  for (int row = 0; row < TEMP_ICON_H; ++row) {
+    const char* bits = TEMP_ICON_ROWS[row];
+    int run = -1;
+    for (int col = 0; col <= TEMP_ICON_W; ++col) {
+      const bool ink = col < TEMP_ICON_W && bits[col] == '#';
+      if (ink && run < 0) run = col;
+      if (!ink && run >= 0) {
+        d.drawFastHLine(x0 + run, y0 + row, col - run, TFT_BLACK);
+        run = -1;
+      }
+    }
+  }
 }
 
 void draw_lcd_batt_icon(lgfx::LGFX_Device& d, int x, int y) {
-  d.drawRect(x - 13, y - 8, 25, 16, TFT_BLACK);
-  d.fillRect(x + 12, y - 3, 3, 6, TFT_BLACK);
-  d.drawFastHLine(x - 9, y, 6, TFT_BLACK);         // минус
-  d.drawFastVLine(x + 1, y - 4, 8, TFT_BLACK);     // плюс
-  d.drawFastHLine(x - 3, y, 8, TFT_BLACK);
+  const int x0 = x - BATTERY_ICON_W / 2;
+  const int y0 = y - BATTERY_ICON_H / 2;
+  for (int row = 0; row < BATTERY_ICON_H; ++row) {
+    const char* bits = BATTERY_ICON_ROWS[row];
+    int run = -1;
+    for (int col = 0; col <= BATTERY_ICON_W; ++col) {
+      const bool ink = col < BATTERY_ICON_W && bits[col] == '#';
+      if (ink && run < 0) run = col;
+      if (!ink && run >= 0) {
+        d.drawFastHLine(x0 + run, y0 + row, col - run, TFT_BLACK);
+        run = -1;
+      }
+    }
+  }
 }
 
-// Нижний ЖК-блок: температура слева (°C), напряжение справа (V), всё — чёрными
+// Нижний ЖК-блок: температура слева, напряжение справа, всё — чёрными
 // сегментами на желтоватом фоне. Status ELM остаётся под окном на чёрном фоне.
 void draw_bottom(int coolant_c, float volt, bool connected) {
   auto& d = g();
@@ -530,28 +552,31 @@ void draw_bottom(int coolant_c, float volt, bool connected) {
     draw_seg_mask(d, x, y + (LCD_DIGIT_H - h) / 2, w, h, t, m, on, off);
   };
 
-  // Температура: градусник, две цифры, маленькое «°» и семисегментная «C».
-  draw_lcd_temp_icon(d, 90, y + LCD_DIGIT_H / 2);
+  // Температура: градусник, две цифры и «°». Группа сдвинута вправо,
+  // буква C убрана — как на настоящих ЖК-индикаторах.
+  draw_lcd_temp_icon(d, 100, y + LCD_DIGIT_H - TEMP_ICON_H / 2);
   const int t1 = coolant_c >= 10 ? coolant_c / 10 : -1;
   const int t2 = coolant_c >= 0 ? coolant_c % 10 : -1;
-  seg(104, LCD_DIGIT_W, LCD_DIGIT_H, LCD_DIGIT_T, digitMask(t1));
-  seg(123, LCD_DIGIT_W, LCD_DIGIT_H, LCD_DIGIT_T, digitMask(t2));
-  d.drawCircle(144, y + 3, 3, TFT_BLACK);
-  seg(149, 10, 14, 3, 0x39);  // C: A, D, E, F
+  seg(114, LCD_DIGIT_W, LCD_DIGIT_H, LCD_DIGIT_T, digitMask(t1));
+  seg(133, LCD_DIGIT_W, LCD_DIGIT_H, LCD_DIGIT_T, digitMask(t2));
+  d.drawCircle(154, y + 3, 3, TFT_BLACK);
   d.drawFastVLine(166, y + 3, 20, LCD_SEG_OFF_COLOR);
 
-  // Напряжение: батарея, три цифры с десятичной точкой и «V» (сегменты B..F).
-  draw_lcd_batt_icon(d, 183, y + LCD_DIGIT_H / 2);
-  const bool haveVolt = volt > 0.1f;
-  const int tenths = haveVolt ? (int)lroundf(volt * 10.0f) : -1;
+  // Напряжение: батарея и три цифры с десятичной точкой. Группа сдвинута вправо.
+  // Иконка прижата к нижнему краю цифр: её последний ряд совпадает с нижним
+  // сегментом напряжения.
+  draw_lcd_batt_icon(d, 192, y + LCD_DIGIT_H - BATTERY_ICON_H / 2);
+  // Напряжение показываем всегда: при отсутствии данных (volt <= 0.1, NaN,
+  // отрицательное значение) выводим 0.0, а не погашенные разряды.
+  const float shownVolt = isfinite(volt) && volt > 0.0f ? volt : 0.0f;
+  const int tenths = constrain((int)lroundf(shownVolt * 10.0f), 0, 999);
   const int v1 = tenths >= 100 ? tenths / 100 : -1;
-  const int v2 = tenths >= 10 ? (tenths / 10) % 10 : -1;
-  const int v3 = tenths >= 0 ? tenths % 10 : -1;
-  seg(202, LCD_DIGIT_W, LCD_DIGIT_H, LCD_DIGIT_T, digitMask(v1));
-  seg(221, LCD_DIGIT_W, LCD_DIGIT_H, LCD_DIGIT_T, digitMask(v2));
-  d.fillCircle(240, y + LCD_DIGIT_H - 3, 2, TFT_BLACK);
-  seg(243, LCD_DIGIT_W, LCD_DIGIT_H, LCD_DIGIT_T, digitMask(v3));
-  seg(263, 10, 14, 3, 0x3E);  // V: B, C, D, E, F
+  const int v2 = (tenths / 10) % 10;
+  const int v3 = tenths % 10;
+  seg(211, LCD_DIGIT_W, LCD_DIGIT_H, LCD_DIGIT_T, digitMask(v1));
+  seg(230, LCD_DIGIT_W, LCD_DIGIT_H, LCD_DIGIT_T, digitMask(v2));
+  d.fillCircle(249, y + LCD_DIGIT_H - 3, 2, TFT_BLACK);
+  seg(252, LCD_DIGIT_W, LCD_DIGIT_H, LCD_DIGIT_T, digitMask(v3));
 
   // Индикатор ELM: три точки загораются по очереди во время подключения.
   if (connected) {
