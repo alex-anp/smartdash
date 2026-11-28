@@ -72,6 +72,17 @@
 // 5 с вместо 2 с реже дёргают LittleFS; редкие erase заметнее на >=5 с.
 #define PERF_REPORT_MS 5000
 
+// Вариант блока температуры/напряжения на главном Dash:
+//   0 — LCD: оранжевая подсветка, чёрные сегменты (текущий вариант);
+//   1 — LED: чёрный фон, оранжевые активные сегменты, серые неактивные.
+// Переопределяется через -DSMARTDASH_BOTTOM_STYLE=1 в build_flags.
+#ifndef SMARTDASH_BOTTOM_STYLE
+#define SMARTDASH_BOTTOM_STYLE 0
+#endif
+#if SMARTDASH_BOTTOM_STYLE != 0 && SMARTDASH_BOTTOM_STYLE != 1
+#error "SMARTDASH_BOTTOM_STYLE must be 0 (LCD) or 1 (LED)"
+#endif
+
 // Геометрия UI
 #define SCREEN_CENTER_X (SCREEN_WIDTH / 2)
 #define SCREEN_CENTER_Y (SCREEN_HEIGHT / 2)

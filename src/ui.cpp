@@ -90,6 +90,15 @@ constexpr int LCD_DIGIT_H = 28;
 constexpr int LCD_DIGIT_T = 4;
 constexpr int LCD_DIGIT_GAP = 1;
 
+// Цвета варианта LED: активный сегмент — как у статуса ELM, погашенный —
+// такой же тёмно-серый, как у цифр скорости.
+constexpr uint16_t LED_SEG_ON_COLOR = TFT_ORANGE;
+constexpr uint16_t LED_SEG_OFF_COLOR = 0x1082;
+constexpr uint16_t LED_NO_DATA_COLOR = 0xC618;
+
+// Красная зона иконки батареи зафиксирована на 11 В, как в README.
+constexpr float LED_BATT_RED_V = 11.0f;
+
 // Статус ELM выводится сразу под ЖК-окном (дуга RPM проходит по верхней
 // половине, поэтому под окном свободно).
 constexpr int STATUS_CLEAR_X = 110;
@@ -508,73 +517,59 @@ void draw_lcd_frame(lgfx::LGFX_Device& d) {
   d.drawRoundRect(ix, iy, iw, ih, ir, LCD_EDGE_DARK);
 }
 
-// Иконки на ЖК-экране рисуем из редактируемых текстовых масок:
-// один '#' = один пиксель экрана, без масштабирования.
-void draw_lcd_temp_icon(lgfx::LGFX_Device& d, int x, int y) {
-  const int x0 = x - TEMP_ICON_W / 2;
-  const int y0 = y - TEMP_ICON_H / 2;
-  for (int row = 0; row < TEMP_ICON_H; ++row) {
-    const char* bits = TEMP_ICON_ROWS[row];
+// Иконки нижнего блока рисуем из редактируемых текстовых масок:
+// один '#' = один пиксель экрана, без масштабирования. Цвет задаёт вариант.
+void draw_icon_mask(lgfx::LGFX_Device& d, int x, int y, int w, int h,
+                    const char* const* rows, uint16_t color) {
+  const int x0 = x - w / 2;
+  const int y0 = y - h / 2;
+  for (int row = 0; row < h; ++row) {
+    const char* bits = rows[row];
     int run = -1;
-    for (int col = 0; col <= TEMP_ICON_W; ++col) {
-      const bool ink = col < TEMP_ICON_W && bits[col] == '#';
+    for (int col = 0; col <= w; ++col) {
+      const bool ink = col < w && bits[col] == '#';
       if (ink && run < 0) run = col;
       if (!ink && run >= 0) {
-        d.drawFastHLine(x0 + run, y0 + row, col - run, TFT_BLACK);
+        d.drawFastHLine(x0 + run, y0 + row, col - run, color);
         run = -1;
       }
     }
   }
 }
 
-void draw_lcd_batt_icon(lgfx::LGFX_Device& d, int x, int y) {
-  const int x0 = x - BATTERY_ICON_W / 2;
-  const int y0 = y - BATTERY_ICON_H / 2;
-  for (int row = 0; row < BATTERY_ICON_H; ++row) {
-    const char* bits = BATTERY_ICON_ROWS[row];
-    int run = -1;
-    for (int col = 0; col <= BATTERY_ICON_W; ++col) {
-      const bool ink = col < BATTERY_ICON_W && bits[col] == '#';
-      if (ink && run < 0) run = col;
-      if (!ink && run >= 0) {
-        d.drawFastHLine(x0 + run, y0 + row, col - run, TFT_BLACK);
-        run = -1;
-      }
-    }
-  }
+void draw_temp_icon(lgfx::LGFX_Device& d, int x, int y, uint16_t color) {
+  draw_icon_mask(d, x, y, TEMP_ICON_W, TEMP_ICON_H, TEMP_ICON_ROWS, color);
 }
 
-// Нижний ЖК-блок: температура слева, напряжение справа, всё — чёрными
-// сегментами на желтоватом фоне. Status ELM остаётся под окном на чёрном фоне.
-void draw_bottom(int coolant_c, float volt, bool connected) {
-  auto& d = g();
-  draw_lcd_frame(d);
-  addDirtyRect(BOTTOM_X, BOTTOM_Y, BOTTOM_W, BOTTOM_H);
-  d.fillRect(STATUS_CLEAR_X, STATUS_CLEAR_Y, STATUS_CLEAR_W, STATUS_CLEAR_H, TFT_BLACK);
-  addDirtyRect(STATUS_CLEAR_X, STATUS_CLEAR_Y, STATUS_CLEAR_W, STATUS_CLEAR_H);
+void draw_batt_icon(lgfx::LGFX_Device& d, int x, int y, uint16_t color) {
+  draw_icon_mask(d, x, y, BATTERY_ICON_W, BATTERY_ICON_H, BATTERY_ICON_ROWS, color);
+}
 
+// Общий вывод значений: геометрия иконок/цифр одинакова у обоих вариантов,
+// отличаются только цвета. Позиции не выносятся в константы намеренно — это
+// уже подобранная под круглый экран компоновка.
+void draw_bottom_content(lgfx::LGFX_Device& d, int coolant_c, float volt,
+                         uint16_t segOn, uint16_t segOff,
+                         uint16_t tempIconColor, uint16_t voltIconColor,
+                         uint16_t degreeColor, uint16_t dotColor) {
   const int y = BOTTOM_Y + 10;
-  const uint16_t on = TFT_BLACK;
-  const uint16_t off = LCD_SEG_OFF_COLOR;
-  auto seg = [&](int x, int w, int h, int t, uint8_t m) {
-    draw_seg_mask(d, x, y + (LCD_DIGIT_H - h) / 2, w, h, t, m, on, off,
-                  LCD_DIGIT_GAP, true);
+  auto seg = [&](int x, uint8_t mask) {
+    draw_seg_mask(d, x, y, LCD_DIGIT_W, LCD_DIGIT_H, LCD_DIGIT_T, mask,
+                  segOn, segOff, LCD_DIGIT_GAP, true);
   };
 
-  // Температура: градусник, две цифры и «°». Группа сдвинута вправо,
-  // буква C убрана — как на настоящих ЖК-индикаторах.
-  draw_lcd_temp_icon(d, 100, y + LCD_DIGIT_H - TEMP_ICON_H / 2);
+  // Температура: градусник, две цифры и «°». Буква C убрана.
+  draw_temp_icon(d, 100, y + LCD_DIGIT_H - TEMP_ICON_H / 2, tempIconColor);
   const int t1 = coolant_c >= 10 ? coolant_c / 10 : -1;
   const int t2 = coolant_c >= 0 ? coolant_c % 10 : -1;
-  seg(112, LCD_DIGIT_W, LCD_DIGIT_H, LCD_DIGIT_T, digitMask(t1));
-  seg(134, LCD_DIGIT_W, LCD_DIGIT_H, LCD_DIGIT_T, digitMask(t2));
-  d.drawCircle(159, y + 3, 3, TFT_BLACK);
-  d.drawFastVLine(168, y + 2, 24, LCD_SEG_OFF_COLOR);
+  seg(112, digitMask(t1));
+  seg(134, digitMask(t2));
+  d.drawCircle(159, y + 3, 3, degreeColor);
+  d.drawFastVLine(168, y + 2, 24, segOff);
 
-  // Напряжение: батарея и три цифры с десятичной точкой. Группа сдвинута вправо.
-  // Иконка прижата к нижнему краю цифр: её последний ряд совпадает с нижним
-  // сегментом напряжения.
-  draw_lcd_batt_icon(d, 192, y + LCD_DIGIT_H - BATTERY_ICON_H / 2);
+  // Напряжение: батарея, три цифры с десятичной точкой. Иконка прижата к
+  // нижнему краю цифр: её последний ряд совпадает с нижним сегментом.
+  draw_batt_icon(d, 192, y + LCD_DIGIT_H - BATTERY_ICON_H / 2, voltIconColor);
   // Напряжение показываем всегда: при отсутствии данных (volt <= 0.1, NaN,
   // отрицательное значение) выводим 0.0, а не погашенные разряды.
   const float shownVolt = isfinite(volt) && volt > 0.0f ? volt : 0.0f;
@@ -582,12 +577,15 @@ void draw_bottom(int coolant_c, float volt, bool connected) {
   const int v1 = tenths >= 100 ? tenths / 100 : -1;
   const int v2 = (tenths / 10) % 10;
   const int v3 = tenths % 10;
-  seg(208, LCD_DIGIT_W, LCD_DIGIT_H, LCD_DIGIT_T, digitMask(v1));
-  seg(230, LCD_DIGIT_W, LCD_DIGIT_H, LCD_DIGIT_T, digitMask(v2));
-  d.fillCircle(252, y + LCD_DIGIT_H - 3, 2, TFT_BLACK);
-  seg(254, LCD_DIGIT_W, LCD_DIGIT_H, LCD_DIGIT_T, digitMask(v3));
+  seg(208, digitMask(v1));
+  seg(230, digitMask(v2));
+  d.fillCircle(252, y + LCD_DIGIT_H - 3, 2, dotColor);
+  seg(254, digitMask(v3));
+}
 
-  // Индикатор ELM: три точки загораются по очереди во время подключения.
+// Индикатор ELM под нижним блоком — одинаковый у LCD и LED вариантов.
+void draw_elm_status(bool connected) {
+  auto& d = g();
   if (connected) {
     d.setTextDatum(middle_center);
     d.setTextColor(TFT_GREEN, TFT_BLACK);
@@ -598,6 +596,62 @@ void draw_bottom(int coolant_c, float volt, bool connected) {
     d.drawString("ELM", SCREEN_CENTER_X - 12, STATUS_Y, 2);
     draw_status_dots(d, SCREEN_CENTER_X + 18, STATUS_Y, TFT_ORANGE, 0x4208, dot_phase);
   }
+}
+
+// Цвета иконок в LED-варианте — по тем же порогам, что были в самом первом
+// варианте нижней полосы (см. README). Нет данных — светло-серый.
+uint16_t temp_status_color(int coolant_c) {
+  if (coolant_c < 0) return LED_NO_DATA_COLOR;
+  if (coolant_c < gSettings.coolantLow) return TFT_CYAN;
+  if (coolant_c <= gSettings.coolantHigh) return TFT_GREEN;
+  return TFT_RED;
+}
+
+uint16_t volt_status_color(float volt) {
+  // Нет данных = 0.0 В, то есть ниже 11 В: батарея должна быть красной.
+  const float shownVolt = isfinite(volt) && volt > 0.0f ? volt : 0.0f;
+  if (shownVolt < LED_BATT_RED_V) return TFT_RED;
+  if (shownVolt < gSettings.voltMid) return TFT_ORANGE;
+  if (shownVolt <= gSettings.voltHigh) return TFT_GREEN;
+  return TFT_RED;
+}
+
+// Вариант 0 (по умолчанию): LCD — чёрные сегменты на оранжевой подсветке.
+void draw_bottom_lcd(int coolant_c, float volt, bool connected) {
+  auto& d = g();
+  draw_lcd_frame(d);
+  addDirtyRect(BOTTOM_X, BOTTOM_Y, BOTTOM_W, BOTTOM_H);
+  d.fillRect(STATUS_CLEAR_X, STATUS_CLEAR_Y, STATUS_CLEAR_W, STATUS_CLEAR_H, TFT_BLACK);
+  addDirtyRect(STATUS_CLEAR_X, STATUS_CLEAR_Y, STATUS_CLEAR_W, STATUS_CLEAR_H);
+
+  draw_bottom_content(d, coolant_c, volt, TFT_BLACK, LCD_SEG_OFF_COLOR,
+                      TFT_BLACK, TFT_BLACK, TFT_BLACK, TFT_BLACK);
+  draw_elm_status(connected);
+}
+
+// Вариант 1: LED — оранжевые активные сегменты на чёрном фоне, неактивные
+// сегменты светло-серые. Иконки меняют цвет по порогам из README.
+void draw_bottom_led(int coolant_c, float volt, bool connected) {
+  auto& d = g();
+  d.fillRect(BOTTOM_X, BOTTOM_Y, BOTTOM_W, BOTTOM_H, TFT_BLACK);
+  addDirtyRect(BOTTOM_X, BOTTOM_Y, BOTTOM_W, BOTTOM_H);
+  d.fillRect(STATUS_CLEAR_X, STATUS_CLEAR_Y, STATUS_CLEAR_W, STATUS_CLEAR_H, TFT_BLACK);
+  addDirtyRect(STATUS_CLEAR_X, STATUS_CLEAR_Y, STATUS_CLEAR_W, STATUS_CLEAR_H);
+
+  const uint16_t tColor = temp_status_color(coolant_c);
+  const uint16_t vColor = volt_status_color(volt);
+  draw_bottom_content(d, coolant_c, volt, LED_SEG_ON_COLOR, LED_SEG_OFF_COLOR,
+                      tColor, vColor, tColor, LED_SEG_ON_COLOR);
+  draw_elm_status(connected);
+}
+
+// Выбор варианта на этапе сборки: -DSMARTDASH_BOTTOM_STYLE=0/1.
+void draw_bottom(int coolant_c, float volt, bool connected) {
+#if SMARTDASH_BOTTOM_STYLE == 1
+  draw_bottom_led(coolant_c, volt, connected);
+#else
+  draw_bottom_lcd(coolant_c, volt, connected);
+#endif
 }
 
 // Однократный фон: чёрная заливка, тонкая внешняя окружность, не закрашенная дуга
