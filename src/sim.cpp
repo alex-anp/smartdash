@@ -127,6 +127,10 @@ bool sim_handle_line(const char* line) {
   if (n == 2 && lowerEq(tok[1], "off")) {
     active = false;
     pending = false;
+    // Без ELM после выключения симуляции новых снимков нет, и UI продолжал бы
+    // показывать последний тестовый кадр. Подсовываем чистый снимок «нет данных».
+    DashData noData;
+    ui_set_data(noData);
     Serial.println("SIM off");
     return true;
   }
