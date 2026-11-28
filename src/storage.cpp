@@ -403,6 +403,97 @@ size_t storage_drag_read(size_t index, char* buf, size_t len, size_t offset) {
   return n;
 }
 
+bool storage_drag_peak(size_t index, int* maxSpeedKmh, uint32_t* elapsedMs) {
+  if (maxSpeedKmh) *maxSpeedKmh = 0;
+  if (elapsedMs) *elapsedMs = 0;
+  const String name = storage_drag_name(index);
+  if (!name.length()) return false;
+  xSemaphoreTake(dragMutex, portMAX_DELAY);
+  if (dragFile) dragFile.flush();
+  File f = LittleFS.open(dragPath(name).c_str(), "r");
+  if (!f) {
+    xSemaphoreGive(dragMutex);
+    return false;
+  }
+
+  bool haveT0 = false;
+  uint32_t t0 = 0;
+  int maxSpd = -1;
+  uint32_t maxT = 0;
+  bool found = false;
+  char line[160];
+  size_t len = 0;
+  while (f.available()) {
+    int c = f.read();
+    if (c < 0) break;
+    if (c == '\r') continue;
+    if (c != '\n') {
+      if (len + 1 < sizeof(line)) line[len++] = (char)c;
+      continue;
+    }
+    line[len] = '\0';
+    len = 0;
+    if (line[0] == '\0' || line[0] == '#') continue;
+    if (strncmp(line, "t_ms,", 5) == 0) continue;
+
+    // t_ms,tx_ms,rx_ms,rpm,speed_kmh,event,...
+    char* end = nullptr;
+    unsigned long tMs = strtoul(line, &end, 10);
+    if (!end || *end != ',') continue;
+    // skip tx_ms,rx_ms,rpm
+    for (int field = 0; field < 3; field++) {
+      end = strchr(end + 1, ',');
+      if (!end) break;
+    }
+    if (!end) continue;
+    long speed = strtol(end + 1, &end, 10);
+    if (!end || *end != ',') continue;
+    const char* event = end + 1;
+    if (strncmp(event, "RESULT", 6) == 0 || strncmp(event, "ABORT", 5) == 0) continue;
+
+    if (!haveT0) {
+      t0 = (uint32_t)tMs;
+      haveT0 = true;
+    }
+    if ((int)speed > maxSpd) {
+      maxSpd = (int)speed;
+      maxT = (uint32_t)tMs;
+      found = true;
+    }
+  }
+  // Process last line if file doesn't end with newline.
+  if (len > 0) {
+    line[len] = '\0';
+    if (line[0] != '#' && strncmp(line, "t_ms,", 5) != 0) {
+      char* end = nullptr;
+      unsigned long tMs = strtoul(line, &end, 10);
+      if (end && *end == ',') {
+        for (int field = 0; field < 3; field++) {
+          end = strchr(end + 1, ',');
+          if (!end) break;
+        }
+        if (end) {
+          long speed = strtol(end + 1, &end, 10);
+          if (end && *end == ',') {
+            const char* event = end + 1;
+            if (strncmp(event, "RESULT", 6) != 0 && strncmp(event, "ABORT", 5) != 0) {
+              if (!haveT0) { t0 = (uint32_t)tMs; haveT0 = true; }
+              if ((int)speed > maxSpd) { maxSpd = (int)speed; maxT = (uint32_t)tMs; found = true; }
+            }
+          }
+        }
+      }
+    }
+  }
+  f.close();
+  xSemaphoreGive(dragMutex);
+
+  if (!found) return false;
+  if (maxSpeedKmh) *maxSpeedKmh = maxSpd;
+  if (elapsedMs) *elapsedMs = maxT >= t0 ? (maxT - t0) : 0;
+  return true;
+}
+
 void storage_drag_remove(const String& name) {
   if (!dragMutex || !fsReady || !name.length()) return;
   // Имя приходит из веб-формы: не даём выйти за каталог /drag.

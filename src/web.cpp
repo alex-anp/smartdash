@@ -173,8 +173,18 @@ String dragPage(bool cleared, bool deleted) {
     for (size_t i = 0; i < n; i++) {
       const String name = storage_drag_name(i);
       const String idx = String(i);
+      int peakSpeed = 0;
+      uint32_t peakMs = 0;
+      const bool hasPeak = storage_drag_peak(i, &peakSpeed, &peakMs);
       p += "<fieldset><legend>RUN ";
       p += String(i + 1);
+      if (hasPeak) {
+        char peakBuf[48];
+        snprintf(peakBuf, sizeof(peakBuf), " - %d km/h @ %lu.%02lus",
+                 peakSpeed, (unsigned long)(peakMs / 1000),
+                 (unsigned long)((peakMs % 1000) / 10));
+        p += peakBuf;
+      }
       p += "</legend><p>";
       p += htmlEscape(name);
       p += "</p><p class='hint'>";

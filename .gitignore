@@ -9,8 +9,8 @@
 # Vendor board docs/examples (large)
 /JC3636W518EN/
 
-# Reference SD card contents (local only)
-/reference/sdcard/
+# Local reference materials (large, not part of the project)
+/reference/
 
 sessiom.json
 

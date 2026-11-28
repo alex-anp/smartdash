@@ -57,6 +57,9 @@ size_t storage_drag_count();
 String storage_drag_name(size_t index);
 size_t storage_drag_size(size_t index);
 size_t storage_drag_read(size_t index, char* buf, size_t len, size_t offset);
+// Максимальная скорость заезда и время её достижения от первого сэмпла.
+// Возвращает false, если файла нет или в нём нет сэмплов движения.
+bool storage_drag_peak(size_t index, int* maxSpeedKmh, uint32_t* elapsedMs);
 void storage_drag_remove(const String& name);  // удалить один заезд по имени файла
 void storage_drag_clear();
 
