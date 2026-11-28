@@ -40,7 +40,7 @@
 #define TFT_SDA3 14
 
 // Тач I2C (CST816S). Контроллер сидит на порту I2C 0; тач используется для
-// свайпов и выбора адаптера ELM; настройки планируются на экран Settings.
+// свайпов, выбора адаптера ELM и кнопки WEB на экране About.
 #define TOUCH_PIN_NUM_I2C_SCL 8
 #define TOUCH_PIN_NUM_I2C_SDA 7
 #define TOUCH_PIN_NUM_INT     41
@@ -69,7 +69,8 @@
 #define ELM_RECONNECT_INTERVAL 3000
 
 // Период сводки длительностей циклов в журнал (см. src/perf.cpp).
-#define PERF_REPORT_MS 2000
+// 5 с вместо 2 с реже дёргают LittleFS; редкие erase заметнее на >=5 с.
+#define PERF_REPORT_MS 5000
 
 // Геометрия UI
 #define SCREEN_CENTER_X (SCREEN_WIDTH / 2)

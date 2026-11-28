@@ -543,6 +543,13 @@ void handle_settings_post() {
 }  // namespace
 
 void web_init() {
+  // WebServer::handleClient() при отсутствии клиента зовёт delay(1) (~1 мс
+  // простоя на каждый такт loop()). У нас в конце loop() уже есть delay(2),
+  // планировщик и так получает управление, поэтому лишний yield только
+  // удлиняет такт UI. При активном клиенте этот delay не используется —
+  // обработка запросов и передача больших CSV/лога остаются без изменений.
+  server.enableDelay(false);
+
   // Маршруты регистрируются один раз; при выключении AP сервер только stop()/begin().
   server.on("/", []() {
     server.send(200, "text/html; charset=utf-8", rootPage());

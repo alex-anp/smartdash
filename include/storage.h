@@ -19,6 +19,12 @@ String storage_get_last_elm_name();
 void storage_save_last_elm_name(const String &name);
 void storage_clear_last_elm();
 
+// Адаптер, для которого подтверждено, что 010C0D не поддерживается. После
+// отката на раздельные PID он сохраняется, чтобы следующая загрузка не тратила
+// несколько секунд на повторное зондирование multi-PID.
+String storage_get_no_multi_elm();
+void storage_save_no_multi_elm(const String &addr);
+
 // Последний и лучший замер разгона. Формат строки задаёт dragrace.cpp:
 // "target,total_cs,cs0|cs1|...", пустая строка = замеров ещё не было.
 // Лучший результат хранится отдельно для каждой цели (60/80/100).

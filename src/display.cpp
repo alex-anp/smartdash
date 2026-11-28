@@ -107,13 +107,8 @@ void display_init() {
   gfx.init();              // Применяет все настройки панели/шины/подсветки/тача выше
   gfx.setRotation(0);
   gfx.setBrightness(200);  // ~78%: достаточно ярко на улице, но не максимальный белый
+  // Заставки нет: гасим панель, первый кадр дашборда рисуется в первом такте loop().
   gfx.fillScreen(TFT_BLACK);
-  gfx.setTextColor(TFT_GREEN, TFT_BLACK);
-  gfx.setTextDatum(middle_center);
-  gfx.drawString("SmartDash", SCREEN_CENTER_X, SCREEN_CENTER_Y - 20, 4);
-  gfx.setTextColor(TFT_WHITE, TFT_BLACK);
-  gfx.drawString("JC3636W518C", SCREEN_CENTER_X, SCREEN_CENTER_Y + 16, 2);
-  gfx.drawString("Display OK", SCREEN_CENTER_X, SCREEN_CENTER_Y + 40, 2);
 }
 
 // Поворот задаётся из UI-задачи. Вместе с MADCTL панели LovyanGFX сам

@@ -141,14 +141,14 @@ uint32_t last_sweep_ms = 0;
 int sweep_step = 0;
 bool sweep_done = false;
 
-enum class Screen { Dash, ElmConnect, Drag, Settings };
+enum class Screen { Dash, ElmConnect, Drag, About };
 Screen screen = Screen::Dash;
 Screen elmReturnScreen = Screen::Dash;  // куда вернуться при свайпе вниз с ELM
 
-// Навигация разделена по осям и по текущему экрану (экраны ELM/Settings — модальные):
-//   с Dash: вверх — ELM Monitor, вниз — Settings, влево/вправо — Drag;
+// Навигация разделена по осям и по текущему экрану (ELM/About — модальные):
+//   с Dash: вверх — ELM Monitor, вниз — About, влево/вправо — Drag;
 //   с ELM Monitor: вниз — вернуться туда, откуда пришли;
-//   с Settings: вверх — вернуться на Dash;
+//   с About: вверх — Dash;
 //   на Drag вертикальные свайпы игнорируются, чтобы не прервать замер.
 Screen otherMainScreen(Screen s) { return s == Screen::Drag ? Screen::Dash : Screen::Drag; }
 
@@ -186,11 +186,9 @@ struct TouchInput {
 };
 TouchInput touch;
 
-// Экран Settings только показывает значения: редактирование перенесено в веб.
-// web_loop() выставляет флаг, ui_loop() инвалидирует кэши и перерисовывает экран.
-enum class SettingId : uint8_t {
-  RpmMax, Redline, CoolLo, CoolHi, VoltLo, VoltMid, VoltHi, Rotation, Anim, Model, Count
-};
+// Экран About показывает только данные устройства и кнопку WEB; все остальные
+// настройки правятся в веб-форме. web_loop() выставляет флаг, ui_loop()
+// инвалидирует кэши и перерисовывает экран (в частности, новую модель).
 bool settingsRedrawPending = false;
 int appliedRotation = -1;  // уже применённый к панели поворот, градусы
 
@@ -851,91 +849,69 @@ void draw_drag_screen() {
   flush();
 }
 
-// --- Экран настроек -------------------------------------------------------
-// Read-only список: подписи и текущие значения тех же полей, что и в веб-форме.
-// Напряжение хранится в settings.cpp в десятых долях вольта.
+// --- Экран «Об устройстве» -------------------------------------------------
+// Пришёл на смену экрану Settings: значения настроек больше не выводятся,
+// править их можно только в веб-форме. Остались данные с бывшей заставки
+// (название и модель), идентификация платы, дата сборки и кнопка WEB.
 
-const char* settingLabel(SettingId id) {
-  switch (id) {
-    case SettingId::RpmMax:  return "RPM MAX";
-    case SettingId::Redline: return "REDLINE";
-    case SettingId::CoolLo:  return "COOL LOW";
-    case SettingId::CoolHi:  return "COOL HIGH";
-    case SettingId::VoltLo:  return "VOLT LOW";
-    case SettingId::VoltMid: return "VOLT MID";
-    case SettingId::VoltHi:  return "VOLT HIGH";
-    case SettingId::Rotation: return "ROTATION";
-    case SettingId::Anim:    return "BOOT ANIM";
-    case SettingId::Model:   return "MODEL";
-    default:                 return "";
-  }
-}
+// Кнопка WEB: уже и выше прежней широкой полосы; центр — посередине между
+// строкой статуса (y=264) и подсказкой про свайп (y=340). Тап-зона = рисунку.
+constexpr int WEB_BTN_X = 85;
+constexpr int WEB_BTN_Y = 278;
+constexpr int WEB_BTN_W = 190;
+constexpr int WEB_BTN_H = 48;
 
-String settingValue(SettingId id) {
-  switch (id) {
-    case SettingId::RpmMax:  return String(gSettings.rpmMax);
-    case SettingId::Redline: return String(gSettings.rpmRedline);
-    case SettingId::CoolLo:  return String(gSettings.coolantLow) + "C";
-    case SettingId::CoolHi:  return String(gSettings.coolantHigh) + "C";
-    case SettingId::VoltLo:  return String(gSettings.voltLow, 1) + "V";
-    case SettingId::VoltMid: return String(gSettings.voltMid, 1) + "V";
-    case SettingId::VoltHi:  return String(gSettings.voltHigh, 1) + "V";
-    case SettingId::Rotation: return String(gSettings.rotation);
-    case SettingId::Anim:    return gSettings.bootAnim ? String("ON") : String("OFF");
-    case SettingId::Model:   return String(gSettings.model);
-    default:                 return String();
-  }
-}
-
-// Read-only список текущих значений плюс кнопка включения веба. Править поля
-// надо с телефона; радио включается только по тапу и сохраняется в NVS.
-void draw_settings_screen() {
+void draw_about_screen() {
   auto& d = g();
   const bool webOn = web_is_enabled();
   d.fillScreen(TFT_BLACK);
   d.setTextDatum(middle_center);
 
   d.setTextColor(TFT_WHITE, TFT_BLACK);
-  d.drawString("SETTINGS", SCREEN_CENTER_X, 34, 2);
-  d.setTextColor(0x8410, TFT_BLACK);
-  d.drawString(webOn ? web_ap_ssid().c_str() : "WEB DISABLED", SCREEN_CENTER_X, 56, 1);
-  d.drawFastHLine(40, 68, 280, 0x2104);
+  d.drawString("ABOUT", SCREEN_CENTER_X, 34, 2);
+  d.setTextColor(TFT_GREEN, TFT_BLACK);
+  d.drawString("SmartDash", SCREEN_CENTER_X, 68, 2);
+  d.setTextColor(TFT_WHITE, TFT_BLACK);
+  d.drawString(gSettings.model, SCREEN_CENTER_X, 96, 2);
+  d.drawFastHLine(40, 120, 280, 0x2104);
 
-  for (int i = 0; i < (int)SettingId::Count; i++) {
-    SettingId id = (SettingId)i;
-    const int y = 78 + i * 22;
-    d.fillRoundRect(58, y, 244, 20, 4, TFT_BLACK);
-
+  static const char* labels[] = {"BOARD", "DISPLAY", "BUILD"};
+  static const char* values[] = {"JC3636W518C", "360x360 ST77916", __DATE__ " " __TIME__};
+  for (int i = 0; i < 3; i++) {
+    const int y = 144 + i * 32;
     d.setTextDatum(middle_left);
     d.setTextColor(0xC618, TFT_BLACK);
-    d.drawString(settingLabel(id), 68, y + 10, 1);
-
+    d.drawString(labels[i], 58, y, 1);
     d.setTextDatum(middle_right);
     d.setTextColor(TFT_WHITE, TFT_BLACK);
-    // Модель длиннее остальных значений — для неё мелкий шрифт.
-    d.drawString(settingValue(id), 292, y + 10, id == SettingId::Model ? 1 : 2);
+    d.drawString(values[i], 302, y, 1);
   }
 
-  d.drawFastHLine(40, 282, 280, 0x2104);
-  const uint16_t btnBg = webOn ? 0x0420 : 0x4208;
-  d.fillRoundRect(58, 290, 244, 30, 6, btnBg);
+  d.drawFastHLine(40, 244, 280, 0x2104);
   d.setTextDatum(middle_center);
+  d.setTextColor(0x8410, TFT_BLACK);
+  d.drawString(webOn ? web_ap_ssid().c_str() : "WEB DISABLED", SCREEN_CENTER_X, 264, 1);
+
+  // Единственный интерактивный элемент экрана: радио включается только по тапу.
+  const uint16_t btnBg = webOn ? 0x0420 : 0x4208;
+  d.fillRoundRect(WEB_BTN_X, WEB_BTN_Y, WEB_BTN_W, WEB_BTN_H, 8, btnBg);
   d.setTextColor(webOn ? TFT_GREEN : TFT_BLACK, btnBg);
   d.drawString(webOn ? "WEB ON - TAP TO DISABLE" : "WEB OFF - TAP TO ENABLE",
-               SCREEN_CENTER_X, 305, 1);
+               WEB_BTN_X + WEB_BTN_W / 2, WEB_BTN_Y + WEB_BTN_H / 2, 1);
 
   d.setTextColor(0x8410, TFT_BLACK);
   d.drawString("SWIPE UP - BACK", SCREEN_CENTER_X, 340, 1);
   flush();
 }
 
-// Тап-зоны: на ELM — Scan/список, на Settings — только кнопка WEB.
+// Тап-зоны: на ELM — Scan/список, на About — только кнопка WEB.
 // Дашборд и замер тапы игнорируют: навигация свайпом.
 void handle_tap(int32_t x, int32_t y) {
-  if (screen == Screen::Settings) {
-    if (in_rect(x, y, 58, 290, 302, 320)) {
+  if (screen == Screen::About) {
+    if (in_rect(x, y, WEB_BTN_X, WEB_BTN_Y,
+                WEB_BTN_X + WEB_BTN_W, WEB_BTN_Y + WEB_BTN_H)) {
       web_set_enabled(!web_is_enabled());
-      draw_settings_screen();
+      draw_about_screen();
     }
     return;
   }
@@ -975,8 +951,8 @@ void resetDragRun() {
 }
 
 // Опрос CST816S. Свайп >=60 px за 1 с:
-//   вверх с Dash — ELM Monitor, вниз с Dash — Settings;
-//   вниз с ELM Monitor и вверх с Settings — назад на Dash;
+//   вверх с Dash — ELM Monitor, вниз с Dash — About (бывший Settings);
+//   вниз с ELM Monitor — назад, вверх с About — Dash;
 //   влево/вправо — Dash ↔ Drag. С Drag вертикальные свайпы игнорируются.
 // Диагонали — тоже.
 void poll_touch() {
@@ -1006,16 +982,16 @@ void poll_touch() {
         Screen target = screen;
         bool vertical = ady >= 60 && ady > adx * 2;
         bool horizontal = adx >= 60 && adx > ady * 2 &&
-                          screen != Screen::ElmConnect && screen != Screen::Settings;
+                          screen != Screen::ElmConnect && screen != Screen::About;
 
         if (vertical && dy < 0 && screen == Screen::Dash) {
           target = Screen::ElmConnect;
         } else if (vertical && dy > 0 && screen == Screen::Dash) {
-          target = Screen::Settings;
+          target = Screen::About;
+        } else if (vertical && dy < 0 && screen == Screen::About) {
+          target = Screen::Dash;
         } else if (vertical && dy > 0 && screen == Screen::ElmConnect) {
           target = elmReturnScreen;
-        } else if (vertical && dy < 0 && screen == Screen::Settings) {
-          target = Screen::Dash;
         } else if (horizontal) {
           target = otherMainScreen(screen);
         }
@@ -1061,7 +1037,7 @@ void poll_touch() {
   }
 }
 
-// Пин BOOT — резервная кнопка: с модального экрана (ELM/Settings) уходит
+// Пин BOOT — резервная кнопка: с модального экрана (ELM/About) уходит
 // на дашборд, иначе переключает Основной ↔ Замер, как горизонтальный свайп.
 void poll_button() {
   static bool last = true;
@@ -1069,7 +1045,7 @@ void poll_button() {
   if (level && !last && millis() - touch.lastClick > 250) {
     touch.lastClick = millis();
     SD_LOGln("[UI] button press");
-    bool modal = screen == Screen::ElmConnect || screen == Screen::Settings;
+    bool modal = screen == Screen::ElmConnect || screen == Screen::About;
     Screen target = modal ? Screen::Dash : otherMainScreen(screen);
     switchScreen(target);
   }
@@ -1115,8 +1091,8 @@ void switchScreen(Screen next) {
     dragScreenDirty = true;
     lastDragState = drag_state();
     draw_drag_screen();
-  } else if (screen == Screen::Settings) {
-    draw_settings_screen();
+  } else if (screen == Screen::About) {
+    draw_about_screen();
   } else {
     ui_show_dash();
   }
@@ -1128,7 +1104,7 @@ void switchScreen(Screen next) {
 // же ui_show_dash() перерисовала все виджеты, включая видимый ноль скорости.
 void ui_init() {
   pinMode(BTN_PIN, INPUT_PULLUP);
-  apply_rotation();  // заставка и первый кадр уже рисуются в нужной ориентации
+  apply_rotation();  // первый кадр рисуется в нужной ориентации
   if (!canvas_ok) {
     canvas.setPsram(true);
     canvas.setColorDepth(16);
@@ -1194,20 +1170,8 @@ bool ui_get_data(DashData& out) {
   return true;
 }
 
-// Стартовая заставка на 700 мс перед первым кадром дашборда.
-void ui_show_boot() {
-  auto& d = g();
-  d.fillScreen(TFT_BLACK);
-  d.setTextDatum(middle_center);
-  d.setTextColor(TFT_GREEN, TFT_BLACK);
-  d.drawString("SmartDash", SCREEN_CENTER_X, SCREEN_CENTER_Y - 10, 4);
-  d.setTextColor(TFT_WHITE, TFT_BLACK);
-  d.drawString(gSettings.model, SCREEN_CENTER_X, SCREEN_CENTER_Y + 24, 2);
-  flush();
-}
-
 // Простой экран статуса оставлен для совместимости/отладки; обычный сценарий
-// идёт от заставки сразу к дашборду с мигающими точками ELM.
+// идёт сразу к дашборду с мигающими точками ELM.
 void ui_show_search() {
   auto& d = g();
   d.fillScreen(TFT_BLACK);
@@ -1224,9 +1188,9 @@ void ui_show_elm_connect() { switchScreen(Screen::ElmConnect); }
 // Возврат на дашборд с принудительной перерисовкой спрайта.
 void ui_hide_elm_connect() { switchScreen(Screen::Dash); }
 
-// Settings — тот же модальный экран, открывается свайпом вниз с Dash.
-void ui_show_settings() { switchScreen(Screen::Settings); }
-void ui_hide_settings() { switchScreen(Screen::Dash); }
+// About — модальный экран, открывается свайпом вниз с Dash.
+void ui_show_about() { switchScreen(Screen::About); }
+void ui_hide_about() { switchScreen(Screen::Dash); }
 
 // Веб-форма сохранила новые значения. Обработка идёт в ui_loop(), чтобы не
 // рисовать из обработчика HTTP и не гнать полный кадр на каждое поле формы.
@@ -1301,7 +1265,7 @@ void ui_loop() {
     needFullFlush = true;
     // Выключение анимации действует сразу, включение — после перезагрузки.
     if (!gSettings.bootAnim) sweep_done = true;
-    if (screen == Screen::Settings) draw_settings_screen();
+    if (screen == Screen::About) draw_about_screen();  // модель правится в вебе
     else if (screen == Screen::ElmConnect) elm_screen_dirty = true;
     else if (screen == Screen::Drag) dragScreenDirty = true;
   }
@@ -1430,8 +1394,8 @@ void ui_loop() {
       elm_screen_dirty = false;
       draw_elm_screen();
     }
-  } else if (screen == Screen::Settings) {
-    // Заготовка статическая: draw_settings_screen() вызывается только при входе.
+  } else if (screen == Screen::About) {
+    // Статическая: draw_about_screen() вызывается при входе и смене настроек.
   } else {
     ui_show_dash();
   }

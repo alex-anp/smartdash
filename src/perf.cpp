@@ -43,12 +43,12 @@ void report() {
               avgUs(snap[PERF_UI_SETUP]), snap[PERF_UI_SETUP].maxUs,
               avgUs(snap[PERF_UI_INPUT]), snap[PERF_UI_INPUT].maxUs,
               avgUs(snap[PERF_UI_DRAW]), snap[PERF_UI_DRAW].maxUs);
-  storage_log("PERF elm n=%u avg=%u max=%u | web=%u/%u serial=%u/%u log=%u/%u period=%u us",
+  storage_log("PERF elm n=%u avg=%u max=%u | web=%u/%u serial=%u/%u log=%u/%u period=%u/%u us",
               snap[PERF_ELM].count, avgUs(snap[PERF_ELM]), snap[PERF_ELM].maxUs,
               avgUs(snap[PERF_WEB]), snap[PERF_WEB].maxUs,
               avgUs(snap[PERF_SERIAL]), snap[PERF_SERIAL].maxUs,
               avgUs(snap[PERF_LOG]), snap[PERF_LOG].maxUs,
-              snap[PERF_PERIOD].maxUs);
+              avgUs(snap[PERF_PERIOD]), snap[PERF_PERIOD].maxUs);
 }
 
 }  // namespace

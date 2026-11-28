@@ -38,7 +38,7 @@
   multi-PID is unsupported (the adapter answers `7F 01 12` to `010C0D`)
 - [x] Display update: incremental RPM arc and dirty-rectangle sprite pushes instead of full-frame flush
 - [x] One-shot startup sweep, no endless demo
-- [x] Navigation: from Dash swipe up opens ELM Monitor, swipe down opens read-only Settings; swipe down on ELM and swipe up on Settings go back; left/right toggles Dash <-> Drag; vertical swipes ignored on Drag
+- [x] Navigation: from Dash swipe up opens ELM Monitor, swipe down opens About (former read-only Settings); swipe down on ELM and swipe up on About go back; left/right toggles Dash <-> Drag; vertical swipes ignored on Drag
 - [x] ELM Monitor shows scan results while searching/connecting, and connected adapter
   info (name, address, address type, protocol, RSSI, uptime) once AT init is done;
   opening the screen does not start a scan, `Scan` button does
@@ -53,11 +53,12 @@
   (`/drag-delete?n=...&name=...`), and log page at `/log` with text endpoint
   `/elm-log`. Catch-all DNS + probing redirects form a captive portal that opens the root
   page on connect
-- [x] WEB button on the Settings screen starts/stops AP, DNS and HTTP; `web_set_enabled()`
+- [x] WEB button on the About screen starts/stops AP, DNS and HTTP; `web_set_enabled()`
   saves `cfg_web_enabled` and restores it on boot (default off, radio down when off)
 - [x] Values persisted in NVS: RPM max/redline, coolant/voltage thresholds, boot animation
   toggle, model name (defaults in `config.h`, inventory in `docs/SETTINGS.md`).
-  On-device Settings is read-only; web saves call `ui_settings_changed()` to force a full redraw
+  On-device About shows device info and the WEB button only; web saves call
+  `ui_settings_changed()` to force a full redraw
 - [ ] Remaining settings (units, zone colors, Drag/ELM parameters)
 - [x] Test with a real ELM327: connection, AT init and data reception confirmed
 - [x] `010C0D` multi-PID support used with automatic legacy fallback
@@ -110,6 +111,6 @@
   (text at `/elm-log`); `DNSServer` in catch-all mode plus redirects for `/generate_204`,
   `/hotspot-detect.html`, `/connecttest.txt` and `onNotFound` make a captive portal, so a
   phone opens the root page right after joining the AP. The AP is off by default and is
-  toggled by the WEB button on the Settings screen (`cfg_web_enabled`).
+  toggled by the WEB button on the About screen (`cfg_web_enabled`).
   Defaults are in `config.h`, saved values in `cfg_*` NVS keys.
 - UI: navigation gestures and the WEB toggle; config fields are edited from a phone

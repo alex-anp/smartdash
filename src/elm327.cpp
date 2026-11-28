@@ -52,6 +52,7 @@ constexpr uint32_t POLL_GAP_MAX_MS = 120;
 constexpr uint8_t POLL_GOOD_TO_RELAX = 12;  // ~2 с удачных ответов перед уменьшением паузы
 constexpr uint32_t SLOW_POLL_MS = 1000;     // 0105 и ATRV по очереди: каждый раз в 2 с
 constexpr uint8_t MULTI_FAIL_LIMIT = 3;     // Столько ответов без 41 0C — и уходим на раздельные PID
+constexpr uint32_t POLLSTAT_MS = 5000;      // Период строки о реальной скорости опроса OBD
 constexpr uint32_t CONNECT_TIMEOUT_MS = 6000;
 constexpr uint32_t STEADY_MS = 300000;      // 5 мин быстрых повторов после старта/потери связи
 constexpr uint32_t PAUSE_MIN = 2000;        // Быстрый повтор в окне STEADY_MS
@@ -82,6 +83,8 @@ bool requestDirectConnect = false;  // запрос к рабочей задач
 String pendingAddr;                 // Адрес, к которому подключаемся; при успехе сохраняется в NVS
 volatile ElmStatus status = ElmStatus::Idle;
 volatile bool raceMode = false;  // экран замера: опрашиваем только обороты и скорость
+volatile bool profileSwitch = false;  // запрос смены профиля из UI-задачи
+volatile bool profileRace = false;    // новое значение профиля, применяем в elmTask
 
 // Общий снимок, который читает draw_elm_screen() на ядре UI.
 ElmScanEntry found[MAX_FOUND];
@@ -218,6 +221,14 @@ bool slowVoltageNext = false;         // false = следующий медлен
 bool useMultiPid = true;              // 010C0D даёт обороты и скорость за один ответ
 uint8_t multiFails = 0;               // ответы без 41 0C — сигнал к откату на раздельные запросы
 uint8_t pollLogBudget = 0;  // первые несколько ответов опроса пишем в журнал
+uint32_t pollStatAt = 0;    // когда последний раз писали POLLSTAT
+uint32_t statCount = 0;     // сэмплов с прошлого POLLSTAT
+uint32_t statRttSum = 0;
+uint32_t statRttMax = 0;
+uint32_t statSampleSum = 0;
+uint32_t statSampleMax = 0;
+uint32_t statLastSampleAt = 0;
+uint32_t statBad = 0;       // ответов без нужного PID / по таймауту
 
 enum CmdState { CMD_IDLE, CMD_WAIT };
 CmdState cmdState = CMD_IDLE;
@@ -258,6 +269,7 @@ void notePollResult(bool ok) {
     }
   } else {
     pollGoodStreak = 0;
+    statBad++;
     pollGap = min(max(pollGap * 2, (uint32_t)POLL_GAP_STEP_MS), (uint32_t)POLL_GAP_MAX_MS);
   }
   if (pollGap != prev) storage_log("POLL gap=%u", pollGap);
@@ -698,11 +710,14 @@ void startInit() {
   pollGoodStreak = 0;
   lastSlowPoll = millis();
   slowVoltageNext = false;
-  useMultiPid = true;
+  // Если адаптер уже «провалил» 010C0D, не повторяем зондирование при каждой
+  // загрузке: оно стоит несколько секунд адаптивной паузы после старта.
+  useMultiPid = !storage_get_no_multi_elm().equalsIgnoreCase(pendingAddr);
   multiFails = 0;
   cmdState = CMD_IDLE;
   setStatus(ElmStatus::Initializing);
   storage_log("INIT start addr=%s", pendingAddr.c_str());
+  if (!useMultiPid) storage_log("PROFILE legacy (saved) addr=%s", pendingAddr.c_str());
 }
 
 bool respHasError(const String& s) {
@@ -947,6 +962,10 @@ bool handleFastReply(const String& resp, bool fresh) {
       if (++multiFails >= MULTI_FAIL_LIMIT) {
         useMultiPid = false;
         cmdPidStep = 0;
+        // Сразу после отката приоритет у быстрых PID: медленные отложим.
+        lastSlowPoll = millis();
+        slowVoltageNext = false;
+        storage_save_no_multi_elm(pendingAddr);
         storage_log("POLL multi-PID unsupported -> legacy 010C/010D/0105/ATRV");
       }
     } else if (p.hasRpm) {
@@ -1016,6 +1035,20 @@ void handlePoll() {
     }
     // При таймауте '>' нет — это не свежий ответ, середину интервала не используем.
     if (push) pushData(dash, fresh);
+    // Реальный отклик оборотов/скорости: время запрос->ответ и интервал между
+    // сэмплами. PERF меряет только CPU, а здесь видно задержку самого OBD.
+    if (push && fresh && fast && cmdSentAt != 0) {
+      const uint32_t rtt = now - cmdSentAt;
+      statCount++;
+      statRttSum += rtt;
+      if (rtt > statRttMax) statRttMax = rtt;
+      if (statLastSampleAt != 0) {
+        const uint32_t dt = now - statLastSampleAt;
+        statSampleSum += dt;
+        if (dt > statSampleMax) statSampleMax = dt;
+      }
+      statLastSampleAt = now;
+    }
     lastPoll = now;
     return;
   }
@@ -1036,9 +1069,16 @@ void handlePoll() {
       cmd = "010C0D";
     }
   } else {
-    // Адаптер без multi-PID: все четыре значения раздельными запросами.
-    cmd = legacyCmds[cmdPidStep % 4];
-    cmdPidStep++;
+    // Адаптер без multi-PID: обороты/скорость каждый цикл, температуру и
+    // напряжение — по очереди раз в SLOW_POLL_MS, как и в multi-PID-профиле.
+    if (now - lastSlowPoll >= SLOW_POLL_MS) {
+      cmd = legacyCmds[2 + (slowVoltageNext ? 1 : 0)];  // 0105 / ATRV
+      slowVoltageNext = !slowVoltageNext;
+      lastSlowPoll = now;
+    } else {
+      cmd = legacyCmds[cmdPidStep % 2];  // 010C / 010D
+      cmdPidStep++;
+    }
   }
   if (!sendCmdAsync(cmd, 900)) lastPoll = now;  // чтобы не было частого повтора
 }
@@ -1144,8 +1184,28 @@ void elm_connect(const String& addr) {
   requestScanStart = true;
 }
 
+// Применить смену профиля только тогда, когда адаптер не занят предыдущим
+// запросом. Иначе первый CMD уходит на фоне ещё не дочитанного ответа, клон
+// отвечает мусором и адаптивная пауза зря разгоняется до 120 мс.
+void applyRaceMode() {
+  const bool wasPolling = connected && initState == INIT_DONE;
+  raceMode = profileRace;
+  profileSwitch = false;
+  if (wasPolling) {
+    portENTER_CRITICAL(&rxMux);
+    rxBuf = "";
+    rxBuf.reserve(128);
+    portEXIT_CRITICAL(&rxMux);
+    cmdState = CMD_IDLE;
+    cmdPidStep = 0;
+    lastPoll = 0;
+  }
+  storage_log("RACE %s", raceMode ? "on" : "off");
+}
+
 // Такт рабочей задачи, вызываемый elmTask каждые 2 мс. Запросы обрабатываются
-// по приоритету: сканирование -> подключение -> AT-инициализация -> опрос OBD -> пауза переподключения.
+// по приоритету: сканирование -> подключение -> AT-инициализация -> смена
+// профиля -> опрос OBD -> пауза переподключения.
 void elm_loop() {
   if (requestScanStart) {
     requestScanStart = false;
@@ -1194,7 +1254,30 @@ void elm_loop() {
     }
   }
 
+  if (profileSwitch) {
+    if (connected && initState == INIT_DONE && cmdState == CMD_WAIT) {
+      // Дождаться/выбросить ответ предыдущей команды, чтобы не слать новую
+      // поверх ещё занятого адаптера. Таймаут в readCmdResult() ограничен.
+      String ignored;
+      if (!readCmdResult(ignored)) return;
+    }
+    applyRaceMode();
+  }
+
   if (connected) handlePoll();
+
+  if (connected && initState == INIT_DONE && millis() - pollStatAt >= POLLSTAT_MS) {
+    pollStatAt = millis();
+    if (statCount) {
+      storage_log("POLLSTAT n=%u rtt=%u/%u sample=%u/%u bad=%u gap=%u multi=%d",
+                  statCount, statRttSum / statCount, statRttMax,
+                  statSampleSum / statCount, statSampleMax, statBad,
+                  pollGap, useMultiPid ? 1 : 0);
+    }
+    statCount = statRttSum = statRttMax = 0;
+    statSampleSum = statSampleMax = statBad = 0;
+    statLastSampleAt = 0;
+  }
 
   if (needScanRestart && !connected && !connecting && !doConnect && !requestDirectConnect) {
     const uint32_t now = millis();
@@ -1226,19 +1309,14 @@ void elmTask(void*) {
 // «Подключено» означает и поднятое GATT-соединение, и завершённую AT-инициализацию; тогда начинается опрос OBD.
 bool elm_is_connected() { return connected && initState == INIT_DONE; }
 
-// Переход в режим замера и обратно. Сбрасываем автомат команд, чтобы ответ
-// предыдущего запроса не был разобран уже как ответ 010C0D (и наоборот).
+// Переход в режим замера и обратно. Публичная функция только выставляет флаг:
+// сам сброс автомата команд и очистка rxBuf делаются в elmTask, когда
+// предыдущий ответ дочитан. Так первый запрос нового профиля не уходит поверх
+// занятого адаптера и не провоцирует разгон адаптивной паузы.
 void elm_set_race_mode(bool enabled) {
-  if (enabled == raceMode) return;
-  raceMode = enabled;
-  portENTER_CRITICAL(&rxMux);
-  rxBuf = "";
-  rxBuf.reserve(128);
-  portEXIT_CRITICAL(&rxMux);
-  cmdState = CMD_IDLE;
-  cmdPidStep = 0;
-  lastPoll = 0;
-  storage_log("RACE %s", enabled ? "on" : "off");
+  if (profileSwitch ? profileRace == enabled : raceMode == enabled) return;
+  profileRace = enabled;
+  profileSwitch = true;
 }
 
 ElmStatus elm_status() { return status; }
