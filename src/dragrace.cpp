@@ -128,6 +128,11 @@ void drag_feed(uint32_t t_ms, int rpm, int speed_kmh, bool connected) {
     }
   } else if (state == DragState::Running) {
     if (rpm > runPeakRpm) runPeakRpm = rpm;
+    // Максимум скорости и момент его достижения остаются на экране после финиша.
+    if (speed_kmh > result.peak_speed) {
+      result.peak_speed = (uint16_t)speed_kmh;
+      result.peak_cs = t_ms >= launchT ? (t_ms - launchT) / 10 : 0;
+    }
     // За один сэмпл могли проскочить сразу несколько отметок — фиксируем все.
     while (savedSplits < DRAG_MAX_SPLITS) {
       int k = (savedSplits + 1) * DRAG_SPLIT_STEP;

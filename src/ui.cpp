@@ -556,6 +556,61 @@ void draw_digit_mask(lgfx::LGFX_Device& d, int x, int y, int w,
   }
 }
 
+constexpr uint16_t DRAG_SEG_OFF = 0x4208;  // неактивные сегменты, как строки таблицы
+
+// Строка «055 - 05.35» на экране замера тем же процедурным seven-segment
+// рендером, что и скорость на Dash, только мельче: цифра 24×36, сегмент 4 px.
+// Разряды фиксированы: три под скорость, четыре под таймер. Все сегменты
+// неактивного разряда серые; у разряда со значением сегменты цифры белые,
+// остальные остаются серыми. Пока данных нет, серый весь индикатор. В ожидании
+// активен только младший разряд скорости, таймер виден целиком: «0 - 0.00».
+void draw_seg_line(lgfx::LGFX_Device& d, const char* text, int centerX, int y,
+                   uint16_t on, uint16_t off, bool inactive, bool idle) {
+  constexpr int W = 24;
+  constexpr int H = 36;
+  constexpr int T = 4;
+  auto advance = [](char ch) {
+    if (ch >= '0' && ch <= '9') return W + 3;
+    if (ch == '-') return 20;
+    if (ch == '.') return 12;
+    return 10;  // пробел и ':'
+  };
+
+  int total = 0;
+  for (const char* p = text; *p; ++p) total += advance(*p);
+  int x = centerX - total / 2;
+  const int top = y - H / 2;
+  bool inTimer = false;
+  bool speedLeading = true;
+  int speedIdx = 0;
+
+  for (const char* p = text; *p; ++p) {
+    if (*p >= '0' && *p <= '9') {
+      bool dim;
+      if (inTimer) {
+        // Таймер всегда показывает значение целиком, в том числе в ожидании:
+        // "0 - 0.00", а не "0 - 0" или ".00" в начале заезда.
+        dim = false;
+      } else if (idle) {
+        // В ожидании активен только младший разряд скорости.
+        dim = speedIdx != 2;
+      } else {
+        dim = speedLeading && *p == '0';
+        if (!dim) speedLeading = false;
+      }
+      const int digit = (inactive || dim) ? -1 : *p - '0';
+      draw_seg_digit(d, x, top, W, H, T, digit, on, off);
+      ++speedIdx;
+    } else if (*p == '-') {
+      inTimer = true;
+      d.fillRoundRect(x + 4, y - T / 2, W / 2, T, T / 2, inactive ? off : on);
+    } else if (*p == '.') {
+      d.fillCircle(x + T, top + H - T / 2, T / 2, inactive ? off : on);
+    }
+    x += advance(*p);
+  }
+}
+
 void draw_temp_icon(lgfx::LGFX_Device& d, int x, int y, uint16_t color) {
   draw_icon_mask(d, x, y, TEMP_ICON_W, TEMP_ICON_H, TEMP_ICON_ROWS, color);
 }
@@ -927,23 +982,29 @@ void draw_drag_screen() {
 
   uint32_t shown_cs = 0;
   if (st == DragState::Running) shown_cs = drag_elapsed_cs();
-  else if (st == DragState::Finished || st == DragState::Aborted) shown_cs = r.total_cs;
-  // В одной строке и текущая (или достигнутая) скорость, и время: "55 - 5.35".
+  // После финиша оставляем максимум скорости и момент его достижения.
+  else if (st == DragState::Finished || st == DragState::Aborted) shown_cs = r.peak_cs;
+  // В одной строке и текущая (или максимальная) скорость, и время: "055 - 05.35".
+  // Слева всегда три разряда, справа четыре (для замеров >99 с — минуты через ':').
   int shown_speed = cur.speed_kmh;
-  if (st == DragState::Finished) shown_speed = r.target;
+  if (st == DragState::Finished || st == DragState::Aborted) shown_speed = r.peak_speed;
   char tbuf[16];
-  format_cs(shown_cs, tbuf, sizeof(tbuf));
+  if (shown_cs >= 10000) {
+    format_cs(shown_cs, tbuf, sizeof(tbuf));
+  } else {
+    snprintf(tbuf, sizeof(tbuf), "%02u.%02u",
+             (unsigned)(shown_cs / 100), (unsigned)(shown_cs % 100));
+  }
   char lineBuf[32];
-  snprintf(lineBuf, sizeof(lineBuf), "%d - %s", shown_speed, tbuf);
-  // Крупная строка: Font6 с масштабом 0.8 (~50 px) вместо Font4 (~32 px).
-  // Для длинных значений (трёхзначная скорость) падаем обратно на Font4.
-  d.setTextSize(0.8f);
-  const uint8_t bigFont =
-      (d.textWidth(lineBuf, &fonts::Font6) <= SCREEN_WIDTH - 24) ? 6 : 4;
-  if (bigFont == 4) d.setTextSize(1.0f);
-  d.setTextColor(st == DragState::Aborted ? TFT_RED : TFT_WHITE, TFT_BLACK);
-  d.drawString(lineBuf, SCREEN_CENTER_X, 90, bigFont);
-  d.setTextSize(1.0f);
+  snprintf(lineBuf, sizeof(lineBuf), "%03d - %s", shown_speed, tbuf);
+  // Готовый заезд сохраняется на экране даже после sim off/потери ELM.
+  const bool haveResult =
+      (st == DragState::Finished || st == DragState::Aborted) && r.peak_speed > 0;
+  const bool haveData = elm_is_connected() || sim_is_active() || haveResult;
+  const uint16_t off = DRAG_SEG_OFF;
+  const uint16_t on = st == DragState::Aborted ? TFT_RED : TFT_WHITE;
+  const bool idle = st == DragState::Waiting || st == DragState::Armed;
+  draw_seg_line(d, lineBuf, SCREEN_CENTER_X, 90, on, off, !haveData, idle);
 
   // Три равные колонки по 72 px, текст выровнен по центру каждой.
   // Таблица 216 px с полями по 72 px слева и справа — симметрия по центру экрана.
@@ -953,21 +1014,23 @@ void draw_drag_screen() {
   constexpr int COL_SPEED_X = TABLE_LEFT + COL_W / 2;
   constexpr int COL_TIME_X = TABLE_LEFT + COL_W * 3 / 2;
   constexpr int COL_SPLIT_X = TABLE_LEFT + COL_W * 5 / 2;
+  constexpr int TABLE_HEADER_Y = 130;
+  constexpr int TABLE_FIRST_ROW_Y = 150;
 
   d.setTextDatum(middle_center);
   d.setTextColor(0x8410, TFT_BLACK);
-  d.drawString("KM/H", COL_SPEED_X, 122, 1);
-  d.drawString("TIME", COL_TIME_X, 122, 1);
-  d.drawString("SPLIT", COL_SPLIT_X, 122, 1);
-  d.drawFastHLine(TABLE_LEFT, 132, TABLE_WIDTH, 0x2104);
+  d.drawString("KM/H", COL_SPEED_X, TABLE_HEADER_Y, 1);
+  d.drawString("TIME", COL_TIME_X, TABLE_HEADER_Y, 1);
+  d.drawString("SPLIT", COL_SPLIT_X, TABLE_HEADER_Y, 1);
+  d.drawFastHLine(TABLE_LEFT, TABLE_HEADER_Y + 10, TABLE_WIDTH, 0x2104);
 
   for (int i = 0; i < DRAG_MAX_SPLITS; i++) {
     int k = (i + 1) * DRAG_SPLIT_STEP;
-    int y = 142 + i * 17;
+    int y = TABLE_FIRST_ROW_Y + i * 17;
 
     // Следующая недостигнутая отметка подсвечивается, чтобы было видно цель.
     bool next = st == DragState::Running && !r.has[i] && (i == 0 || r.has[i - 1]);
-    uint16_t color = r.has[i] ? (next ? TFT_GREEN : TFT_WHITE) : (next ? TFT_ORANGE : 0x4208);
+    uint16_t color = r.has[i] ? (next ? TFT_GREEN : TFT_WHITE) : (next ? TFT_ORANGE : DRAG_SEG_OFF);
 
     char buf[12];
     snprintf(buf, sizeof(buf), "%d", k);

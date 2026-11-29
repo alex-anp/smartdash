@@ -32,6 +32,8 @@ struct DragResult {
   uint32_t split_cs[DRAG_MAX_SPLITS] = {0};  // время отметки, ss.cc в сотых
   uint32_t delta_cs[DRAG_MAX_SPLITS] = {0};  // прирост относительно прошлой отметки
   uint32_t total_cs = 0;                     // время до целевой скорости
+  uint16_t peak_speed = 0;                   // максимум скорости в заезде
+  uint32_t peak_cs = 0;                      // время достижения максимума
   DragAbort abort = DragAbort::None;
 };
 
