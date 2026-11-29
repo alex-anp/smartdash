@@ -20,11 +20,14 @@
 #include <WiFi.h>
 #include <WebServer.h>
 #include <DNSServer.h>
+#include <esp_random.h>
+#include <math.h>
 #include <stdlib.h>
 
 static WebServer server(80);
 static DNSServer dnsServer;  // AsyncUDP внутри, processNextRequest() не нужен
 static bool webRunning = false;
+static String csrfToken;  // токен мутирующих запросов, меняется при каждом подъёме AP
 static const size_t HTTP_TAIL_BYTES = 32 * 1024;
 
 String web_ap_ssid() {
@@ -57,6 +60,49 @@ String htmlEscape(const String& s) {
     }
   }
   return out;
+}
+
+void ensureCsrfToken() {
+  if (csrfToken.length()) return;
+  char buf[17];
+  snprintf(buf, sizeof(buf), "%08x%08x", (unsigned)esp_random(), (unsigned)esp_random());
+  csrfToken = buf;
+}
+
+String csrfField() {
+  ensureCsrfToken();
+  return "<input type='hidden' name='csrf' value='" + htmlEscape(csrfToken) + "'>";
+}
+
+bool sameSecret(const String& a, const String& b) {
+  if (a.length() != b.length()) return false;
+  uint8_t diff = 0;
+  for (size_t i = 0; i < a.length(); ++i) diff |= (uint8_t)(a[i] ^ b[i]);
+  return diff == 0;
+}
+
+// Все мутации — только POST с токеном из формы, полученной с этой же страницы.
+bool csrfValid() {
+  return server.method() == HTTP_POST && csrfToken.length() && server.hasArg("csrf") &&
+         sameSecret(server.arg("csrf"), csrfToken);
+}
+
+bool boolArg(const char* key) { return server.arg(key) == "1"; }
+
+// toInt() принимает "12abc" как 12 — здесь нужен строгий целочисленный разбор.
+bool strictInt(const String& v, int& out) {
+  if (!v.length()) return false;
+  size_t i = 0;
+  if (v[i] == '+' || v[i] == '-') ++i;
+  if (i >= v.length()) return false;
+  uint64_t n = 0;  // long на ESP32 — 32 бита, поэтому копим в 64-битном
+  for (; i < v.length(); ++i) {
+    if (v[i] < '0' || v[i] > '9') return false;
+    n = n * 10 + (v[i] - '0');
+    if (n > 1000000000ULL) return false;
+  }
+  out = (int)(v[0] == '-' ? -(int64_t)n : (int64_t)n);
+  return true;
 }
 
 String numField(const char* key, const char* label, const String& value,
@@ -100,6 +146,7 @@ String pageHead(const String& title) {
        ".btn.alt{background:#28323c;color:#dce}"
         ".btn.danger{background:#a33;color:#fff}"
         ".row{display:flex;gap:8px}.row>*{flex:1;width:auto;margin:8px 0;padding:10px 4px;font-size:15px}"
+         ".row form{padding:0}"
        "a{color:#7bd}.ok{background:#163;border-radius:6px;padding:8px 10px;margin-bottom:12px}"
        ".hint{color:#888;font-size:13px}"
         "canvas{width:100%;height:260px;display:block;background:#15151b;"
@@ -148,8 +195,10 @@ String logPage(bool cleared) {
   p += "</fieldset>";
   p += "<a class='btn' href='/elm-log'>VIEW TAIL</a>";
   p += "<a class='btn' href='/elm-log?all=1'>VIEW FULL LOG</a>";
-  p += "<a class='btn alt' href='/elm-log?clear=1' "
-       "onclick=\"return confirm('Clear ELM log?')\">CLEAR LOG</a>";
+  p += "<form method='post' action='/elm-log'>" + csrfField() +
+       "<input type='hidden' name='action' value='clear'>"
+       "<button type='submit' class='btn danger' "
+       "onclick=\"return confirm('Clear ELM log?')\">CLEAR LOG</button></form>";
   p += "<a class='btn alt' href='/'>MAIN</a>";
   return p + pageTail();
 }
@@ -175,7 +224,7 @@ String dragPage(bool cleared, bool deleted) {
       const String idx = String(i);
       int peakSpeed = 0;
       uint32_t peakMs = 0;
-      const bool hasPeak = storage_drag_peak(i, &peakSpeed, &peakMs);
+      const bool hasPeak = storage_drag_peak_named(name, &peakSpeed, &peakMs);
       p += "<fieldset><legend>RUN ";
       p += String(i + 1);
       if (hasPeak) {
@@ -188,20 +237,25 @@ String dragPage(bool cleared, bool deleted) {
       p += "</legend><p>";
       p += htmlEscape(name);
       p += "</p><p class='hint'>";
-      p += String(storage_drag_size(i));
+      p += String(storage_drag_size_named(name));
       p += " bytes</p><div class='row'>";
       p += "<a class='btn' href='/drag-view?n=" + idx + "'>VIEW</a>";
       p += "<a class='btn alt' href='/drag-csv?n=" + idx +
            "&amp;dl=1'>DOWNLOAD</a>";
-      p += "<a class='btn danger' href='/drag-delete?n=" + idx + "&amp;name=" +
-           name + "' onclick=\"return confirm('Delete this run?')\">DELETE</a>";
+      p += "<form method='post' action='/drag-delete'>" + csrfField() +
+           "<input type='hidden' name='n' value='" + idx + "'>"
+           "<input type='hidden' name='name' value='" + htmlEscape(name) + "'>"
+           "<button type='submit' class='btn danger' "
+           "onclick=\"return confirm('Delete this run?')\">DELETE</button></form>";
       p += "</div></fieldset>";
     }
   }
 
   p += "<div class='row'>";
-  p += "<a class='btn alt' href='/drag?clear=1' "
-       "onclick=\"return confirm('Clear all drag logs?')\">CLEAR ALL</a>";
+  p += "<form method='post' action='/drag'>" + csrfField() +
+       "<input type='hidden' name='action' value='clear'>"
+       "<button type='submit' class='btn danger' "
+       "onclick=\"return confirm('Clear all drag logs?')\">CLEAR ALL</button></form>";
   p += "<a class='btn alt' href='/'>MAIN</a></div>";
   return p + pageTail();
 }
@@ -445,7 +499,7 @@ String settingsPage(bool saved) {
   String p = pageHead("Settings");
   if (saved) p += "<p class='ok'>Saved.</p>";
 
-  p += "<form method='post' action='/settings'>";
+  p += "<form method='post' action='/settings'>" + csrfField();
   p += "<fieldset><legend>Tachometer</legend>";
   p += numField("rpm_max", "RPM MAX", String(gSettings.rpmMax), "6000", "16000", "1000", "rpm");
   p += numField("rpm_redline", "REDLINE", String(gSettings.rpmRedline), "4000",
@@ -453,14 +507,17 @@ String settingsPage(bool saved) {
   p += "</fieldset>";
 
   p += "<fieldset><legend>Temperature</legend>";
-  p += numField("cool_lo", "COOL LOW", String(gSettings.coolantLow), "40", "130", "5", "C");
-  p += numField("cool_hi", "COOL HIGH", String(gSettings.coolantHigh), "50", "140", "5", "C");
+  p += numField("cool_lo", "COOL LOW", String(gSettings.coolantLow), "40", "100", "5", "C");
+  p += numField("cool_hi", "COOL HIGH", String(gSettings.coolantHigh),
+                String(gSettings.coolantLow + 10), "140", "5", "C");
   p += "</fieldset>";
 
   p += "<fieldset><legend>Voltage</legend>";
   p += numField("volt_lo", "VOLT LOW", String(gSettings.voltLow, 1), "9", "13", "0.5", "V");
-  p += numField("volt_mid", "VOLT MID", String(gSettings.voltMid, 1), "9.5", "14", "0.5", "V");
-  p += numField("volt_hi", "VOLT HIGH", String(gSettings.voltHigh, 1), "10", "18", "0.5", "V");
+  p += numField("volt_mid", "VOLT MID", String(gSettings.voltMid, 1),
+                String(gSettings.voltLow + 0.5f, 1), "14", "0.5", "V");
+  p += numField("volt_hi", "VOLT HIGH", String(gSettings.voltHigh, 1),
+                String(gSettings.voltMid + 0.5f, 1), "18", "0.5", "V");
   p += "</fieldset>";
 
   // Панель ST77916 поддерживает только кратные 90°, остальные значения
@@ -503,25 +560,37 @@ String settingsPage(bool saved) {
 }
 
 void handle_settings_post() {
+  if (!csrfValid()) {
+    server.send(403, "text/plain; charset=utf-8", "Forbidden");
+    return;
+  }
   Settings next = gSettings;
+  bool ok = true;
 
-  auto parseInt = [](const char* key, int& dst) {
+  auto parseInt = [&ok](const char* key, int& dst) {
     if (!server.hasArg(key)) return;
     String v = server.arg(key);
     v.trim();
-    if (!v.length()) return;
-    char* end = nullptr;
-    long n = strtol(v.c_str(), &end, 10);
-    if (*end == '\0') dst = (int)n;
+    int n = 0;
+    if (!strictInt(v, n)) {
+      ok = false;
+      return;
+    }
+    dst = n;
   };
-  auto parseFloat = [](const char* key, float& dst) {
+  auto parseFloat = [&ok](const char* key, float& dst) {
     if (!server.hasArg(key)) return;
     String v = server.arg(key);
     v.trim();
-    if (!v.length()) return;
     char* end = nullptr;
     float f = strtof(v.c_str(), &end);
-    if (*end == '\0') dst = f;
+    // strtof("nan") и "inf" формально разбираются до конца строки, но ломают
+    // lroundf() в settings_normalize(). Ограничиваем и диапазон тоже.
+    if (*end != '\0' || !isfinite(f) || f < -100.0f || f > 100.0f) {
+      ok = false;
+      return;
+    }
+    dst = f;
   };
 
   parseInt("rpm_max", next.rpmMax);
@@ -532,11 +601,19 @@ void handle_settings_post() {
   parseFloat("volt_mid", next.voltMid);
   parseFloat("volt_hi", next.voltHigh);
   parseInt("rotation", next.rotation);
-  if (server.hasArg("boot_anim")) next.bootAnim = server.arg("boot_anim") == "1";
+  if (server.hasArg("boot_anim")) {
+    const String v = server.arg("boot_anim");
+    if (v != "0" && v != "1") ok = false;
+    else next.bootAnim = v == "1";
+  }
   if (server.hasArg("model")) {
     String model = server.arg("model");
     model.trim();
     snprintf(next.model, sizeof(next.model), "%s", model.c_str());
+  }
+  if (!ok) {
+    server.send(400, "text/plain; charset=utf-8", "Bad request");
+    return;
   }
 
   // Нормализация и запись — только здесь, в UI-задаче. elmTask настройки не читает.
@@ -566,42 +643,51 @@ void web_init() {
   });
 
   server.on("/settings", HTTP_GET, []() {
-    server.send(200, "text/html; charset=utf-8", settingsPage(server.hasArg("saved")));
+    server.send(200, "text/html; charset=utf-8", settingsPage(boolArg("saved")));
   });
   server.on("/settings", HTTP_POST, handle_settings_post);
 
   // Журнал — отдельная страница в том же стиле; ?cleared=1 — подтверждение очистки.
   server.on("/log", []() {
-    server.send(200, "text/html; charset=utf-8", logPage(server.hasArg("cleared")));
+    server.send(200, "text/html; charset=utf-8", logPage(boolArg("cleared")));
   });
 
   // Подробные данные заездов: по одному CSV на заезд в /drag.
-  server.on("/drag", []() {
-    if (server.hasArg("clear")) {
-      storage_drag_clear();
-      server.sendHeader("Location", "/drag?cleared=1");
-      server.send(303, "text/plain", "OK");
+  server.on("/drag", HTTP_GET, []() {
+    server.send(200, "text/html; charset=utf-8",
+                dragPage(boolArg("cleared"), boolArg("deleted")));
+  });
+  server.on("/drag", HTTP_POST, []() {
+    if (!csrfValid() || server.arg("action") != "clear") {
+      server.send(403, "text/plain; charset=utf-8", "Forbidden");
       return;
     }
-    server.send(200, "text/html; charset=utf-8",
-                dragPage(server.hasArg("cleared"), server.hasArg("deleted")));
+    storage_drag_clear();
+    server.sendHeader("Location", "/drag?cleared=1");
+    server.send(303, "text/plain", "OK");
   });
 
-  server.on("/drag-view", []() {
-    const int index = server.arg("n").toInt();
-    if (index < 0 || (size_t)index >= storage_drag_count()) {
+  server.on("/drag-view", HTTP_GET, []() {
+    int index = 0;
+    if (!strictInt(server.arg("n"), index) || index < 0 ||
+        (size_t)index >= storage_drag_count()) {
       server.send(404, "text/plain; charset=utf-8", "Drag run not found");
       return;
     }
     server.send(200, "text/html; charset=utf-8", dragViewPage((size_t)index));
   });
 
-  // Удаление одного заезда: name берём из списка и сверяем с индексом, чтобы
-  // не удалить другой файл, если список сдвинулся после открытия страницы.
-  server.on("/drag-delete", []() {
-    const int index = server.arg("n").toInt();
+  // Удаление одного заезда: name сверяем с индексом, чтобы не удалить другой
+  // файл, если список сдвинулся после открытия страницы.
+  server.on("/drag-delete", HTTP_POST, []() {
+    if (!csrfValid()) {
+      server.send(403, "text/plain; charset=utf-8", "Forbidden");
+      return;
+    }
+    int index = 0;
     const String name = server.arg("name");
-    if (index < 0 || (size_t)index >= storage_drag_count() ||
+    if (!strictInt(server.arg("n"), index) || index < 0 ||
+        (size_t)index >= storage_drag_count() ||
         name != storage_drag_name((size_t)index)) {
       server.send(404, "text/plain; charset=utf-8", "Drag run not found");
       return;
@@ -611,26 +697,28 @@ void web_init() {
     server.send(303, "text/plain", "OK");
   });
 
-  server.on("/drag-csv", []() {
-    const int index = server.arg("n").toInt();
-    const size_t count = storage_drag_count();
-    if (index < 0 || (size_t)index >= count) {
+  server.on("/drag-csv", HTTP_GET, []() {
+    int index = 0;
+    if (!strictInt(server.arg("n"), index) || index < 0 ||
+        (size_t)index >= storage_drag_count()) {
       server.send(404, "text/plain; charset=utf-8", "Drag run not found");
       return;
     }
+    // Имя разрешаем один раз и используем для всех чанков: перечисление
+    // каталога на каждый 512-байтовый блок заметно замедляло выгрузку.
     const String name = storage_drag_name((size_t)index);
-    if (server.hasArg("dl")) {
+    if (server.arg("dl") == "1") {
       server.sendHeader("Content-Disposition", "attachment; filename=\"" + name + "\"");
     }
     server.setContentLength(CONTENT_LENGTH_UNKNOWN);
     server.send(200, "text/csv; charset=utf-8", "");
-    const size_t size = storage_drag_size((size_t)index);
+    const size_t size = storage_drag_size_named(name);
     char buf[512];
     size_t pos = 0;
     while (pos < size) {
       size_t want = sizeof(buf);
       if (want > size - pos) want = size - pos;
-      const size_t got = storage_drag_read((size_t)index, buf, want, pos);
+      const size_t got = storage_drag_read_named(name, buf, want, pos);
       if (!got) break;
       server.sendContent(buf, got);
       pos += got;
@@ -639,17 +727,21 @@ void web_init() {
   });
 
   // Журнал подключений сохраняется во флэше и переживает перезагрузку.
-  // ?all=1 — весь файл, ?clear=1 — очистить и вернуться на страницу журнала.
-  server.on("/elm-log", []() {
-    if (server.hasArg("clear")) {
-      storage_clear_log();
-      server.sendHeader("Location", "/log?cleared=1");
-      server.send(303, "text/plain", "OK");
+  // GET ?all=1 — весь файл, POST с токеном — очистка и редирект на /log.
+  server.on("/elm-log", HTTP_POST, []() {
+    if (!csrfValid() || server.arg("action") != "clear") {
+      server.send(403, "text/plain; charset=utf-8", "Forbidden");
       return;
     }
+    storage_clear_log();
+    server.sendHeader("Location", "/log?cleared=1");
+    server.send(303, "text/plain", "OK");
+  });
+  server.on("/elm-log", HTTP_GET, []() {
+    // Ротация во время выгрузки сдвинула бы границы prev/cur и оборвала чанки.
+    storage_hold_log_rotation(true);
     const size_t size = storage_log_size();
-    size_t start = 0;
-    if (!server.hasArg("all") && size > HTTP_TAIL_BYTES) start = size - HTTP_TAIL_BYTES;
+    const size_t start = boolArg("all") ? 0 : storage_log_tail_start(HTTP_TAIL_BYTES);
 
     server.setContentLength(CONTENT_LENGTH_UNKNOWN);
     server.send(200, "text/plain; charset=utf-8", "");
@@ -664,6 +756,7 @@ void web_init() {
       pos += n;
     }
     server.sendContent("");
+    storage_hold_log_rotation(false);
   });
 
   // Проверки «есть ли интернет» у Android/Apple/Windows. На каждый такой запрос
@@ -684,23 +777,39 @@ void web_init() {
 }
 
 void web_set_enabled(bool enabled) {
-  if (enabled != webRunning) {
-    if (enabled) {
-      WiFi.mode(WIFI_AP);
-      WiFi.softAP(web_ap_ssid().c_str(), WIFI_AP_PASS);
+  bool actual = enabled;
+  if (enabled && !webRunning) {
+    WiFi.mode(WIFI_AP);
+    if (!WiFi.softAP(web_ap_ssid().c_str(), WIFI_AP_PASS)) {
+      actual = false;
+    } else {
       // "*" — catch-all: любые домены из проверок интернета резолвятся в IP AP.
       // Обработка пакетов идёт в AsyncUDP сама, web_loop() её не опрашивает.
-      dnsServer.start(53, "*", WiFi.softAPIP());
-      server.begin();
-    } else {
-      server.stop();
-      dnsServer.stop();
-      WiFi.softAPdisconnect(true);  // true — выключить радио, не только сам AP
+      const IPAddress ip = WiFi.softAPIP();
+      if (!dnsServer.start(53, "*", ip)) {
+        actual = false;
+      } else {
+        server.begin();
+        csrfToken = "";
+        ensureCsrfToken();
+      }
     }
-    webRunning = enabled;
+    if (!actual) {
+      dnsServer.stop();
+      WiFi.softAPdisconnect(true);
+      csrfToken = "";
+    }
+  } else if (!enabled && webRunning) {
+    server.stop();
+    dnsServer.stop();
+    WiFi.softAPdisconnect(true);  // true — выключить радио, не только сам AP
+    csrfToken = "";
   }
-  if (gSettings.webEnabled != enabled) {
-    gSettings.webEnabled = enabled;
+
+  webRunning = actual;
+  // В NVS сохраняем реально работающее состояние, а не запрошенное.
+  if (gSettings.webEnabled != actual) {
+    gSettings.webEnabled = actual;
     settings_save();
   }
 }

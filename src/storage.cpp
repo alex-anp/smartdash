@@ -26,6 +26,9 @@ static bool fsReady = false;
 // и превращался в заметный простой основного цикла (см. PERF period).
 static File logFile;
 static bool logFileOpen = false;
+// Во время выгрузки лога запрещаем ротацию: иначе границы prev/cur в storage_read_log()
+// могут внезапно поменяться, и чанки придут уже от других файлов.
+static volatile bool holdLogRotation = false;
 
 static const char* NS = "smartdash";
 static const char* KEY_LAST_ELM = "last_elm";
@@ -61,7 +64,7 @@ static void ensureLogOpen() {
 }
 
 static void rotateLogIfNeeded() {
-  if (!logFileOpen || logFile.size() < LOG_ROTATE_BYTES) return;
+  if (holdLogRotation || !logFileOpen || logFile.size() < LOG_ROTATE_BYTES) return;
   logFile.close();
   logFileOpen = false;
   LittleFS.remove(LOG_PREV_PATH);
@@ -206,7 +209,7 @@ void storage_log(const char* fmt, ...) {
   rotateLogIfNeeded();
   if (logFileOpen) {
     const uint32_t t = millis();
-    char full[192];
+    char full[224];  // line[167] + префикс bN tSSSSSS.mmm + запас
     snprintf(full, sizeof(full), "b%lu t%lu.%03lu %s", (unsigned long)bootCount,
              (unsigned long)(t / 1000), (unsigned long)(t % 1000), line);
     logFile.println(full);
@@ -269,6 +272,34 @@ size_t storage_read_log(char* buf, size_t len, size_t offset) {
   }
   xSemaphoreGive(logMutex);
   return n;
+}
+
+void storage_hold_log_rotation(bool hold) {
+  if (!logMutex) return;
+  xSemaphoreTake(logMutex, portMAX_DELAY);
+  holdLogRotation = hold;
+  xSemaphoreGive(logMutex);
+}
+
+// Начало хвоста журнала, сдвинутое назад до границы строки. Иначе первая
+// строка выгрузки начинается с середины и выглядит мусором.
+size_t storage_log_tail_start(size_t tailBytes) {
+  const size_t size = storage_log_size();
+  if (!size || !tailBytes || size <= tailBytes) return 0;
+  const size_t start = size - tailBytes;
+  char buf[256];
+  size_t pos = start;
+  while (pos > 0) {
+    const size_t len = pos > sizeof(buf) ? sizeof(buf) : pos;
+    const size_t from = pos - len;
+    const size_t n = storage_read_log(buf, len, from);
+    if (!n) break;
+    for (size_t i = n; i > 0; --i) {
+      if (buf[i - 1] == '\n') return from + i;
+    }
+    pos = from;
+  }
+  return start;  // одна очень длинная строка без переводов — отдаём как есть
 }
 
 void storage_clear_log() {
@@ -380,8 +411,7 @@ String storage_drag_name(size_t index) {
   return name;
 }
 
-size_t storage_drag_size(size_t index) {
-  const String name = storage_drag_name(index);
+size_t storage_drag_size_named(const String& name) {
   if (!name.length()) return 0;
   File f = LittleFS.open(dragPath(name).c_str(), "r");
   if (!f) return 0;
@@ -390,8 +420,11 @@ size_t storage_drag_size(size_t index) {
   return n;
 }
 
-size_t storage_drag_read(size_t index, char* buf, size_t len, size_t offset) {
-  const String name = storage_drag_name(index);
+size_t storage_drag_size(size_t index) {
+  return storage_drag_size_named(storage_drag_name(index));
+}
+
+size_t storage_drag_read_named(const String& name, char* buf, size_t len, size_t offset) {
   if (!name.length() || !buf || !len) return 0;
   xSemaphoreTake(dragMutex, portMAX_DELAY);
   if (dragFile) dragFile.flush();  // незавершённый заезд тоже читаем полностью
@@ -403,10 +436,40 @@ size_t storage_drag_read(size_t index, char* buf, size_t len, size_t offset) {
   return n;
 }
 
-bool storage_drag_peak(size_t index, int* maxSpeedKmh, uint32_t* elapsedMs) {
+size_t storage_drag_read(size_t index, char* buf, size_t len, size_t offset) {
+  return storage_drag_read_named(storage_drag_name(index), buf, len, offset);
+}
+
+// Разбор одной строки CSV; вызывается и для последней строки без перевода.
+static void parseDragPeakLine(const char* line, bool& haveT0, uint32_t& t0,
+                              int& maxSpd, uint32_t& maxT, bool& found) {
+  if (!line[0] || line[0] == '#' || strncmp(line, "t_ms,", 5) == 0) return;
+  // t_ms,tx_ms,rx_ms,rpm,speed_kmh,event,...
+  char* end = nullptr;
+  unsigned long tMs = strtoul(line, &end, 10);
+  if (!end || *end != ',') return;
+  for (int field = 0; field < 3; field++) {
+    end = strchr(end + 1, ',');
+    if (!end) return;
+  }
+  long speed = strtol(end + 1, &end, 10);
+  if (!end || *end != ',') return;
+  const char* event = end + 1;
+  if (strncmp(event, "RESULT", 6) == 0 || strncmp(event, "ABORT", 5) == 0) return;
+  if (!haveT0) {
+    t0 = (uint32_t)tMs;
+    haveT0 = true;
+  }
+  if ((int)speed > maxSpd) {
+    maxSpd = (int)speed;
+    maxT = (uint32_t)tMs;
+    found = true;
+  }
+}
+
+bool storage_drag_peak_named(const String& name, int* maxSpeedKmh, uint32_t* elapsedMs) {
   if (maxSpeedKmh) *maxSpeedKmh = 0;
   if (elapsedMs) *elapsedMs = 0;
-  const String name = storage_drag_name(index);
   if (!name.length()) return false;
   xSemaphoreTake(dragMutex, portMAX_DELAY);
   if (dragFile) dragFile.flush();
@@ -433,57 +496,12 @@ bool storage_drag_peak(size_t index, int* maxSpeedKmh, uint32_t* elapsedMs) {
     }
     line[len] = '\0';
     len = 0;
-    if (line[0] == '\0' || line[0] == '#') continue;
-    if (strncmp(line, "t_ms,", 5) == 0) continue;
-
-    // t_ms,tx_ms,rx_ms,rpm,speed_kmh,event,...
-    char* end = nullptr;
-    unsigned long tMs = strtoul(line, &end, 10);
-    if (!end || *end != ',') continue;
-    // skip tx_ms,rx_ms,rpm
-    for (int field = 0; field < 3; field++) {
-      end = strchr(end + 1, ',');
-      if (!end) break;
-    }
-    if (!end) continue;
-    long speed = strtol(end + 1, &end, 10);
-    if (!end || *end != ',') continue;
-    const char* event = end + 1;
-    if (strncmp(event, "RESULT", 6) == 0 || strncmp(event, "ABORT", 5) == 0) continue;
-
-    if (!haveT0) {
-      t0 = (uint32_t)tMs;
-      haveT0 = true;
-    }
-    if ((int)speed > maxSpd) {
-      maxSpd = (int)speed;
-      maxT = (uint32_t)tMs;
-      found = true;
-    }
+    parseDragPeakLine(line, haveT0, t0, maxSpd, maxT, found);
   }
-  // Process last line if file doesn't end with newline.
+  // Последняя строка может не заканчиваться переводом строки.
   if (len > 0) {
     line[len] = '\0';
-    if (line[0] != '#' && strncmp(line, "t_ms,", 5) != 0) {
-      char* end = nullptr;
-      unsigned long tMs = strtoul(line, &end, 10);
-      if (end && *end == ',') {
-        for (int field = 0; field < 3; field++) {
-          end = strchr(end + 1, ',');
-          if (!end) break;
-        }
-        if (end) {
-          long speed = strtol(end + 1, &end, 10);
-          if (end && *end == ',') {
-            const char* event = end + 1;
-            if (strncmp(event, "RESULT", 6) != 0 && strncmp(event, "ABORT", 5) != 0) {
-              if (!haveT0) { t0 = (uint32_t)tMs; haveT0 = true; }
-              if ((int)speed > maxSpd) { maxSpd = (int)speed; maxT = (uint32_t)tMs; found = true; }
-            }
-          }
-        }
-      }
-    }
+    parseDragPeakLine(line, haveT0, t0, maxSpd, maxT, found);
   }
   f.close();
   xSemaphoreGive(dragMutex);
@@ -492,6 +510,10 @@ bool storage_drag_peak(size_t index, int* maxSpeedKmh, uint32_t* elapsedMs) {
   if (maxSpeedKmh) *maxSpeedKmh = maxSpd;
   if (elapsedMs) *elapsedMs = maxT >= t0 ? (maxT - t0) : 0;
   return true;
+}
+
+bool storage_drag_peak(size_t index, int* maxSpeedKmh, uint32_t* elapsedMs) {
+  return storage_drag_peak_named(storage_drag_name(index), maxSpeedKmh, elapsedMs);
 }
 
 void storage_drag_remove(const String& name) {
@@ -530,31 +552,14 @@ void storage_drag_clear() {
 }
 
 void storage_dump_log_serial(bool all) {
+  storage_hold_log_rotation(true);
   const size_t size = storage_log_size();
   if (!size) {
+    storage_hold_log_rotation(false);
     Serial.println("ELM log: empty or LittleFS unavailable");
     return;
   }
-  size_t start = 0;
-  if (!all && size > SERIAL_TAIL_BYTES) {
-    start = size - SERIAL_TAIL_BYTES;
-    char probe[256];
-    size_t pos = start;
-    bool aligned = false;
-    while (pos < size) {
-      size_t n = storage_read_log(probe, sizeof(probe), pos);
-      if (!n) break;
-      for (size_t i = 0; i < n; i++) {
-        if (probe[i] == '\n') {
-          start = pos + i + 1;  // начать со следующей полной строки
-          aligned = true;
-          break;
-        }
-      }
-      if (aligned) break;
-      pos += n;
-    }
-  }
+  const size_t start = all ? 0 : storage_log_tail_start(SERIAL_TAIL_BYTES);
 
   Serial.printf("\n=== ELM connection log (%s), %u bytes ===\n", all ? "all" : "tail",
                 (unsigned int)(size - start));
@@ -570,6 +575,7 @@ void storage_dump_log_serial(bool all) {
   }
   Serial.println("\n=== end of log ===");
   Serial.println("Commands: log - tail, log all - full, clear - reset, sim - test data, help - hint");
+  storage_hold_log_rotation(false);
 }
 
 // Неблокирующий разбор команд из USB Serial: verb [arg].

@@ -173,6 +173,7 @@ void switchScreen(Screen next);  // определено ниже, после dr
 uint32_t lastDragDraw = 0;
 bool dragScreenDirty = true;
 DragState lastDragState = DragState::Disabled;
+bool dragSampleSeen = false;  // был ли хотя бы один сэмпл именно на экране Drag
 
 // Три точки «поиска» сменяются каждые 260 мс. Та же фаза используется для точек
 // в заголовке ELM Monitor; drawn_dot_phase нужен для частичной перерисовки.
@@ -891,7 +892,7 @@ void draw_elm_screen() {
         d.fillRoundRect(40, y0, 280, 28, 5, bg);
 
         char name[24];
-        snprintf(name, sizeof(name), "%s", e.name);
+        snprintf(name, sizeof(name), "%.18s", e.name);
         d.setTextDatum(middle_left);
         d.setTextColor(TFT_WHITE, bg);
         d.drawString(name, 50, y0 + 9, 2);
@@ -986,7 +987,8 @@ void draw_drag_screen() {
   else if (st == DragState::Finished || st == DragState::Aborted) shown_cs = r.peak_cs;
   // В одной строке и текущая (или максимальная) скорость, и время: "055 - 05.35".
   // Слева всегда три разряда, справа четыре (для замеров >99 с — минуты через ':').
-  int shown_speed = cur.speed_kmh;
+  // До первого сэмпла на Drag не показываем последнее значение с Dash как живое.
+  int shown_speed = dragSampleSeen ? cur.speed_kmh : 0;
   if (st == DragState::Finished || st == DragState::Aborted) shown_speed = r.peak_speed;
   char tbuf[16];
   if (shown_cs >= 10000) {
@@ -1000,7 +1002,7 @@ void draw_drag_screen() {
   // Готовый заезд сохраняется на экране даже после sim off/потери ELM.
   const bool haveResult =
       (st == DragState::Finished || st == DragState::Aborted) && r.peak_speed > 0;
-  const bool haveData = elm_is_connected() || sim_is_active() || haveResult;
+  const bool haveData = dragSampleSeen || haveResult;
   const uint16_t off = DRAG_SEG_OFF;
   const uint16_t on = st == DragState::Aborted ? TFT_RED : TFT_WHITE;
   const bool idle = st == DragState::Waiting || st == DragState::Armed;
@@ -1149,6 +1151,7 @@ void handle_tap(int32_t x, int32_t y) {
 void resetDragRun() {
   storage_drag_reset();
   drag_begin();
+  dragSampleSeen = false;
   elm_set_race_mode(elm_is_connected());
   lastDragState = drag_state();
   dragScreenDirty = true;
@@ -1267,11 +1270,18 @@ void switchScreen(Screen next) {
   screen = next;
 
   if (prev == Screen::Drag) {
-    // Уходим с экрана посреди заезда: закрываем файл, если он был открыт.
-    // storage_drag_finish() ничего не сделает, если заезд не начинался.
-    storage_drag_finish(0, "", true, "Cancelled");
+    // Уходим с экрана посреди заезда: закрываем CSV и сохраняем итог,
+    // иначе NVS/журнал останутся с предыдущим заездом.
+    const DragState st = drag_state();
+    if (st == DragState::Armed || st == DragState::Running) {
+      storage_drag_finish(0, "", true, "Cancelled");
+      const String line = drag_serialize(drag_result());
+      storage_save_drag_last(line);
+      storage_log("DRAG %s,CANCELLED", line.c_str());
+    }
     drag_cancel();
     elm_set_race_mode(false);
+    dragSampleSeen = false;
   }
 
   touch.lastTapAt = 0;  // новая серия тапов после смены экрана
@@ -1293,6 +1303,7 @@ void switchScreen(Screen next) {
     draw_elm_screen();
   } else if (screen == Screen::Drag) {
     drag_begin();
+    dragSampleSeen = false;
     elm_set_race_mode(elm_is_connected());
     dragScreenDirty = true;
     lastDragState = drag_state();
@@ -1351,6 +1362,7 @@ void ui_init() {
   lastDragDraw = 0;
   dragScreenDirty = true;
   lastDragState = DragState::Disabled;
+  dragSampleSeen = false;
 }
 
 // Вызывается из BLE-задачи. Только сохраняет снимок под мьютексом; сама отрисовка
@@ -1436,7 +1448,11 @@ void ui_show_dash() {
       drawn.speed_kmh = cur.speed_kmh;
     }
     int phase = cur.connected ? -1 : dot_phase;
-    if (drawn.coolant_c != cur.coolant_c || fabsf(drawn.volt - cur.volt) > 0.05f ||
+    // Блок показывает десятые доли вольта, поэтому сравниваем тоже десятые:
+    // 13.84 -> 13.86 меняет цифру, но разница сырых float меньше 0.05.
+    const int drawnVoltTenths = constrain((int)lroundf(drawn.volt * 10.0f), 0, 199);
+    const int curVoltTenths = constrain((int)lroundf(cur.volt * 10.0f), 0, 199);
+    if (drawn.coolant_c != cur.coolant_c || drawnVoltTenths != curVoltTenths ||
         drawn.connected != cur.connected || drawn_dot_phase != phase) {
       draw_bottom(cur.coolant_c, cur.volt, cur.connected);
       drawn.coolant_c = cur.coolant_c;
@@ -1553,10 +1569,14 @@ void ui_loop() {
   }
 
   if (screen == Screen::Drag) {
+    // Профиль опроса должен следовать за подключением: если ELM инициализировался
+    // уже после входа на Drag, флаг race-mode иначе остался бы выключенным.
+    elm_set_race_mode(true);
     // Экран замера работает только с реальными снимками (ELM или тест через
     // USB Serial). Встроенной синтетики больше нет: она мешала проверять
     // настоящий автомат и создавала ложный «разгон» без подачи данных.
     if (haveSample && cur.t_ms != 0) {
+      dragSampleSeen = true;
       // Только новый снимок: повторная подача того же t_ms не двигает автомат
       // (время холостых не накапливается и пересечения отметок не считаются).
       const DragState before = drag_state();

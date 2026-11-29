@@ -33,6 +33,13 @@ int snapInt(int v, int lo, int hi, int step) {
 }  // namespace
 
 void settings_normalize() {
+  // Значения из NVS тоже могут быть испорчены старой прошивкой: не даём
+  // нечисловым float попасть в lroundf().
+  auto finite = [](float v, float fallback) { return isfinite(v) ? v : fallback; };
+  const float voltLow = finite(gSettings.voltLow, 11.0f);
+  const float voltMid = finite(gSettings.voltMid, 12.0f);
+  const float voltHigh = finite(gSettings.voltHigh, 15.0f);
+
   gSettings.rpmMax = snapInt(gSettings.rpmMax, 6000, 16000, 1000);
   // Между redline и максимумом должна остаться зона SETTINGS_RPM_ZONE_SPAN.
   gSettings.rpmRedline =
@@ -41,9 +48,9 @@ void settings_normalize() {
   gSettings.coolantLow = snapInt(gSettings.coolantLow, 40, 100, 5);
   gSettings.coolantHigh = snapInt(gSettings.coolantHigh, gSettings.coolantLow + 10, 140, 5);
 
-  int lo = snapInt((int)lroundf(gSettings.voltLow * 10.0f), 90, 130, 5);
-  int mid = snapInt((int)lroundf(gSettings.voltMid * 10.0f), lo + 5, 140, 5);
-  int hi = snapInt((int)lroundf(gSettings.voltHigh * 10.0f), mid + 5, 180, 5);
+  int lo = snapInt((int)lroundf(voltLow * 10.0f), 90, 130, 5);
+  int mid = snapInt((int)lroundf(voltMid * 10.0f), lo + 5, 140, 5);
+  int hi = snapInt((int)lroundf(voltHigh * 10.0f), mid + 5, 180, 5);
   gSettings.voltLow = lo / 10.0f;
   gSettings.voltMid = mid / 10.0f;
   gSettings.voltHigh = hi / 10.0f;

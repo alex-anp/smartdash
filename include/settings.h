@@ -6,7 +6,7 @@
 // Пользовательские настройки. Значения по умолчанию берутся из config.h,
 // сохранённые — из NVS namespace "smartdash" (ключи cfg_*).
 // Изменения делает только UI-задача; elmTask эти поля не трогает.
-// webEnabled переключается тапом на экране Settings и применяется web_set_enabled().
+// webEnabled переключается тапом на экране About и применяется web_set_enabled().
 
 constexpr int SETTINGS_MODEL_LEN = 20;
 constexpr int SETTINGS_RPM_ZONE_SPAN = 2000;  // красная зона начинается через 2000 об/мин после redline
@@ -22,7 +22,7 @@ struct Settings {
   bool bootAnim;        // однократная стартовая анимация
   bool webEnabled;      // держать Wi-Fi AP / веб-интерфейс включённым
   int rotation;         // поворот экрана, градусы: 0 / 90 / 180 / 270
-  char model[SETTINGS_MODEL_LEN];  // подпись на экране About и в Settings
+  char model[SETTINGS_MODEL_LEN];  // подпись на экране About
 };
 
 extern Settings gSettings;

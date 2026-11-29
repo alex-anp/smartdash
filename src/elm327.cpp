@@ -59,11 +59,19 @@ constexpr uint32_t PAUSE_MIN = 2000;        // Быстрый повтор в о
 constexpr uint32_t PAUSE_MAX = 60000;       // Долгая стоянка: 2→4→8→…→60 с
 constexpr size_t MAX_FOUND = 8;             // Максимум строк в списке на экране
 
-// Объекты GATT принадлежат и используются только BLE-задачей. advDevice — копия
-// найденного устройства в куче: сканер освобождает свой результат после onResult.
-NimBLEAdvertisedDevice* advDevice = nullptr;
-String pendingName;                 // имя устройства, выбранного сканером
-int8_t pendingRssi = -127;           // и его уровень сигнала в момент выбора
+// Объекты GATT принадлежат и используются только BLE-задачей. Адрес найденного
+// устройства копируется в защищённый снимок: указатель NimBLEAdvertisedDevice
+// живёт только внутри onResult() и не может использоваться из elmTask. Буферы
+// фиксированные, чтобы копирование под portMUX не выделяло память.
+struct PendingAdv {
+  bool valid = false;
+  char address[24];
+  char name[40];
+  int8_t rssi = -127;
+  uint8_t type = BLE_ADDR_PUBLIC;
+};
+PendingAdv pendingAdv;
+portMUX_TYPE pendingAdvMux = portMUX_INITIALIZER_UNLOCKED;
 NimBLEClient* client = nullptr;
 NimBLERemoteCharacteristic* chrWrite = nullptr;
 NimBLERemoteCharacteristic* chrNotify = nullptr;
@@ -85,6 +93,17 @@ volatile ElmStatus status = ElmStatus::Idle;
 volatile bool raceMode = false;  // экран замера: опрашиваем только обороты и скорость
 volatile bool profileSwitch = false;  // запрос смены профиля из UI-задачи
 volatile bool profileRace = false;    // новое значение профиля, применяем в elmTask
+
+// Состояние AT-инициализации нужно уже в колбэке onDisconnect(): при потере
+// связи сбрасываем его здесь, чтобы handleInit() не застрял в INIT_WAIT.
+enum InitState { INIT_IDLE, INIT_SEND, INIT_WAIT, INIT_DONE, INIT_FAIL };
+volatile int initState = INIT_IDLE;
+
+// targetAddr меняется из UI, поэтому запись/чтение фиксированного буфера идут
+// под общим portMUX без выделения памяти внутри критической секции.
+portMUX_TYPE targetMux = portMUX_INITIALIZER_UNLOCKED;
+volatile bool requestDisconnect = false;  // запрос на сброс текущего соединения в elm_loop()
+volatile bool intentionalDisconnect = false;  // onDisconnect не должен считать это неудачей MAC
 
 // Общий снимок, который читает draw_elm_screen() на ядре UI.
 ElmScanEntry found[MAX_FOUND];
@@ -170,22 +189,44 @@ void recordFound(const NimBLEAdvertisedDevice* d, bool compatible) {
   portEXIT_CRITICAL(&foundMux);
 }
 
-String targetAddr;
+char targetAddr[24] = "";                  // MAC цели, фиксированный буфер для portMUX
 uint8_t targetType = BLE_ADDR_PUBLIC;       // тип адреса сохранённого адаптера
 bool targetTypeKnown = false;               // false = старая запись NVS без типа
 uint8_t pendingAddrType = BLE_ADDR_PUBLIC;  // тип адреса текущей попытки
 String rxBuf;
 
+void getTarget(char* out, size_t len) {
+  portENTER_CRITICAL(&targetMux);
+  strncpy(out, targetAddr, len - 1);
+  out[len - 1] = '\0';
+  portEXIT_CRITICAL(&targetMux);
+}
+
+void setTarget(const String& addr) {
+  portENTER_CRITICAL(&targetMux);
+  strncpy(targetAddr, addr.c_str(), sizeof(targetAddr) - 1);
+  targetAddr[sizeof(targetAddr) - 1] = '\0';
+  portEXIT_CRITICAL(&targetMux);
+}
+
+void clearTarget() {
+  portENTER_CRITICAL(&targetMux);
+  targetAddr[0] = '\0';
+  portEXIT_CRITICAL(&targetMux);
+}
+
 // Если сохранённый MAC не отвечает (например, дешёвый адаптер сменил случайный
 // адрес), после нескольких неудач возвращаемся к поиску любого совместимого ELM.
 uint8_t targetFailCount = 0;
 void noteTargetFailure() {
-  if (targetAddr.length() == 0) return;
-  storage_log("TARGET fail %u/3 addr=%s", targetFailCount + 1, targetAddr.c_str());
+  char addr[24];
+  getTarget(addr, sizeof(addr));
+  if (!addr[0]) return;
+  storage_log("TARGET fail %u/3 addr=%s", targetFailCount + 1, addr);
   if (++targetFailCount >= 3) {
     targetFailCount = 0;
     storage_log("TARGET fallback: scan any ELM");
-    targetAddr = "";
+    clearTarget();
     targetTypeKnown = false;
     directConnectNext = false;
   }
@@ -206,7 +247,9 @@ void scheduleRetry(bool immediate, bool directNext) {
     }
     retryAt = now + (now < steadyUntil ? PAUSE_MIN : reconnectGap);
   }
-  directConnectNext = directNext && targetAddr.length() > 0;
+  char addr[24];
+  getTarget(addr, sizeof(addr));
+  directConnectNext = directNext && addr[0] != '\0';
   needScanRestart = true;
   storage_log("RETRY in %u ms direct=%d", immediate ? 0u : (uint32_t)(retryAt - now),
               directConnectNext ? 1 : 0);
@@ -236,6 +279,7 @@ String cmdPending;
 uint32_t cmdSentAt = 0;
 uint32_t cmdTimeout = CMD_TIMEOUT_MS;
 uint8_t cmdPidStep = 0;
+bool fastPairHasRpm = false;  // раздельные 010C/010D: результат пары считаем один раз
 
 // Таймштамп ставим в BLE-задаче. Для ответа OBD берём середину интервала
 // запрос→ответ: значение EFI относится к моменту обработки команды, а не к моменту,
@@ -318,19 +362,25 @@ class ScanCB : public NimBLEScanCallbacks {
     bool compatible = looksLikeElm(d);
     recordFound(d, compatible);
 
+    char wanted[24];
+    getTarget(wanted, sizeof(wanted));
     bool match = false;
-    if (targetAddr.length() > 0 && addr.equalsIgnoreCase(targetAddr)) match = true;
-    if (!match && targetAddr.length() == 0 && compatible) match = true;
+    if (wanted[0] && addr.equalsIgnoreCase(wanted)) match = true;
+    if (!match && !wanted[0] && compatible) match = true;
     if (match) {
       SD_LOG("[ELM] match %s %s\n", addr.c_str(), name.c_str());
       storage_log("MATCH addr=%s name=%s rssi=%d target=%s", addr.c_str(),
-                  name.c_str(), d->getRSSI(),
-                  targetAddr.length() ? "saved" : "any");
+                  name.c_str(), d->getRSSI(), wanted[0] ? "saved" : "any");
       NimBLEDevice::getScan()->stop();
-      if (advDevice) delete advDevice;
-      advDevice = new NimBLEAdvertisedDevice(*d);
-      pendingName = name.c_str();
-      pendingRssi = d->getRSSI();
+      portENTER_CRITICAL(&pendingAdvMux);
+      pendingAdv.valid = true;
+      strncpy(pendingAdv.address, addr.c_str(), sizeof(pendingAdv.address) - 1);
+      pendingAdv.address[sizeof(pendingAdv.address) - 1] = '\0';
+      strncpy(pendingAdv.name, name.c_str(), sizeof(pendingAdv.name) - 1);
+      pendingAdv.name[sizeof(pendingAdv.name) - 1] = '\0';
+      pendingAdv.rssi = d->getRSSI();
+      pendingAdv.type = d->getAddress().getType();
+      portEXIT_CRITICAL(&pendingAdvMux);
       doConnect = true;
     }
   }
@@ -347,6 +397,7 @@ class ScanCB : public NimBLEScanCallbacks {
 // UI; иначе после перезагрузки устройства были бы использованы устаревшие дескрипторы.
 class ClientCB : public NimBLEClientCallbacks {
   void onConnect(NimBLEClient*) override {
+    intentionalDisconnect = false;
     SD_LOGln("[ELM] connected");
     storage_log("GATT onConnect");
   }
@@ -362,8 +413,19 @@ class ClientCB : public NimBLEClientCallbacks {
     connecting = false;
     setStatus(ElmStatus::Idle);
     cmdState = CMD_IDLE;
+    // Инициализация могла быть на полпути (INIT_WAIT): без сброса handleInit()
+    // бесконечно ждал бы ответ, который уже никогда не придёт.
+    initState = INIT_IDLE;
+    portENTER_CRITICAL(&rxMux);
+    rxBuf.clear();  // только сброс длины: без выделения памяти под мьютексом
+    portEXIT_CRITICAL(&rxMux);
     dash.connected = false;
     pushData(dash);
+    if (intentionalDisconnect) {
+      intentionalDisconnect = false;
+      storage_log("GATT disconnect by request, skip retry");
+      return;
+    }
     if (wasConnected) {
       targetFailCount = 0;
       steadyUntil = millis() + STEADY_MS;
@@ -550,7 +612,7 @@ bool pickChars(NimBLEClient* c) {
 bool sendCmdAsync(const String& cmd, uint32_t timeoutMs = CMD_TIMEOUT_MS) {
   if (!client || !client->isConnected() || !chrWrite || cmdState != CMD_IDLE) return false;
   portENTER_CRITICAL(&rxMux);
-  rxBuf = "";
+  rxBuf.clear();  // только сброс длины: без выделения памяти под мьютексом
   rxBuf.reserve(128);  // ответы короткие: заранее выделяем место, без реаллокаций на каждый байт
   portEXIT_CRITICAL(&rxMux);
   String out = cmd + "\r";
@@ -675,8 +737,6 @@ FastPids parseFastPids(const String& resp) {
 
 // Конечный автомат инициализации. Избегает блокирующего ожидания после GATT-подключения:
 // за такт отправляется следующая команда или забирается предыдущий ответ.
-enum InitState { INIT_IDLE, INIT_SEND, INIT_WAIT, INIT_DONE, INIT_FAIL };
-volatile int initState = INIT_IDLE;
 enum InitPhase { INIT_AT, INIT_PROTO, INIT_PID };
 InitPhase initPhase = INIT_AT;
 int initIdx = 0;
@@ -839,6 +899,9 @@ void finishConnect() {
   if (!pickChars(client)) {
     SD_LOGln("[ELM] no usable chars");
     storage_log("CHARS fail: no write/notify pair");
+    // Отключение обрабатываем здесь, чтобы onDisconnect не считал его второй
+    // неудачей и не планировал повтор поверх нашего.
+    intentionalDisconnect = true;
     client->disconnect();
     connecting = false;
     setStatus(ElmStatus::Idle);
@@ -855,9 +918,12 @@ void finishConnect() {
 // к сохранённому MAC. connect(..., true) включает exchangeMTU и не блокирует UI.
 bool startConnect(const NimBLEAddress& addr, const String& addrText, uint8_t type, const char* how) {
   connecting = true;
+  intentionalDisconnect = false;
   setStatus(ElmStatus::Connecting);
   initState = INIT_IDLE;
   cmdState = CMD_IDLE;
+  needScanRestart = false;  // не держим старый запрос скана параллельно с connect
+  fastPairHasRpm = false;
 
   pendingAddr = addrText;
   pendingAddrType = type;
@@ -904,24 +970,28 @@ bool startConnect(const NimBLEAddress& addr, const String& addrText, uint8_t typ
 }
 
 bool connectToAdv() {
-  if (!advDevice) return false;
-  NimBLEAddress addr = advDevice->getAddress();
-  String addrText = String(addr.toString().c_str());
-  String name = pendingName;
-  if (!name.length() && advDevice->haveName()) name = advDevice->getName().c_str();
-  rememberLink(addrText, addr.getType(), true, name, pendingRssi);
-  return startConnect(addr, addrText, addr.getType(), "adv");
+  PendingAdv chosen;
+  portENTER_CRITICAL(&pendingAdvMux);
+  chosen = pendingAdv;
+  pendingAdv.valid = false;
+  portEXIT_CRITICAL(&pendingAdvMux);
+  if (!chosen.valid || !chosen.address[0]) return false;
+  NimBLEAddress addr(chosen.address, chosen.type);
+  rememberLink(String(chosen.address), chosen.type, true, String(chosen.name), chosen.rssi);
+  return startConnect(addr, String(chosen.address), chosen.type, "adv");
 }
 
 // Прямое подключение без сканирования: адрес и тип адреса сохранены после
 // предыдущего успешного 0100. Если тип неизвестен (старая запись), пробуем
 // public; неудача всё равно приведёт к сканированию, где тип станет известен.
 bool connectToSavedAddr() {
-  if (targetAddr.length() == 0) return false;
-  NimBLEAddress addr(targetAddr.c_str(), targetType);
+  char addrText[24];
+  getTarget(addrText, sizeof(addrText));
+  if (!addrText[0]) return false;
+  NimBLEAddress addr(addrText, targetType);
   // Advertisement в этой сессии не было — имя берём из NVS, RSSI неизвестен.
-  rememberLink(targetAddr, targetType, targetTypeKnown, storage_get_last_elm_name(), -127);
-  return startConnect(addr, targetAddr, targetType, "direct");
+  rememberLink(String(addrText), targetType, targetTypeKnown, storage_get_last_elm_name(), -127);
+  return startConnect(addr, String(addrText), targetType, "direct");
 }
 
 // ATRV возвращает что-то вроде "12.6V\r>". Берём первое десятичное число и
@@ -955,7 +1025,10 @@ bool parseVoltage(const String& resp, float& volt) {
 bool handleFastReply(const String& resp, bool fresh) {
   if (useMultiPid) {
     const FastPids p = parseFastPids(resp);
-    notePollResult(fresh && p.hasRpm);
+    // Публикуем сэмпл только когда пришли оба PID. Иначе в Drag попадёт
+    // прошлый dash с новым t_ms, что испортит интерполяцию старта/финиша.
+    const bool valid = p.hasRpm && p.hasSpeed;
+    notePollResult(fresh && valid);
     // Откат на раздельные PID — только когда пауза уже максимальна: иначе
     // missing 410C может быть просто признаком слишком короткой паузы.
     if (fresh && !p.hasRpm && pollGap >= POLL_GAP_MAX_MS) {
@@ -973,20 +1046,23 @@ bool handleFastReply(const String& resp, bool fresh) {
     }
     if (p.hasRpm) dash.rpm = p.rpmRaw / 4;
     if (p.hasSpeed) dash.speed_kmh = p.speed;
-    return true;
+    return valid;
   }
 
   std::vector<int> bytes;
   if (cmdPending == "010C") {
-    if (parsePid(resp, 0x01, 0x0C, bytes) && bytes.size() >= 2)
-      dash.rpm = (bytes[0] * 256 + bytes[1]) / 4;
-    notePollResult(fresh && bytes.size() >= 2);
-    return false;  // ждём скорость
+    fastPairHasRpm = parsePid(resp, 0x01, 0x0C, bytes) && bytes.size() >= 2;
+    if (fastPairHasRpm) dash.rpm = (bytes[0] * 256 + bytes[1]) / 4;
+    return false;  // ждём скорость; пара считается после ответа 010D
   }
   if (cmdPending == "010D") {
-    if (parsePid(resp, 0x01, 0x0D, bytes) && bytes.size() >= 1)
+    bool hasSpeed = false;
+    if (parsePid(resp, 0x01, 0x0D, bytes) && bytes.size() >= 1) {
       dash.speed_kmh = bytes[0];
-    notePollResult(fresh && bytes.size() >= 1);
+      hasSpeed = true;
+    }
+    notePollResult(fresh && fastPairHasRpm && hasSpeed);
+    fastPairHasRpm = false;
     return true;
   }
   return false;  // useMultiPid мог переключиться посреди запроса
@@ -1105,83 +1181,55 @@ void elm_init() {
   xTaskCreatePinnedToCore(elmTask, "elm", 6144, nullptr, 1, nullptr, 0);
 }
 
-// Публичный запрос: отключиться от текущего устройства, очистить значения дашборда
-// и попросить рабочую задачу начать новое 4-секундное сканирование.
-// Здесь не вызывается ни один радио-API.
+// Публичный запрос: только флаги и копия цели. Все радио-вызовы и сброс
+// разделяемого состояния делает elm_loop() на своей задаче.
 void elm_start_scan() {
-  storage_log("SCAN start target=%s", targetAddr.length() ? targetAddr.c_str() : "any");
-  // Сначала сбрасываем цель, чтобы колбэк onDisconnect не посчитал это
-  // неудачей подключения к сохранённому MAC.
-  targetAddr = "";
+  char logged[24];
+  getTarget(logged, sizeof(logged));
+  clearTarget();
+  storage_log("SCAN start target=%s", logged[0] ? logged : "any");
   targetFailCount = 0;
-  doConnect = false;
-  connected = false;
-  connecting = false;
-  initState = INIT_IDLE;
-  cmdState = CMD_IDLE;
-  dash = {};
-  dash.connected = false;
-  pushData(dash);
-  needScanRestart = false;
-  retryAt = 0;
-  reconnectGap = PAUSE_MIN;
-  steadyUntil = millis() + STEADY_MS;
-  directConnectNext = false;
-  requestDirectConnect = false;
-  clearFound();
-  pendingName = "";
-  pendingRssi = -127;
   setStatus(ElmStatus::Scanning);
-  if (client && client->isConnected()) client->disconnect();
+  requestDisconnect = true;
+  requestScanStart = true;
+  requestDirectConnect = false;
+  directConnectNext = false;
+  needScanRestart = false;
   SD_LOGln("[ELM] scan start");
-  requestScanStart = true;  // блокирующий start() выполняет BLE-задача
 }
 
 // Стартовый путь: сначала подключаемся к сохранённому MAC напрямую, без 4-секундного
 // сканирования. При неудаче рабочая задача сама перейдёт к сканированию.
 void elm_connect_saved(const String& addr) {
-  targetAddr = addr;
   const int type = storage_get_last_elm_type();
+  setTarget(addr);
   targetTypeKnown = type >= 0;
   targetType = targetTypeKnown ? (uint8_t)type : BLE_ADDR_PUBLIC;
   targetFailCount = 0;
-  doConnect = false;
-  connected = false;
-  connecting = false;
-  initState = INIT_IDLE;
-  cmdState = CMD_IDLE;
-  dash = {};
-  pushData(dash);
-  needScanRestart = false;
-  retryAt = 0;
-  reconnectGap = PAUSE_MIN;
-  steadyUntil = millis() + STEADY_MS;
-  requestScanStart = false;
-  requestDirectConnect = false;
-  directConnectNext = true;
-  clearFound();
   setStatus(ElmStatus::Connecting);
+  requestDisconnect = true;
+  requestScanStart = false;
+  requestDirectConnect = true;
+  directConnectNext = true;
+  needScanRestart = false;
   SD_LOG("[ELM] direct connect to %s\n", addr.c_str());
   storage_log("AUTO direct addr=%s type=%d known=%d", addr.c_str(), (int)targetType,
               targetTypeKnown ? 1 : 0);
-  requestDirectConnect = true;  // BLE-задача создаст NimBLEAddress и подключится
 }
 
 // Пользовательский путь: тап по строке на экране ELM перезапускает поиск с этим
 // MAC в качестве цели. В NVS адрес попадёт только после успешной инициализации.
 void elm_connect(const String& addr) {
-  targetAddr = addr;
+  setTarget(addr);
   targetFailCount = 0;
-  doConnect = false;
-  needScanRestart = false;
-  retryAt = 0;
-  steadyUntil = millis() + STEADY_MS;
+  setStatus(ElmStatus::Scanning);
+  requestDisconnect = true;
+  requestScanStart = true;
   requestDirectConnect = false;
   directConnectNext = false;
-  setStatus(ElmStatus::Scanning);
+  needScanRestart = false;
   SD_LOG("[ELM] connect to %s\n", addr.c_str());
   storage_log("TAP target=%s", addr.c_str());
-  requestScanStart = true;
 }
 
 // Применить смену профиля только тогда, когда адаптер не занят предыдущим
@@ -1193,20 +1241,53 @@ void applyRaceMode() {
   profileSwitch = false;
   if (wasPolling) {
     portENTER_CRITICAL(&rxMux);
-    rxBuf = "";
-    rxBuf.reserve(128);
+    rxBuf.clear();  // reserve делает sendCmdAsync перед первой командой нового профиля
     portEXIT_CRITICAL(&rxMux);
     cmdState = CMD_IDLE;
     cmdPidStep = 0;
+    fastPairHasRpm = false;
     lastPoll = 0;
   }
   storage_log("RACE %s", raceMode ? "on" : "off");
+}
+
+// Сброс текущего соединения и автомата команд. Выполняется только в elm_loop():
+// раньше elm_start_scan()/elm_connect() дёргали NimBLE из UI-задачи.
+void cleanupLink() {
+  requestDisconnect = false;
+  if (client && client->isConnected()) {
+    intentionalDisconnect = true;
+    client->disconnect();
+  } else {
+    intentionalDisconnect = false;
+  }
+  chrWrite = nullptr;
+  chrNotify = nullptr;
+  connected = false;
+  connecting = false;
+  initState = INIT_IDLE;
+  cmdState = CMD_IDLE;
+  doConnect = false;
+  needScanRestart = false;
+  fastPairHasRpm = false;
+  retryAt = 0;
+  reconnectGap = PAUSE_MIN;
+  steadyUntil = millis() + STEADY_MS;
+  clearFound();
+  portENTER_CRITICAL(&pendingAdvMux);
+  pendingAdv = PendingAdv();
+  portEXIT_CRITICAL(&pendingAdvMux);
+  dash = {};
+  dash.connected = false;
+  pushData(dash);
 }
 
 // Такт рабочей задачи, вызываемый elmTask каждые 2 мс. Запросы обрабатываются
 // по приоритету: сканирование -> подключение -> AT-инициализация -> смена
 // профиля -> опрос OBD -> пауза переподключения.
 void elm_loop() {
+  if (requestDisconnect) cleanupLink();
+
   if (requestScanStart) {
     requestScanStart = false;
     // Этот вызов может блокироваться на сотни миллисекунд; он выполняется только
@@ -1221,7 +1302,9 @@ void elm_loop() {
 
   if (requestDirectConnect) {
     requestDirectConnect = false;
-    if (targetAddr.length()) {
+    char addr[24];
+    getTarget(addr, sizeof(addr));
+    if (addr[0]) {
       directConnectNext = false;  // одна прямая попытка, затем сканирование
       connectToSavedAddr();
     }
@@ -1247,7 +1330,10 @@ void elm_loop() {
     handleInit();
     if (initState == INIT_FAIL) {
       storage_log("INIT fail addr=%s", pendingAddr.c_str());
-      if (client && client->isConnected()) client->disconnect();
+      if (client && client->isConnected()) {
+        intentionalDisconnect = true;  // повтор запланирован ниже, без onDisconnect
+        client->disconnect();
+      }
       setStatus(ElmStatus::Idle);
       noteTargetFailure();
       scheduleRetry(false, false);
@@ -1283,7 +1369,9 @@ void elm_loop() {
     const uint32_t now = millis();
     if ((int32_t)(now - retryAt) >= 0) {
       needScanRestart = false;
-      if (directConnectNext && targetAddr.length()) {
+      char addr[24];
+      getTarget(addr, sizeof(addr));
+      if (directConnectNext && addr[0]) {
         directConnectNext = false;
         requestDirectConnect = true;
       } else {

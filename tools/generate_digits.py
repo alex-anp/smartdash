@@ -7,8 +7,7 @@
 пересобранный src/font_euro_digits.cpp. `python3 tools/generate_digits.py
 --preview` показывает текущие маски без пересборки.
 
-Источник геометрии — наш собственный bitmap reference/font.png,
-внешних лицензий нет.
+Цифры нарисованы вручную по reference/font.png / tools/digits-mask.txt.
 
 Особенности lgfx::BMPfont учтены генератором:
   - глифы лежат по индексам 16..25 (drawChar вычитает 0x20);
@@ -79,8 +78,8 @@ def main():
         return
     lines = [
         "/*",
-        " * Цифры шкалы оборотов, нарисованные вручную по нашему bitmap",
-        " * reference/font.png и сжатые до 15x18 px. Внешних лицензий нет.",
+        " * Цифры шкалы оборотов нарисованы вручную по reference/font.png /",
+        " * tools/digits-mask.txt.",
         " * Генерируется tools/generate_digits.py из tools/digits-mask.txt.",
         " * Включены только цифры 0..9.",
         " */",

@@ -39,6 +39,10 @@ void storage_log(const char* fmt, ...);
 // Чтение журнала порциями: prev + current без лишней копии в флэше.
 size_t storage_log_size();
 size_t storage_read_log(char* buf, size_t len, size_t offset);
+// Запретить ротацию на время выгрузки журнала, чтобы границы файлов не сдвинулись.
+void storage_hold_log_rotation(bool hold);
+// Сдвинуть начало хвоста к началу полной строки.
+size_t storage_log_tail_start(size_t tailBytes);
 void storage_clear_log();
 
 // Подробные данные заезда: по одному CSV-файлу на заезд в каталоге /drag.
@@ -57,6 +61,11 @@ size_t storage_drag_count();
 String storage_drag_name(size_t index);
 size_t storage_drag_size(size_t index);
 size_t storage_drag_read(size_t index, char* buf, size_t len, size_t offset);
+// Те же операции по уже известному имени: веб один раз получает список файлов
+// и не перечисляет каталог на каждый чанк/строку таблицы.
+size_t storage_drag_size_named(const String& name);
+size_t storage_drag_read_named(const String& name, char* buf, size_t len, size_t offset);
+bool storage_drag_peak_named(const String& name, int* maxSpeedKmh, uint32_t* elapsedMs);
 // Максимальная скорость заезда и время её достижения от первого сэмпла.
 // Возвращает false, если файла нет или в нём нет сэмплов движения.
 bool storage_drag_peak(size_t index, int* maxSpeedKmh, uint32_t* elapsedMs);

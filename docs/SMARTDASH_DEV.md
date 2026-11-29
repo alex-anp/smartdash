@@ -19,7 +19,7 @@
 - `Serial.printf` over USB CDC can block ~800 ms, so runtime logs are disabled
   unless `-DSMARTDASH_SERIAL_DEBUG=1` is added to `build_flags`
 - BLE scan/connect/AT state machine runs on core 0; UI + web run on core 1
-- `src/perf.cpp` writes `PERF` lines every `PERF_REPORT_MS` (2 s): average/max for
+- `src/perf.cpp` writes `PERF` lines every `PERF_REPORT_MS` (5 s): average/max for
   `ui` (with setup/input/draw sub-lanes), `elm`, `web`, `serial`, the cost of the
   report itself (`log`), and the maximum interval between `loop()` entries (`period`).
   LittleFS writes are included in `period`, not in UI duration; sampling itself is

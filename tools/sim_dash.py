@@ -2,17 +2,19 @@
 """Симуляция главного Dash: разгон до максимума и перебор цветовых зон.
 
 Запуск:
-  ~/.platformio/penv/bin/python tools/sim_dash.py [/dev/cu.usbmodem1101]
+  ~/.platformio/penv/bin/python tools/sim_dash.py [PORT]
 
-Порт по умолчанию — macOS; на Linux передайте нужный порт аргументом.
+Если PORT не указан, берётся первый найденный USB-CDC порт платы
+(/dev/cu.usbmodem* на macOS, /dev/ttyACM* или /dev/ttyUSB* на Linux).
+Независимо от результата сценарий в конце выключает sim.
 """
 
+import glob
 import sys
 import time
 
 import serial
 
-PORT = sys.argv[1] if len(sys.argv) > 1 else "/dev/cu.usbmodem1101"
 STEP = 0.1
 
 RPM_IDLE = 1800
@@ -31,8 +33,21 @@ ZONE_VALUES = (
 ZONE_HOLD = 15       # сэмплов на зону, ~1.5 с
 
 
+def find_port():
+    candidates = []
+    for pattern in ("/dev/cu.usbmodem*", "/dev/ttyACM*", "/dev/ttyUSB*"):
+        candidates.extend(glob.glob(pattern))
+    if not candidates:
+        raise SystemExit(
+            "USB-CDC port not found; pass it explicitly, e.g. "
+            "tools/sim_dash.py /dev/cu.usbmodem1101"
+        )
+    return sorted(candidates)[0]
+
+
 def main():
-    s = serial.Serial(PORT, 115200, timeout=0)
+    port = sys.argv[1] if len(sys.argv) > 1 else find_port()
+    s = serial.Serial(port, 115200, timeout=0)
     time.sleep(0.2)
     s.read_all()
 
@@ -56,37 +71,40 @@ def main():
         s.read_all()  # обязательно: иначе буфер USB CDC заблокирует UI-задачу
         time.sleep(STEP)
 
-    print(f"SIM on {PORT}; RPM -> {RPM_MAX}, SPEED -> {SPEED_MAX}")
-    command("sim reset")
+    try:
+        print(f"SIM on {port}; RPM -> {RPM_MAX}, SPEED -> {SPEED_MAX}")
+        command("sim reset")
 
-    # 1. Холостые
-    print("idle")
-    for _ in range(35):
-        sim(RPM_IDLE, 0)
+        # 1. Холостые
+        print("idle")
+        for _ in range(35):
+            sim(RPM_IDLE, 0)
 
-    # 2. Набор оборотов до 5000 при нулевой скорости
-    print("rev")
-    for i in range(1, 26):
-        sim(RPM_IDLE + (RPM_REV - RPM_IDLE) * i / 25, 0)
+        # 2. Набор оборотов до 5000 при нулевой скорости
+        print("rev")
+        for i in range(1, 26):
+            sim(RPM_IDLE + (RPM_REV - RPM_IDLE) * i / 25, 0)
 
-    # 3. Разгон 0 -> 99 км/ч, обороты 5000 -> 12000
-    print("accel")
-    repeats = lambda spd: 3 if spd % 4 == 0 else 2
-    samples = sum(repeats(spd) for spd in range(SPEED_MAX + 1))
-    i = 0
-    for spd in range(SPEED_MAX + 1):
-        for _ in range(repeats(spd)):
-            sim(RPM_REV + (RPM_MAX - RPM_REV) * i / (samples - 1), spd)
-            i += 1
+        # 3. Разгон 0 -> 99 км/ч, обороты 5000 -> 12000
+        print("accel")
+        repeats = lambda spd: 3 if spd % 4 == 0 else 2
+        samples = sum(repeats(spd) for spd in range(SPEED_MAX + 1))
+        i = 0
+        for spd in range(SPEED_MAX + 1):
+            for _ in range(repeats(spd)):
+                sim(RPM_REV + (RPM_MAX - RPM_REV) * i / (samples - 1), spd)
+                i += 1
 
-    # 4. Сброс 12000 -> 1800 об/мин, 99 -> 0 км/ч
-    print("coast")
-    for i in range(1, 46):
-        sim(RPM_MAX + (RPM_IDLE - RPM_MAX) * i / 45, SPEED_MAX * (1 - i / 45))
-
-    command("sim off")
-    command("sim status")
-    s.close()
+        # 4. Сброс 12000 -> 1800 об/мин, 99 -> 0 км/ч
+        print("coast")
+        for i in range(1, 46):
+            sim(RPM_MAX + (RPM_IDLE - RPM_MAX) * i / 45, SPEED_MAX * (1 - i / 45))
+    finally:
+        try:
+            command("sim off")
+            command("sim status")
+        finally:
+            s.close()
 
 
 if __name__ == "__main__":

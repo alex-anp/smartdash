@@ -13,7 +13,7 @@ void web_loop();          // Обработать один ожидающий HT
 void web_set_enabled(bool enabled);
 bool web_is_enabled();
 
-// Имя AP с суффиксом efuse — показывается на экране Settings, чтобы с телефона
+// Имя AP с суффиксом efuse — показывается на экране About, чтобы с телефона
 // было понятно, к какой сети подключаться.
 String web_ap_ssid();
 

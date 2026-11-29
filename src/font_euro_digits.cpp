@@ -1,6 +1,6 @@
 /*
- * Цифры шкалы оборотов, нарисованные вручную по нашему bitmap
- * reference/font.png и сжатые до 15x18 px. Внешних лицензий нет.
+ * Цифры шкалы оборотов нарисованы вручную по reference/font.png /
+ * tools/digits-mask.txt.
  * Генерируется tools/generate_digits.py из tools/digits-mask.txt.
  * Включены только цифры 0..9.
  */

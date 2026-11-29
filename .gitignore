@@ -12,7 +12,7 @@
 # Local reference materials (large, not part of the project)
 /reference/
 
-sessiom.json
+session.json
 
 # Python bytecode from tools/generate_digits.py
 __pycache__/

@@ -31,7 +31,9 @@ uint32_t idleSince = 0;
 int idleRpm = 0;
 uint32_t launchT = 0;
 uint32_t launchSpeedT = 0;   // интерполированный момент пересечения скорости старта
+uint32_t launchRpmT = 0;     // момент скачка оборотов, подтвердившего старт
 bool launchSpeedSeen = false;
+bool launchRpmSeen = false;
 int runPeakRpm = 0;          // максимум оборотов в заезде — от него ищем сброс
 
 bool havePrev = false;
@@ -51,9 +53,13 @@ uint32_t crossTime(uint32_t t0, int v0, uint32_t t1, int v1, int threshold) {
   return t0 + (uint32_t)((float)(t1 - t0) * part);
 }
 
+// Сэмпл симуляции может нести t_ms = millis()+10, поэтому разность обязательно
+// проверяем: иначе в первом кадре получается огромное число вместо нуля.
+uint32_t elapsedAt(uint32_t t) { return t >= launchT ? (t - launchT) / 10 : 0; }
+
 void abortRun(DragAbort reason) {
   if (state == DragState::Running) {
-    result.total_cs = (millis() - launchT) / 10;
+    result.total_cs = elapsedAt(millis());
   }
   result.abort = reason;
   state = DragState::Aborted;
@@ -70,7 +76,9 @@ void drag_begin(uint16_t t) {
   idleRpm = 0;
   launchT = 0;
   launchSpeedT = 0;
+  launchRpmT = 0;
   launchSpeedSeen = false;
+  launchRpmSeen = false;
   runPeakRpm = 0;
   havePrev = false;
   savedSplits = 0;
@@ -113,17 +121,23 @@ void drag_feed(uint32_t t_ms, int rpm, int speed_kmh, bool connected) {
     }
   } else if (state == DragState::Armed) {
     int threshold = idleRpm + RPM_JUMP;
-    // Рост оборотов может быть просто газовкой на месте. Поэтому скачок оборотов
-    // лишь подтверждает старт, а отсчёт идёт от пересечения скорости 3 км/ч —
-    // как в анализе AURA, где старт ищут по ускорению, а не по оборотам.
+    // Рост оборотов может быть просто газовкой на месте, поэтому старт —
+    // по пересечению скорости 3 км/ч, подтверждённый скачком оборотов.
+    // События могут прийти в любом порядке: если мотоцикл уже катился на
+    // холостых, таймер должен идти с момента газовки, а не с раннего
+    // пересечения скорости (иначе результат завышается).
     if (!launchSpeedSeen && speed_kmh >= MIN_LAUNCH_SPEED) {
       launchSpeedT = (havePrev && prevSpeed < MIN_LAUNCH_SPEED && speed_kmh > prevSpeed)
                          ? crossTime(prevT, prevSpeed, t_ms, speed_kmh, MIN_LAUNCH_SPEED)
                          : t_ms;
       launchSpeedSeen = true;
     }
-    if (launchSpeedSeen && rpm >= threshold) {
-      launchT = launchSpeedT;
+    if (!launchRpmSeen && rpm >= threshold) {
+      launchRpmT = t_ms;
+      launchRpmSeen = true;
+    }
+    if (launchSpeedSeen && launchRpmSeen) {
+      launchT = max(launchSpeedT, launchRpmT);
       state = DragState::Running;
     }
   } else if (state == DragState::Running) {
@@ -151,18 +165,24 @@ void drag_feed(uint32_t t_ms, int rpm, int speed_kmh, bool connected) {
     if (targetIdx >= 0 && targetIdx < DRAG_MAX_SPLITS && result.has[targetIdx]) {
       result.total_cs = result.split_cs[targetIdx];
       state = DragState::Finished;
-    } else if (rpm < STALL_RPM && (uint32_t)(t_ms - launchT) > 500) {
+    } else if (rpm < STALL_RPM && elapsedAt(t_ms) > 50) {
       abortRun(DragAbort::Stall);
-    } else if (savedSplits > 0 && (uint32_t)(t_ms - launchT) >= MIN_RUN_MS_FINISH &&
+    } else if (elapsedAt(t_ms) >= MIN_RUN_MS_FINISH / 10 &&
                rpm <= runPeakRpm - RPM_DROP_FINISH) {
       // Сброс оборотов после разгона — конец заезда, даже если до выбранной
       // цели не доехали. Фиксируем последнюю пересечённую отметку: она и есть
-      // реальный интервал, который удалось проехать.
+      // реальный интервал, который удалось проехать. Если не доехали даже до
+      // 10 км/ч, фиксируем время до сброса с целью = порогу старта.
       const int idx = savedSplits - 1;
-      result.target = (idx + 1) * DRAG_SPLIT_STEP;
-      result.total_cs = result.split_cs[idx];
+      if (idx >= 0) {
+        result.target = (idx + 1) * DRAG_SPLIT_STEP;
+        result.total_cs = result.split_cs[idx];
+      } else {
+        result.target = MIN_LAUNCH_SPEED;
+        result.total_cs = elapsedAt(t_ms);
+      }
       state = DragState::Finished;
-    } else if ((uint32_t)(t_ms - launchT) > RUN_TIMEOUT_MS) {
+    } else if (elapsedAt(t_ms) > RUN_TIMEOUT_MS / 10) {
       abortRun(DragAbort::Timeout);
     }
   }
@@ -177,7 +197,7 @@ DragState drag_state() { return state; }
 
 uint32_t drag_elapsed_cs() {
   if (state != DragState::Running) return 0;
-  return (millis() - launchT) / 10;
+  return elapsedAt(millis());
 }
 
 DragResult drag_result() { return result; }
