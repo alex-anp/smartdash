@@ -18,8 +18,8 @@ if any(ch not in ".#" for line in lines for ch in line):
 height = len(lines)
 
 rows = ",\n".join(f'    "{line}"' for line in lines)
-HEADER.write_text(f"""#ifndef SNOWFLAKE_ICON_H
-#define SNOWFLAKE_ICON_H
+HEADER.write_text(f"""#ifndef SNOWFLAKE_ICON_HEADER_H
+#define SNOWFLAKE_ICON_HEADER_H
 
 // Сгенерировано из tools/snowflake-mask.txt: 1 символ маски = 1 пиксель экрана.
 #define SNOWFLAKE_ICON_W {width}

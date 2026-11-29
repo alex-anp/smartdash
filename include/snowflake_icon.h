@@ -1,5 +1,5 @@
-#ifndef SNOWFLAKE_ICON_H
-#define SNOWFLAKE_ICON_H
+#ifndef SNOWFLAKE_ICON_HEADER_H
+#define SNOWFLAKE_ICON_HEADER_H
 
 // Сгенерировано из tools/snowflake-mask.txt: 1 символ маски = 1 пиксель экрана.
 #define SNOWFLAKE_ICON_W 16

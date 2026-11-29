@@ -20,8 +20,8 @@ height = len(lines)
 # Маска скопирована 1:1 из reference/temp_icon.ico (16x16) по альфа-каналу.
 
 rows = ",\n".join(f'    "{line}"' for line in lines)
-HEADER.write_text(f"""#ifndef TEMP_ICON_H
-#define TEMP_ICON_H
+HEADER.write_text(f"""#ifndef TEMP_ICON_HEADER_H
+#define TEMP_ICON_HEADER_H
 
 // Сгенерировано из tools/temp-mask.txt: 1 символ маски = 1 пиксель экрана.
 #define TEMP_ICON_W {width}
