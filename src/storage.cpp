@@ -7,6 +7,7 @@
  * Доступ из BLE-задачи и Serial/HTTP защищён мьютексом.
  */
 #include "storage.h"
+#include "screenshot.h"
 #include "sim.h"
 
 #include <LittleFS.h>
@@ -574,7 +575,7 @@ void storage_dump_log_serial(bool all) {
     pos += n;
   }
   Serial.println("\n=== end of log ===");
-  Serial.println("Commands: log - tail, log all - full, clear - reset, sim - test data, help - hint");
+  Serial.println("Commands: log - tail, log all - full, clear - reset, sim - test data, scr - screenshot, help - hint");
   storage_hold_log_rotation(false);
 }
 
@@ -582,6 +583,14 @@ void storage_dump_log_serial(bool all) {
 void storage_serial_loop() {
   static char line[128];  // команды sim с несколькими полями длиннее 32 байт
   static size_t len = 0;
+
+  // Пока идёт бинарная выгрузка кадра, пришедшие команды только мешают потоку:
+  // читаем и выбрасываем их, чтобы не испортить сэмплы и контрольную сумму.
+  if (screenshot_busy()) {
+    while (Serial.available() > 0) (void)Serial.read();
+    return;
+  }
+
   while (Serial.available() > 0) {
     char c = (char)Serial.read();
     if (c == '\r' || c == '\n') {
@@ -593,6 +602,7 @@ void storage_serial_loop() {
       // здесь, а не отдельным читателем Serial (иначе строки перехватывались
       // бы пополам между двумя обработчиками).
       if (sim_handle_line(line)) continue;
+      if (screenshot_handle_line(line)) continue;
 
       char verb[16] = {0};
       char arg[8] = {0};
@@ -616,7 +626,7 @@ void storage_serial_loop() {
         storage_clear_log();
         Serial.println("ELM log cleared");
       } else if (strcmp(verb, "help") == 0 || strcmp(verb, "h") == 0) {
-        Serial.println("Commands: log, log all, clear, sim (rpm/spd/coolant/volt), sim off");
+        Serial.println("Commands: log, log all, clear, sim (rpm/spd/coolant/volt), sim off, scr - screenshot");
       } else {
         Serial.println("Unknown command. Type 'help'.");
       }

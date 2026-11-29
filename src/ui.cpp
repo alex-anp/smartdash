@@ -1732,3 +1732,12 @@ void ui_loop() {
   }
   perf_add(PERF_UI_DRAW, micros() - t);
 }
+
+const uint8_t* ui_framebuffer(int* width, int* height) {
+  // Спрайт создаётся один раз в ui_init() и живёт в PSRAM. Вызов допустим только
+  // из UI-задачи: так кадр гарантированно не меняется во время чтения.
+  if (!canvas_ok) return nullptr;
+  if (width) *width = SCREEN_WIDTH;
+  if (height) *height = SCREEN_HEIGHT;
+  return static_cast<const uint8_t*>(canvas.getBuffer());
+}
