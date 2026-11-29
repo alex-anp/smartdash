@@ -46,4 +46,23 @@ ElmStatus elm_status();
 size_t elm_get_found(ElmScanEntry* out, size_t max);
 bool elm_get_connected(ElmConnectedInfo& out);
 
+// Состояние запроса DTC (Mode 03) для экрана диагностики. Опрос идёт только
+// пока экран открыт; результат забирается в UI потокобезопасным снимком.
+enum class ElmDtcState : uint8_t {
+  Unknown,  // запрос ещё не выполнялся
+  Ok,       // получен ответ 43 (список кодов может быть пустым)
+  NoData,   // NO DATA — сохранённых кодов нет
+  Error     // 7F / STOPPED / ERROR / таймаут
+};
+
+struct ElmDtcInfo {
+  uint8_t count = 0;
+  uint16_t codes[8] = {};  // 0x0133 -> P0133
+  uint32_t updatedAtMs = 0;
+  ElmDtcState state = ElmDtcState::Unknown;
+};
+
+void elm_set_diag_mode(bool enabled);  // включить/выключить фоновый запрос DTC
+bool elm_get_dtc(ElmDtcInfo& out);      // false, если ответа ещё не было
+
 #endif

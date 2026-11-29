@@ -12,8 +12,9 @@
  *    поэтому дополнительная пауза не нужна; она вырастает только если клон ответил
  *    по таймауту или без 410C, и медленно уменьшается после серии удачных ответов.
  *    Профиль опроса зависит от экрана: Dash берёт быстрые PID как можно чаще и
- *    температуру/напряжение раз в 2 с, Drag — только обороты и скорость. Если
- *    клон не понимает 010C0D (7F 01 12), быстрые PID уходят раздельно: 010C/010D.
+ *    температуру/напряжение раз в 2 с, Drag — только обороты и скорость, Diag —
+ *    обычный опрос плюс редкий запрос DTC (Mode 03). Если клон не понимает
+ *    010C0D (7F 01 12), быстрые PID уходят раздельно: 010C/010D.
  *  - Ответы приходят асинхронно в notifyCB(); rxBuf защищён rxMux, а список
  *    результатов сканирования — foundMux.
  *
@@ -52,6 +53,9 @@ constexpr uint32_t POLL_GAP_MAX_MS = 120;
 constexpr uint8_t POLL_GOOD_TO_RELAX = 12;  // ~2 с удачных ответов перед уменьшением паузы
 constexpr uint32_t SLOW_POLL_MS = 1000;     // 0105 и ATRV по очереди: каждый раз в 2 с
 constexpr uint8_t MULTI_FAIL_LIMIT = 3;     // Столько ответов без 41 0C — и уходим на раздельные PID
+constexpr uint32_t DTC_POLL_MS = 5000;      // DTC опрашиваем раз в 5 с, только на экране диагностики
+constexpr uint32_t DTC_TIMEOUT_MS = 2000;   // ответ Mode 03 длиннее обычного PID
+constexpr uint8_t MAX_DTC = 8;              // сколько кодов помещается в снимке
 constexpr uint32_t POLLSTAT_MS = 5000;      // Период строки о реальной скорости опроса OBD
 constexpr uint32_t CONNECT_TIMEOUT_MS = 6000;
 constexpr uint32_t STEADY_MS = 300000;      // 5 мин быстрых повторов после старта/потери связи
@@ -91,8 +95,10 @@ bool requestDirectConnect = false;  // запрос к рабочей задач
 String pendingAddr;                 // Адрес, к которому подключаемся; при успехе сохраняется в NVS
 volatile ElmStatus status = ElmStatus::Idle;
 volatile bool raceMode = false;  // экран замера: опрашиваем только обороты и скорость
+volatile bool diagMode = false;  // экран диагностики: обычный опрос + редкий запрос DTC
 volatile bool profileSwitch = false;  // запрос смены профиля из UI-задачи
 volatile bool profileRace = false;    // новое значение профиля, применяем в elmTask
+volatile bool profileDiag = false;    // новое значение diag-профиля
 
 // Состояние AT-инициализации нужно уже в колбэке onDisconnect(): при потере
 // связи сбрасываем его здесь, чтобы handleInit() не застрял в INIT_WAIT.
@@ -109,7 +115,10 @@ volatile bool intentionalDisconnect = false;  // onDisconnect не должен 
 ElmScanEntry found[MAX_FOUND];
 size_t foundCount = 0;
 ElmConnectedInfo linked;  // данные активного соединения, тот же мьютекс, что и found
-portMUX_TYPE foundMux = portMUX_INITIALIZER_UNLOCKED;  // Защищает found/foundCount/linked
+portMUX_TYPE foundMux = portMUX_INITIALIZER_UNLOCKED;  // Защищает found/foundCount/linked/dtc
+ElmDtcInfo dtc;  // последний ответ Mode 03, защищён тем же мьютексом, что и linked
+uint32_t lastDtcPoll = 0;
+bool requestDtcSoon = false;  // первый DTC уходит сразу после включения диагностики
 
 // notifyCB() добавляет байты в BLE-задаче; readCmdResult() их там же и читает,
 // но мьютекс явно фиксирует границу на случай отладки и логирования.
@@ -120,6 +129,13 @@ void setStatus(ElmStatus s) { status = s; }
 void clearFound() {
   portENTER_CRITICAL(&foundMux);
   foundCount = 0;
+  portEXIT_CRITICAL(&foundMux);
+}
+
+// Сброс DTC под тем же мьютексом, под которым UI берёт снимок.
+void clearDtc() {
+  portENTER_CRITICAL(&foundMux);
+  dtc = ElmDtcInfo();
   portEXIT_CRITICAL(&foundMux);
 }
 
@@ -770,6 +786,9 @@ void startInit() {
   pollGoodStreak = 0;
   lastSlowPoll = millis();
   slowVoltageNext = false;
+  clearDtc();
+  lastDtcPoll = millis();
+  requestDtcSoon = diagMode;  // если диагностика уже открыта — опросим сразу
   // Если адаптер уже «провалил» 010C0D, не повторяем зондирование при каждой
   // загрузке: оно стоит несколько секунд адаптивной паузы после старта.
   useMultiPid = !storage_get_no_multi_elm().equalsIgnoreCase(pendingAddr);
@@ -1012,11 +1031,91 @@ bool parseVoltage(const String& resp, float& volt) {
   return true;
 }
 
+// Разбор ответа Mode 03. В ISO 14230 (KWP, наши ATSP5/ATSP4) после 43 сразу
+// идут пары байт кодов — байта-счётчика нет (он появляется только в CAN).
+// Якортимся на начало строки ответа, а не на indexOf("43"): 0x43 может быть
+// младшим байтом кода (P0143 = 01 43). Паддинг 00 00 / FF FF пропускаем.
+ElmDtcState parseDtcReply(const String& resp, ElmDtcInfo& out) {
+  out = ElmDtcInfo();
+  out.updatedAtMs = millis();
+
+  String u = resp;
+  u.toUpperCase();
+  u.replace('>', '\n');
+
+  const bool noData = u.indexOf("NO DATA") >= 0;
+  if (noData) {
+    out.state = ElmDtcState::NoData;
+    return out.state;
+  }
+  if (u.indexOf('?') >= 0 || u.indexOf("BUFFER FULL") >= 0 ||
+      u.indexOf("UNABLE TO CONNECT") >= 0 || respHasError(resp)) {
+    out.state = ElmDtcState::Error;
+    return out.state;
+  }
+
+  bool sawReply = false;
+  int start = 0;
+  while (start <= (int)u.length()) {
+    int end = u.indexOf('\n', start);
+    if (end < 0) end = u.length();
+    String line = u.substring(start, end);
+    start = end + 1;
+    line.trim();
+    if (line == "03") continue;  // эхо команды при включённом ATE
+
+    // CAN multi-frame иногда приходит как "0: 43 ..."; у KWP его нет, но
+    // такая нормализация строки не мешает.
+    const int colon = line.indexOf(':');
+    if (colon > 0 && colon < 4) {
+      line = line.substring(colon + 1);
+      line.trim();
+    }
+
+    bool hexOnly = line.length() >= 2;
+    for (size_t i = 0; i < line.length() && hexOnly; ++i) {
+      const char c = line[i];
+      hexOnly = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || c == ' ';
+    }
+    if (!hexOnly) continue;
+
+    String compact;
+    compactHex(line, compact);
+    // Эхо, склеенное с ответом при ATL0: "0343 01 33 ...".
+    if (compact.startsWith("03") && compact.length() >= 6 &&
+        compact[2] == '4' && compact[3] == '3') {
+      compact.remove(0, 2);
+    }
+    if (compact.startsWith("7F03")) {  // 7F 03 11 / 7F 03 12
+      out.state = ElmDtcState::Error;
+      return out.state;
+    }
+    if (!compact.startsWith("43") || compact.length() < 4) continue;
+
+    sawReply = true;
+    // Шаг 4 hex-символа = 2 байта одного DTC. Не ищем "43" внутри строки.
+    for (int pos = 2; pos + 3 < (int)compact.length() && out.count < MAX_DTC; pos += 4) {
+      const int hi = hexByte(compact, pos);
+      const int lo = hexByte(compact, pos + 2);
+      if (hi < 0 || lo < 0) break;
+      const uint16_t code = (uint16_t)((hi << 8) | lo);
+      if (code == 0x0000 || code == 0xFFFF) continue;  // паддинг
+      out.codes[out.count++] = code;
+    }
+  }
+
+  if (out.count) out.state = ElmDtcState::Ok;
+  else if (sawReply) out.state = ElmDtcState::Ok;  // ответ 43 без кодов
+  else out.state = ElmDtcState::Error;             // таймаут или мусор
+  return out.state;
+}
+
 // Профили опроса зависят от рабочего экрана:
 //   Dash — быстрые PID (обороты и скорость) как можно чаще; температура и
 //          напряжение чередуются раз в SLOW_POLL_MS (каждый раз в 2 с).
-//   Drag — только обороты и скорость, медленные PID не запрашиваются вовсе.
-// Разбор быстрых ответов общий для обоих профилей: так откат 010C0D ->
+//   Drag — только обороты и скорость, медленные PID не запрашиваются вовсе;
+//   Diag — обычный опрос Dash плюс редкий Mode 03, только пока экран открыт.
+// Разбор быстрых ответов общий для всех профилей: так откат 010C0D ->
 // 010C/010D (этот адаптер отвечает 7F 01 12) работает и во время замера.
 
 // Разобрать ответ на быстрый запрос. Возвращает true, когда сэмпл пора отдать
@@ -1091,6 +1190,21 @@ void handlePoll() {
     }
     dash.connected = true;
 
+    // DTC — не сэмпл для дашборда: не зовём pushData() и не крутим pollGap,
+    // иначе NO DATA разогнал бы адаптивную паузу и испортил бы замер.
+    if (cmdPending == "03") {
+      ElmDtcInfo snap;
+      const ElmDtcState st = parseDtcReply(resp, snap);
+      portENTER_CRITICAL(&foundMux);
+      dtc = snap;
+      dtc.state = st;
+      dtc.updatedAtMs = now;
+      portEXIT_CRITICAL(&foundMux);
+      storage_log("DTC state=%d n=%u", (int)st, (unsigned)snap.count);
+      lastPoll = now;
+      return;
+    }
+
     const bool fast = cmdPending == "010C0D" || cmdPending == "010C" || cmdPending == "010D";
     bool push = false;
     if (fast) {
@@ -1131,7 +1245,17 @@ void handlePoll() {
 
   if (now - lastPoll < pollGap) return;
   const char* cmd;
-  if (raceMode) {
+  uint32_t cmdTimeout = 900;
+  // DTC занимает уже существующий медленный слот: число команд в секунду не
+  // растёт, температура/напряжение получают одно обновление позже.
+  const bool slowDue = !raceMode && (now - lastSlowPoll >= SLOW_POLL_MS);
+  if (diagMode && slowDue && (requestDtcSoon || now - lastDtcPoll >= DTC_POLL_MS)) {
+    cmd = "03";
+    cmdTimeout = DTC_TIMEOUT_MS;
+    lastDtcPoll = now;
+    lastSlowPoll = now;
+    requestDtcSoon = false;
+  } else if (raceMode) {
     // Экран замера: только обороты и скорость.
     cmd = nextFastCmd();
   } else if (useMultiPid) {
@@ -1156,7 +1280,7 @@ void handlePoll() {
       cmdPidStep++;
     }
   }
-  if (!sendCmdAsync(cmd, 900)) lastPoll = now;  // чтобы не было частого повтора
+  if (!sendCmdAsync(cmd, cmdTimeout)) lastPoll = now;  // чтобы не было частого повтора
 }
 
 }  // namespace
@@ -1235,10 +1359,25 @@ void elm_connect(const String& addr) {
 // Применить смену профиля только тогда, когда адаптер не занят предыдущим
 // запросом. Иначе первый CMD уходит на фоне ещё не дочитанного ответа, клон
 // отвечает мусором и адаптивная пауза зря разгоняется до 120 мс.
-void applyRaceMode() {
+void applyProfile() {
   const bool wasPolling = connected && initState == INIT_DONE;
+  const bool prevDiag = diagMode;
   raceMode = profileRace;
+  diagMode = profileDiag;
+  // Race важнее: замер не должен ждать ответа Mode 03.
+  if (raceMode && diagMode) diagMode = false;
   profileSwitch = false;
+
+  if (diagMode != prevDiag) {
+    requestDtcSoon = diagMode;
+    if (diagMode) {
+      lastSlowPoll = 0;  // первый DTC уходит на ближайшем такте
+    } else {
+      clearDtc();       // старые коды не показываем после ухода с экрана
+      lastDtcPoll = 0;
+    }
+  }
+
   if (wasPolling) {
     portENTER_CRITICAL(&rxMux);
     rxBuf.clear();  // reserve делает sendCmdAsync перед первой командой нового профиля
@@ -1248,7 +1387,7 @@ void applyRaceMode() {
     fastPairHasRpm = false;
     lastPoll = 0;
   }
-  storage_log("RACE %s", raceMode ? "on" : "off");
+  storage_log("PROFILE race=%d diag=%d", raceMode ? 1 : 0, diagMode ? 1 : 0);
 }
 
 // Сброс текущего соединения и автомата команд. Выполняется только в elm_loop():
@@ -1279,6 +1418,8 @@ void cleanupLink() {
   portEXIT_CRITICAL(&pendingAdvMux);
   dash = {};
   dash.connected = false;
+  clearDtc();
+  requestDtcSoon = diagMode;
   pushData(dash);
 }
 
@@ -1347,7 +1488,7 @@ void elm_loop() {
       String ignored;
       if (!readCmdResult(ignored)) return;
     }
-    applyRaceMode();
+    applyProfile();
   }
 
   if (connected) handlePoll();
@@ -1407,6 +1548,14 @@ void elm_set_race_mode(bool enabled) {
   profileSwitch = true;
 }
 
+// Диагностический профиль включает редкий запрос DTC поверх обычного опроса.
+// Как и race-режим, только выставляет флаг для elmTask.
+void elm_set_diag_mode(bool enabled) {
+  if (profileSwitch ? profileDiag == enabled : diagMode == enabled) return;
+  profileDiag = enabled;
+  profileSwitch = true;
+}
+
 ElmStatus elm_status() { return status; }
 
 // Снимок для отрисовки. Копируем под foundMux, чтобы UI не обходил массив,
@@ -1430,4 +1579,12 @@ bool elm_get_connected(ElmConnectedInfo& out) {
   out = linked;
   portEXIT_CRITICAL(&foundMux);
   return true;
+}
+
+// Снимок последнего ответа Mode 03. false, если запрос ещё не завершался.
+bool elm_get_dtc(ElmDtcInfo& out) {
+  portENTER_CRITICAL(&foundMux);
+  out = dtc;
+  portEXIT_CRITICAL(&foundMux);
+  return out.state != ElmDtcState::Unknown;
 }

@@ -171,16 +171,30 @@ uint32_t last_sweep_ms = 0;
 int sweep_step = 0;
 bool sweep_done = false;
 
-enum class Screen { Dash, ElmConnect, Drag, About };
+enum class Screen { Dash, ElmConnect, Drag, Diag, About };
 Screen screen = Screen::Dash;
 Screen elmReturnScreen = Screen::Dash;  // куда вернуться при свайпе вниз с ELM
 
 // Навигация разделена по осям и по текущему экрану (ELM/About — модальные):
-//   с Dash: вверх — ELM Monitor, вниз — About, влево/вправо — Drag;
+//   с Dash: вверх — ELM Monitor, вниз — About;
+//   горизонтальная карусель: Dash → Drag → Diag → Dash;
+//     свайп влево — вперёд по карусели, свайп вправо — назад;
+//     BOOT всегда крутит вперёд, с модального экрана уходит на Dash;
 //   с ELM Monitor: вниз — вернуться туда, откуда пришли;
 //   с About: вверх — Dash;
-//   на Drag вертикальные свайпы игнорируются, чтобы не прервать замер.
-Screen otherMainScreen(Screen s) { return s == Screen::Drag ? Screen::Dash : Screen::Drag; }
+//   на Drag/ Diag вертикальные свайпы игнорируются: на Drag это прервало бы
+//   замер, на Diag просто нечего открывать по вертикали.
+Screen carouselMainScreen(Screen s, bool forward) {
+  if (s == Screen::Dash) return forward ? Screen::Drag : Screen::Diag;
+  if (s == Screen::Drag) return forward ? Screen::Diag : Screen::Dash;
+  if (s == Screen::Diag) return forward ? Screen::Dash : Screen::Drag;
+  return Screen::Dash;  // модальные экраны в карусели не участвуют
+}
+
+// Кнопка BOOT: один шаг вперёд по той же карусели.
+Screen otherMainScreen(Screen s) {
+  return carouselMainScreen(s, true);
+}
 
 void switchScreen(Screen next);  // определено ниже, после draw_* и saveDragResult
 
@@ -190,6 +204,11 @@ uint32_t lastDragDraw = 0;
 bool dragScreenDirty = true;
 DragState lastDragState = DragState::Disabled;
 bool dragSampleSeen = false;  // был ли хотя бы один сэмпл именно на экране Drag
+
+// Экран диагностики обновляется редко: DTC приходит раз в 5 с, остальные
+// значения — те же снимки OBD, что и на Dash. Полный кадр раз в 250 мс.
+uint32_t lastDiagDraw = 0;
+bool diagScreenDirty = true;
 
 // Три точки «поиска» сменяются каждые 260 мс. Та же фаза используется для точек
 // в заголовке ELM Monitor; drawn_dot_phase нужен для частичной перерисовки.
@@ -1155,6 +1174,122 @@ void draw_drag_screen() {
   flush();
 }
 
+// --- Экран диагностики -----------------------------------------------------
+// Первый этап: уже поддерживаемые OBD-значения + статус DTC из Mode 03.
+// Профиль опроса включается только пока экран открыт (см. switchScreen).
+
+// Два байта DTC: два старших бита первого байта — категория P/C/B/U.
+// 0x0133 -> P0133, 0xC158 -> U0158.
+void formatDtcCode(uint16_t code, char* out, size_t len) {
+  static const char kind[4] = {'P', 'C', 'B', 'U'};
+  snprintf(out, len, "%c%X%X%02X", kind[(code >> 14) & 3],
+           (code >> 12) & 3, (code >> 4) & 0xF, code & 0xFF);
+}
+
+void draw_diag_screen() {
+  auto& d = g();
+  const bool simMode = sim_is_active();
+  const bool linked = elm_is_connected();
+  const bool live = simMode || linked;
+
+  ElmConnectedInfo info;
+  const bool haveInfo = linked && elm_get_connected(info);
+  ElmDtcInfo dtc;
+  const bool haveDtc = elm_get_dtc(dtc);
+
+  d.fillScreen(TFT_BLACK);
+  d.setTextDatum(middle_center);
+
+  d.setTextColor(TFT_WHITE, TFT_BLACK);
+  d.drawString("DIAG", SCREEN_CENTER_X, 24, 2);
+  if (simMode) {
+    d.setTextColor(TFT_ORANGE, TFT_BLACK);
+    d.drawString("SIMULATION", SCREEN_CENTER_X, 48, 1);
+  } else if (linked) {
+    d.setTextColor(TFT_GREEN, TFT_BLACK);
+    d.drawString(haveInfo ? info.proto : "ELM OK", SCREEN_CENTER_X, 48, 1);
+  } else {
+    d.setTextColor(0x8410, TFT_BLACK);
+    d.drawString("ELM OFFLINE", SCREEN_CENTER_X, 48, 1);
+  }
+
+  // Значения берём из того же снимка cur, что и дашборд: отдельный опрос здесь
+  // не нужен. Без адаптера и симуляции показываем прочерки, а не старые данные.
+  char buf[48];
+  d.setTextColor(0x8410, TFT_BLACK);
+  d.drawString("RPM", 100, 72, 1);
+  d.drawString("SPEED KM/H", 260, 72, 1);
+  d.drawString("COOLANT C", 100, 128, 1);
+  d.drawString("VOLT", 260, 128, 1);
+
+  d.setTextColor(live ? TFT_WHITE : 0x8410, TFT_BLACK);
+  if (live) snprintf(buf, sizeof(buf), "%d", cur.rpm);
+  else snprintf(buf, sizeof(buf), "%s", "--");
+  d.drawString(buf, 100, 94, 2);
+  if (live) snprintf(buf, sizeof(buf), "%d", cur.speed_kmh);
+  else snprintf(buf, sizeof(buf), "%s", "--");
+  d.drawString(buf, 260, 94, 2);
+  if (live) {
+    snprintf(buf, sizeof(buf), "%d", cur.coolant_c <= COOLANT_NO_DATA ? 0 : cur.coolant_c);
+  } else {
+    snprintf(buf, sizeof(buf), "%s", "--");
+  }
+  d.drawString(buf, 100, 150, 2);
+  if (live && cur.volt > 0.0f) {
+    snprintf(buf, sizeof(buf), "%.1f", cur.volt);
+  } else {
+    snprintf(buf, sizeof(buf), "%s", live ? "0.0" : "--");
+  }
+  d.drawString(buf, 260, 150, 2);
+
+  d.drawFastHLine(40, 178, 280, 0x2104);
+  d.setTextColor(0x8410, TFT_BLACK);
+  d.drawString("STORED DTC - MODE 03", SCREEN_CENTER_X, 195, 1);
+
+  const char* dtcText;
+  uint16_t dtcColor;
+  if (!live) {
+    dtcText = "DTC N/A";
+    dtcColor = 0x8410;
+  } else if (!haveDtc || dtc.state == ElmDtcState::Unknown) {
+    dtcText = "DTC WAIT...";
+    dtcColor = TFT_ORANGE;
+  } else if (dtc.state == ElmDtcState::NoData ||
+             (dtc.state == ElmDtcState::Ok && dtc.count == 0)) {
+    dtcText = "NO STORED DTC";
+    dtcColor = TFT_GREEN;
+  } else if (dtc.state == ElmDtcState::Ok) {
+    dtcText = "DTC FOUND";
+    dtcColor = TFT_RED;
+  } else {
+    dtcText = "DTC NO ANSWER";
+    dtcColor = TFT_ORANGE;
+  }
+  d.setTextColor(dtcColor, TFT_BLACK);
+  d.drawString(dtcText, SCREEN_CENTER_X, 218, 2);
+
+  // Коды показываем списком; на экране помещается пять строк.
+  const uint8_t shown =
+      (live && haveDtc && dtc.state == ElmDtcState::Ok && dtc.count > 0)
+          ? (dtc.count > 5 ? 5 : dtc.count) : 0;
+  d.setTextColor(TFT_WHITE, TFT_BLACK);
+  for (uint8_t i = 0; i < shown; i++) {
+    char code[8];
+    formatDtcCode(dtc.codes[i], code, sizeof(code));
+    snprintf(buf, sizeof(buf), "%u  %s", (unsigned)(i + 1), code);
+    d.drawString(buf, SCREEN_CENTER_X, 242 + i * 17, 2);
+  }
+  if (shown && dtc.count > shown) {
+    snprintf(buf, sizeof(buf), "+%u MORE", (unsigned)(dtc.count - shown));
+    d.setTextColor(0x8410, TFT_BLACK);
+    d.drawString(buf, SCREEN_CENTER_X, 327, 1);
+  }
+
+  d.setTextColor(0x8410, TFT_BLACK);
+  d.drawString("SWIPE L/R - DASH", SCREEN_CENTER_X, 344, 1);
+  flush();
+}
+
 // --- Экран «Об устройстве» -------------------------------------------------
 // Пришёл на смену экрану Settings: значения настроек больше не выводятся,
 // править их можно только в веб-форме. Остались данные с бывшей заставки
@@ -1260,7 +1395,8 @@ void resetDragRun() {
 // Опрос CST816S. Свайп >=60 px за 1 с:
 //   вверх с Dash — ELM Monitor, вниз с Dash — About (бывший Settings);
 //   вниз с ELM Monitor — назад, вверх с About — Dash;
-//   влево/вправо — Dash ↔ Drag. С Drag вертикальные свайпы игнорируются.
+//   влево — вперёд по карусели Dash → Drag → Diag → Dash, вправо — назад.
+//   С Drag/Diag вертикальные игнорируются.
 // Диагонали — тоже.
 void poll_touch() {
   int32_t x = 0, y = 0;
@@ -1300,7 +1436,8 @@ void poll_touch() {
         } else if (vertical && dy > 0 && screen == Screen::ElmConnect) {
           target = elmReturnScreen;
         } else if (horizontal) {
-          target = otherMainScreen(screen);
+          // Свайп влево (dx < 0) листает карусель вперёд, вправо — назад.
+          target = carouselMainScreen(screen, dx < 0);
         }
 
         if (target != screen) {
@@ -1345,7 +1482,7 @@ void poll_touch() {
 }
 
 // Пин BOOT — резервная кнопка: с модального экрана (ELM/About) уходит
-// на дашборд, иначе переключает Основной ↔ Замер, как горизонтальный свайп.
+// на дашборд, иначе делает один шаг вперёд по карусели (Dash→Drag→Diag→Dash).
 void poll_button() {
   static bool last = true;
   bool level = digitalRead(BTN_PIN) == LOW;
@@ -1381,6 +1518,11 @@ void switchScreen(Screen next) {
     elm_set_race_mode(false);
     dragSampleSeen = false;
   }
+  if (prev == Screen::Diag) {
+    // DTC опрашиваем только пока экран открыт; уходя, сбрасываем старый список.
+    elm_set_diag_mode(false);
+    diagScreenDirty = true;
+  }
 
   touch.lastTapAt = 0;  // новая серия тапов после смены экрана
   static_drawn = false;
@@ -1406,6 +1548,12 @@ void switchScreen(Screen next) {
     dragScreenDirty = true;
     lastDragState = drag_state();
     draw_drag_screen();
+  } else if (screen == Screen::Diag) {
+    // Race и diag взаимно исключаются в elmTask: race важнее для замера.
+    elm_set_diag_mode(true);
+    diagScreenDirty = true;
+    lastDiagDraw = 0;
+    draw_diag_screen();
   } else if (screen == Screen::About) {
     draw_about_screen();
   } else {
@@ -1461,6 +1609,8 @@ void ui_init() {
   dragScreenDirty = true;
   lastDragState = DragState::Disabled;
   dragSampleSeen = false;
+  lastDiagDraw = 0;
+  diagScreenDirty = true;
 }
 
 // Вызывается из BLE-задачи. Только сохраняет снимок под мьютексом; сама отрисовка
@@ -1588,6 +1738,7 @@ void ui_loop() {
     if (screen == Screen::About) draw_about_screen();  // модель правится в вебе
     else if (screen == Screen::ElmConnect) elm_screen_dirty = true;
     else if (screen == Screen::Drag) dragScreenDirty = true;
+    else if (screen == Screen::Diag) diagScreenDirty = true;
   }
   perf_add(PERF_UI_SETUP, micros() - t);
 
@@ -1628,8 +1779,9 @@ void ui_loop() {
   // Отмечаем конец анимации, чтобы вернуться к частичному выводу кадра.
   if (connected && !sweep_done) sweep_done = true;
 
-  // На экране замера стартовая анимация не нужна: там своя синтетика или ELM.
-  if (screen != Screen::Drag && !connected && !sweep_done && now - last_sweep_ms >= SWEEP_INTERVAL_MS) {
+  // На Drag и Diag стартовая анимация не нужна: там свои данные или ELM.
+  if (screen != Screen::Drag && screen != Screen::Diag && !connected && !sweep_done &&
+      now - last_sweep_ms >= SWEEP_INTERVAL_MS) {
     last_sweep_ms = now;
 
     int s = sweep_step;
@@ -1660,7 +1812,7 @@ void ui_loop() {
   }
 
   if ((!connected || screen == Screen::ElmConnect) && screen != Screen::Drag &&
-      now - last_dot_ms >= DOT_PERIOD_MS) {
+      screen != Screen::Diag && now - last_dot_ms >= DOT_PERIOD_MS) {
     last_dot_ms = now;
     dot_phase = (dot_phase + 1) % 3;
     dirty = true;
@@ -1717,6 +1869,15 @@ void ui_loop() {
       lastDragDraw = now;
       dragScreenDirty = false;
       draw_drag_screen();
+    }
+  } else if (screen == Screen::Diag) {
+    // На всякий случай держим флаг включённым: если ELM инициализировался уже
+    // после входа на экран, профиль применится на ближайшем такте elmTask.
+    elm_set_diag_mode(true);
+    if (diagScreenDirty || now - lastDiagDraw >= 250) {
+      lastDiagDraw = now;
+      diagScreenDirty = false;
+      draw_diag_screen();
     }
   } else if (screen == Screen::ElmConnect) {
     // Вывод всего экрана стоит ~50 мс; не делаем его на каждый шаг точек.

@@ -34,11 +34,12 @@
 - [x] BLE scan/connect + AT init implemented in `src/elm327.cpp`
 - [x] OBD polling: screen-dependent profiles — Dash requests fast PIDs as often as
   possible plus `0105`/`ATRV` alternating once per second (each parameter every 2 s);
-  Drag requests only RPM and speed; automatic fallback to separate `010C`/`010D` if
+  Drag requests only RPM and speed; Diag adds a Mode 03 DTC query every 5 s while
+  the screen is open; automatic fallback to separate `010C`/`010D` if
   multi-PID is unsupported (the adapter answers `7F 01 12` to `010C0D`)
 - [x] Display update: incremental RPM arc and dirty-rectangle sprite pushes instead of full-frame flush
 - [x] One-shot startup sweep, no endless demo
-- [x] Navigation: from Dash swipe up opens ELM Monitor, swipe down opens About (former read-only Settings); swipe down on ELM and swipe up on About go back; left/right toggles Dash <-> Drag; vertical swipes ignored on Drag
+- [x] Navigation: from Dash swipe up opens ELM Monitor, swipe down opens About (former read-only Settings); swipe down on ELM and swipe up on About go back; swipe left cycles Dash -> Drag -> Diag -> Dash forward, swipe right cycles it backward; vertical swipes ignored on Drag/Diag; BOOT always moves one step forward
 - [x] ELM Monitor shows scan results while searching/connecting, and connected adapter
   info (name, address, address type, protocol, RSSI, uptime) once AT init is done;
   opening the screen does not start a scan, `Scan` button does
@@ -46,6 +47,9 @@
 - [x] Persistent ELM connection log in LittleFS (`log`, `log all`, `clear` over USB)
 - [x] Drag screen: idle wait, speed-based launch, 10 km/h splits, per-target best; every
   raw sample is saved to its own CSV in `/drag/` (last 20 runs)
+- [x] Diag screen: already supported values (RPM, speed, coolant, voltage) plus stored
+  DTC status/list from Service 03; `elm_set_diag_mode()` is a flag-only API, DTC is
+  fetched in `elmTask` under `foundMux` and read by UI via `elm_get_dtc()`
 - [x] Wi-Fi AP with a shared page style: root with SETTINGS / DRAG LOG / ELM LOG buttons,
   mobile-friendly config form at `/settings` (POST + PRG redirect), drag page at `/drag`
   with VIEW / DOWNLOAD / DELETE buttons in one row per run, a chart+table viewer at
