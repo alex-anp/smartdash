@@ -82,7 +82,12 @@
 
 ## UI snapshot
 
-- Outer RPM arc: continuous fill, radii 160..176, 150°..390°, zones 8k/10k
+- Outer RPM arc: continuous fill, radii 160..176, 150°..390°, zones 8k/10k;
+  active rpm uses 70% of the zone color, the inactive part 10% (see `RPM_*_BRIGHTNESS`);
+  scale ends are square;
+  the hot end carries a red radial strip 2 px outside and 9 px inside the arc (to RPM scale outer edge)
+  (`RPM_MARKER_*`), moved incrementally with the fill and clipped to the scale
+  angles (also drawn at 0 rpm)
 - Inner scale: ticks every 1000 rpm, labels every 2000 rpm, radii 138..150
 - Speed: 0..99 seven-segment digits; 0..9 uses one centered digit
 - Bottom: coolant color thresholds <60 / 60..90 / >90, voltage <11 / 11..12 / 12..15 / >15

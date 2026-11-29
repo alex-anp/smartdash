@@ -2,7 +2,9 @@
  * Отрисовка дашборда и обработка ввода.
  *
  * Компоновка рассчитана на круглую панель 360x360:
- *   - внешняя дуга : сплошной индикатор RPM, радиусы 160..176, 150°..390°
+ *   - внешняя дуга : сплошной индикатор RPM, радиусы 160..176, 150°..390°;
+ *                   неактивная часть окрашена приглушённым цветом зоны,
+ *                   на горящем конце — красная полоска
  *   - внутренняя шкала: риски каждые 1000 об/мин, подписи каждые 2000, радиусы 138..150
  *   - центр        : семисегментная скорость 0..99 км/ч
  *   - низ          : температура, напряжение и статус ELM
@@ -43,7 +45,21 @@ constexpr int RPM_ARC_R_OUT = 176;
 constexpr int RPM_ARC_R_IN = 160;
 constexpr float RPM_ARC_START = 150.0f;  // всего 240 градусов
 constexpr float RPM_ARC_SWEEP = 240.0f;
-constexpr uint16_t RPM_ARC_BG_COLOR = 0x2104;
+
+// Красный указатель на горящем конце заливки: радиальная полоска, выступающая
+// за внутренний и внешний край дуги. Внутрь она заходит дальше, чем наружу.
+constexpr uint16_t RPM_MARKER_COLOR = TFT_RED;
+constexpr int RPM_MARKER_W = 4;        // толщина по касательной
+constexpr int RPM_MARKER_EXTEND_OUT = 2;  // выступ наружу
+constexpr int RPM_MARKER_EXTEND_IN = 9;   // выступ внутрь до внешнего края шкалы RPM (r=150)
+constexpr int RPM_MARKER_R_OUT = RPM_ARC_R_OUT + RPM_MARKER_EXTEND_OUT;  // 178
+constexpr int RPM_MARKER_R_IN = RPM_ARC_R_IN - RPM_MARKER_EXTEND_IN;     // 151
+// Растр fillArc захватывает радиус r ± 0.5 px. Чтобы стирание выступа не
+// задевало саму дугу (176/160), чёрные полосы идут 177..178 и 159..151.
+constexpr int RPM_ERASE_OUT_IN = RPM_ARC_R_OUT + 1;
+constexpr int RPM_ERASE_IN_OUT = RPM_ARC_R_IN - 1;
+// Незаполненная часть дуги окрашивается приглушённым цветом своей зоны:
+// яркая заливка оборотов рисуется поверх неё.
 
 // Отдельная внутренняя шкала: риски каждые 1000 об/мин, цифры каждые 2000.
 // Меньший радиус делает её читаемой и не задевает закрашенную дугу.
@@ -326,8 +342,8 @@ void markArcDirty(float fromAngle, float toAngle) {
   auto addPoint = [&](float deg) {
     const float a = deg * (float)M_PI / 180.0f;
     const float ca = cosf(a), sa = sinf(a);
-    // Оба края кольца; промежуточные радиусы лежат внутри их биссектрисы.
-    for (int r : {RPM_ARC_R_OUT, RPM_ARC_R_IN}) {
+    // Оба края кольца плюс выступ указателя; промежуточные радиусы внутри.
+    for (int r : {RPM_MARKER_R_OUT, RPM_MARKER_R_IN}) {
       const int x = SCREEN_CENTER_X + (int)lroundf(ca * r);
       const int y = SCREEN_CENTER_Y + (int)lroundf(sa * r);
       if (x < minX) minX = x;
@@ -342,13 +358,14 @@ void markArcDirty(float fromAngle, float toAngle) {
   addDirtyRect(minX - 2, minY - 2, maxX - minX + 5, maxY - minY + 5);
 }
 
-// Незакрашенная часть тахометра. Рисуется только в статике и при полном
-// обновлении дуги; при обычном изменении RPM стирается лишь изменившийся кусок.
+// Неактивная часть тахометра: по всей дуге приглушённый цвет зоны. Рисуется
+// только в статике и при полном обновлении; при обычном изменении RPM кусок
+// дуги перекрашивается в цвет своей зоны.
+void fillArcRange(int rpmFrom, int rpmTo, uint16_t color);  // определено ниже
+void drawRpmBgRange(int from, int to);                     // определено ниже
+
 void draw_arc_bg() {
-  auto& d = g();
-  d.fillArc(SCREEN_CENTER_X, SCREEN_CENTER_Y, RPM_ARC_R_OUT, RPM_ARC_R_IN, RPM_ARC_START,
-            RPM_ARC_START + RPM_ARC_SWEEP, RPM_ARC_BG_COLOR);
-  markArcDirty(RPM_ARC_START, RPM_ARC_START + RPM_ARC_SWEEP);
+  drawRpmBgRange(0, gSettings.rpmMax);
 }
 
 void draw_rpm_scale() {
@@ -394,7 +411,33 @@ void draw_rpm_scale() {
 
 // Внешние зоны индикатора. Границы берутся из настроек: красная зона начинается
 // через SETTINGS_RPM_ZONE_SPAN об/мин после redline.
-struct RpmZone { int from; int to; uint16_t color; };
+// color  — активная заливка текущих оборотов;
+// bgColor — ещё более приглушённый цвет той же зоны для неактивной части дуги.
+struct RpmZone { int from; int to; uint16_t color; uint16_t bgColor; };
+
+// Яркость зон в процентах от базового цвета TFT_*: активная заливка и подложка.
+constexpr uint8_t RPM_ACTIVE_BRIGHTNESS = 70;
+constexpr uint8_t RPM_IDLE_BRIGHTNESS = 10;
+
+// Масштабировать каждый канал RGB565 на percent без переноса битов между каналами.
+constexpr uint16_t rpmColor(uint16_t c, uint8_t percent) {
+  return (uint16_t)((((((c & 0xF800) >> 11) * percent / 100) << 11)) |
+                    (((((c & 0x07E0) >> 5) * percent / 100) << 5)) |
+                    (((c & 0x001F) * percent / 100)));
+}
+
+void getRpmZones(RpmZone zones[3]) {
+  const int mid = min(gSettings.rpmRedline + SETTINGS_RPM_ZONE_SPAN, gSettings.rpmMax);
+  const uint16_t green = TFT_GREEN;
+  const uint16_t orange = TFT_ORANGE;
+  const uint16_t red = TFT_RED;
+  zones[0] = {0, gSettings.rpmRedline, rpmColor(green, RPM_ACTIVE_BRIGHTNESS),
+              rpmColor(green, RPM_IDLE_BRIGHTNESS)};
+  zones[1] = {gSettings.rpmRedline, mid, rpmColor(orange, RPM_ACTIVE_BRIGHTNESS),
+              rpmColor(orange, RPM_IDLE_BRIGHTNESS)};
+  zones[2] = {mid, gSettings.rpmMax, rpmColor(red, RPM_ACTIVE_BRIGHTNESS),
+              rpmColor(red, RPM_IDLE_BRIGHTNESS)};
+}
 
 // Залить один интервал дуги и пометить только его границы как грязные.
 void fillArcRange(int rpmFrom, int rpmTo, uint16_t color) {
@@ -403,19 +446,27 @@ void fillArcRange(int rpmFrom, int rpmTo, uint16_t color) {
   if (rpmFrom >= rpmTo) return;
   const float a0 = rpm_angle(rpmFrom);
   const float a1 = rpm_angle(rpmTo);
-  g().fillArc(SCREEN_CENTER_X, SCREEN_CENTER_Y, RPM_ARC_R_OUT, RPM_ARC_R_IN, a0, a1, color);
+  g().fillArc(SCREEN_CENTER_X, SCREEN_CENTER_Y, RPM_ARC_R_OUT, RPM_ARC_R_IN,
+              a0, a1, color);
   markArcDirty(a0, a1);
 }
 
-// Цветной участок [from, to] с разбивкой по зонам. Зоны считаются от текущих
+// Неактивная часть дуги [from, to] с разбивкой по зонам.
+void drawRpmBgRange(int from, int to) {
+  RpmZone zones[3];
+  getRpmZones(zones);
+  for (const auto& z : zones) {
+    const int a = max(from, z.from);
+    const int b = min(to, z.to);
+    if (a < b) fillArcRange(a, b, z.bgColor);
+  }
+}
+
+// Яркий участок [from, to] с разбивкой по зонам. Зоны считаются от текущих
 // настроек, поэтому после их изменения статику нужно перерисовать целиком.
 void drawRpmColorRange(int from, int to) {
-  const int mid = min(gSettings.rpmRedline + SETTINGS_RPM_ZONE_SPAN, gSettings.rpmMax);
-  const RpmZone zones[] = {
-      {0, gSettings.rpmRedline, TFT_GREEN},
-      {gSettings.rpmRedline, mid, TFT_ORANGE},
-      {mid, gSettings.rpmMax, TFT_RED},
-  };
+  RpmZone zones[3];
+  getRpmZones(zones);
   for (const auto& z : zones) {
     const int a = max(from, z.from);
     const int b = min(to, z.to);
@@ -423,22 +474,69 @@ void drawRpmColorRange(int from, int to) {
   }
 }
 
+// Угловая полуширина полоски: на среднем радиусе дуги она даёт ~RPM_MARKER_W px.
+float rpmMarkerHalfAngle() {
+  const float rMid = (RPM_ARC_R_OUT + RPM_ARC_R_IN) / 2.0f;
+  return asinf((RPM_MARKER_W / 2.0f) / rMid) * 180.0f / (float)M_PI;
+}
+
+// Углы полоски ограничиваются шкалой: иначе у нуля и у максимума её клин
+// заходит за торец дуги, а стирание восстанавливает цвет только внутри дуги.
+void rpmMarkerAngles(int rpm, float& from, float& to) {
+  const float a = rpm_angle(rpm);
+  const float half = rpmMarkerHalfAngle();
+  from = max(a - half, RPM_ARC_START);
+  to = min(a + half, RPM_ARC_START + RPM_ARC_SWEEP);
+}
+
+// Красная полоска на горящем конце заливки. Выходит за оба края дуги, но не
+// выходит за пределы шкалы. Рисуется и на нуле.
+void drawRpmMarker(int rpm) {
+  rpm = constrain(rpm, 0, gSettings.rpmMax);
+  float a0, a1;
+  rpmMarkerAngles(rpm, a0, a1);
+  if (a0 >= a1) return;
+  g().fillArc(SCREEN_CENTER_X, SCREEN_CENTER_Y, RPM_MARKER_R_OUT, RPM_MARKER_R_IN,
+              a0, a1, RPM_MARKER_COLOR);
+  markArcDirty(a0, a1);
+}
+
+// Стереть предыдущую полоску: середина возвращается цвету зоны (до указателя
+// была заливка, после — приглушённая подложка), выступы вне дуги — чёрному фону.
+void eraseRpmMarker(int rpm) {
+  rpm = constrain(rpm, 0, gSettings.rpmMax);
+  float a0, a1;
+  rpmMarkerAngles(rpm, a0, a1);
+  const int dRpm = (int)ceilf(rpmMarkerHalfAngle() / RPM_ARC_SWEEP * gSettings.rpmMax);
+  drawRpmColorRange(max(rpm - dRpm, 0), rpm);
+  drawRpmBgRange(rpm, min(rpm + dRpm, gSettings.rpmMax));
+  auto& d = g();
+  d.fillArc(SCREEN_CENTER_X, SCREEN_CENTER_Y, RPM_MARKER_R_OUT, RPM_ERASE_OUT_IN,
+            a0, a1, TFT_BLACK);
+  d.fillArc(SCREEN_CENTER_X, SCREEN_CENTER_Y, RPM_ERASE_IN_OUT, RPM_MARKER_R_IN,
+            a0, a1, TFT_BLACK);
+  markArcDirty(a0, a1);
+}
+
 // Полная перерисовка дуги (после смены экрана/статики).
 void draw_rpm(int rpm) {
   rpm = constrain(rpm, 0, gSettings.rpmMax);
   draw_arc_bg();
   drawRpmColorRange(0, rpm);
+  drawRpmMarker(rpm);
 }
 
-// Инкрементальное обновление: при росте заливаем только новый участок,
-// при падении — стираем только убранный. Вместо ~(352×264) пикселей обычно
-// перерисовываются единицы градусов дуги.
+// Инкрементальное обновление: при росте заливаем только новый участок активным
+// цветом зоны, при падении возвращаем убранный в приглушённый цвет. Указатель
+// переносим на новый конец заливки.
 void update_rpm(int oldRpm, int newRpm) {
   oldRpm = constrain(oldRpm, 0, gSettings.rpmMax);
   newRpm = constrain(newRpm, 0, gSettings.rpmMax);
   if (newRpm == oldRpm) return;
-  if (newRpm < oldRpm) fillArcRange(newRpm, oldRpm, RPM_ARC_BG_COLOR);
+  eraseRpmMarker(oldRpm);
+  if (newRpm < oldRpm) drawRpmBgRange(newRpm, oldRpm);
   else drawRpmColorRange(oldRpm, newRpm);
+  drawRpmMarker(newRpm);
 }
 
 // Семисегментная цифра из скруглённых прямоугольников. Битовые маски — классическая
