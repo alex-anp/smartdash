@@ -16,8 +16,7 @@ namespace {
 constexpr int IDLE_RPM_MIN = 1500;
 constexpr int IDLE_RPM_MAX = 2500;
 constexpr uint32_t IDLE_HOLD_MS = 800;     // сколько держать холостые перед-arm
-constexpr int RPM_JUMP = 600;              // рост оборотов от холостых
-constexpr int MIN_LAUNCH_SPEED = 3;        // защита от «газовки» на месте; старт по скорости
+constexpr int RPM_JUMP = 600;              // рост оборотов от холостых = старт заезда
 constexpr uint32_t RUN_TIMEOUT_MS = 60000; // защита от вечного замера
 constexpr int STALL_RPM = 1000;            // ниже — считаем, что мотор заглох
 constexpr int RPM_DROP_FINISH = 800;       // сброс оборотов = конец заезда
@@ -29,11 +28,7 @@ DragResult result;
 uint16_t target = DRAG_TARGET_DEFAULT;
 uint32_t idleSince = 0;
 int idleRpm = 0;
-uint32_t launchT = 0;
-uint32_t launchSpeedT = 0;   // интерполированный момент пересечения скорости старта
-uint32_t launchRpmT = 0;     // момент скачка оборотов, подтвердившего старт
-bool launchSpeedSeen = false;
-bool launchRpmSeen = false;
+uint32_t launchT = 0;        // момент скачка оборотов, с него идёт таймер
 int runPeakRpm = 0;          // максимум оборотов в заезде — от него ищем сброс
 
 bool havePrev = false;
@@ -75,10 +70,6 @@ void drag_begin(uint16_t t) {
   idleSince = 0;
   idleRpm = 0;
   launchT = 0;
-  launchSpeedT = 0;
-  launchRpmT = 0;
-  launchSpeedSeen = false;
-  launchRpmSeen = false;
   runPeakRpm = 0;
   havePrev = false;
   savedSplits = 0;
@@ -119,28 +110,18 @@ void drag_feed(uint32_t t_ms, int rpm, int speed_kmh, bool connected) {
     } else {
       idleSince = 0;
     }
-  } else if (state == DragState::Armed) {
-    int threshold = idleRpm + RPM_JUMP;
-    // Рост оборотов может быть просто газовкой на месте, поэтому старт —
-    // по пересечению скорости 3 км/ч, подтверждённый скачком оборотов.
-    // События могут прийти в любом порядке: если мотоцикл уже катился на
-    // холостых, таймер должен идти с момента газовки, а не с раннего
-    // пересечения скорости (иначе результат завышается).
-    if (!launchSpeedSeen && speed_kmh >= MIN_LAUNCH_SPEED) {
-      launchSpeedT = (havePrev && prevSpeed < MIN_LAUNCH_SPEED && speed_kmh > prevSpeed)
-                         ? crossTime(prevT, prevSpeed, t_ms, speed_kmh, MIN_LAUNCH_SPEED)
-                         : t_ms;
-      launchSpeedSeen = true;
-    }
-    if (!launchRpmSeen && rpm >= threshold) {
-      launchRpmT = t_ms;
-      launchRpmSeen = true;
-    }
-    if (launchSpeedSeen && launchRpmSeen) {
-      launchT = max(launchSpeedT, launchRpmT);
-      state = DragState::Running;
-    }
-  } else if (state == DragState::Running) {
+  }
+
+  // Старт только по оборотам: водитель открыл газ. Скорость в запуске не
+  // участвует, поэтому время до трогания входит в результат. Требование выйти
+  // за верхнюю границу холостых не даёт стартовать от дрожания холостых,
+  // когда последний «холостой» сэмпл был ближе к 1500 об/мин.
+  if (state == DragState::Armed && rpm > IDLE_RPM_MAX && rpm >= idleRpm + RPM_JUMP) {
+    launchT = t_ms;
+    state = DragState::Running;
+  }
+
+  if (state == DragState::Running) {
     if (rpm > runPeakRpm) runPeakRpm = rpm;
     // Максимум скорости и момент его достижения остаются на экране после финиша.
     if (speed_kmh > result.peak_speed) {
@@ -171,17 +152,16 @@ void drag_feed(uint32_t t_ms, int rpm, int speed_kmh, bool connected) {
                rpm <= runPeakRpm - RPM_DROP_FINISH) {
       // Сброс оборотов после разгона — конец заезда, даже если до выбранной
       // цели не доехали. Фиксируем последнюю пересечённую отметку: она и есть
-      // реальный интервал, который удалось проехать. Если не доехали даже до
-      // 10 км/ч, фиксируем время до сброса с целью = порогу старта.
+      // реальный интервал, который удалось проехать. Если не пройдена ни одна
+      // отметка, это была разгазовка на месте — результат аннулируется.
       const int idx = savedSplits - 1;
-      if (idx >= 0) {
+      if (idx < 0) {
+        abortRun(DragAbort::NoLaunch);
+      } else {
         result.target = (idx + 1) * DRAG_SPLIT_STEP;
         result.total_cs = result.split_cs[idx];
-      } else {
-        result.target = MIN_LAUNCH_SPEED;
-        result.total_cs = elapsedAt(t_ms);
+        state = DragState::Finished;
       }
-      state = DragState::Finished;
     } else if (elapsedAt(t_ms) > RUN_TIMEOUT_MS / 10) {
       abortRun(DragAbort::Timeout);
     }
@@ -224,6 +204,7 @@ const char* drag_abort_text(DragAbort a) {
     case DragAbort::Timeout:  return "TIMEOUT";
     case DragAbort::LinkLost: return "ELM LOST";
     case DragAbort::Stall:    return "STALL";
+    case DragAbort::NoLaunch: return "NO LAUNCH";
     default:                  return "ABORT";
   }
 }

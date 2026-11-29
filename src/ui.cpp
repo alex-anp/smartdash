@@ -1692,7 +1692,14 @@ void ui_loop() {
       if (st == DragState::Armed && lastDragState == DragState::Waiting) {
         storage_drag_begin(drag_result().target, cur.t_ms);
       }
-      if (st == DragState::Finished || st == DragState::Aborted) {
+      if (st == DragState::Aborted && drag_result().abort == DragAbort::NoLaunch) {
+        // Разгазовка на месте: ни одной отметки не пройдено. Удаляем начатый
+        // CSV и возвращаемся к ожиданию холостых без записи в NVS и журнал.
+        storage_drag_reset();
+        drag_begin();
+        dragSampleSeen = false;
+        st = drag_state();
+      } else if (st == DragState::Finished || st == DragState::Aborted) {
         DragResult r = drag_result();
         String splits;
         for (int i = 0; i < DRAG_MAX_SPLITS; i++) {
