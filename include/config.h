@@ -58,15 +58,8 @@
 #define RPM_REDLINE 8000
 #define RPM_MAX 12000  // верхняя граница тахометра
 
-// Единицы измерения. Сейчас рендер зафиксирован на km/h и °C; эти флаги
-// фиксируют направление для будущего экрана настроек (пока не используются).
-#define USE_KMH true
-#define USE_CELSIUS true
-
-// ELM. Автоподключение использует адрес из NVS; интервал переподключения в
-// src/elm327.cpp задан отдельно, чтобы BLE-задача реагировала без вызова API.
-#define ELM_AUTO_CONNECT true
-#define ELM_RECONNECT_INTERVAL 3000
+// Единицы измерения фиксированы рендером: km/h и °C. Флагов mph/°F здесь нет
+// нарочно — они появились бы только вместе с поддержкой этих единиц.
 
 // Период сводки длительностей циклов в журнал (см. src/perf.cpp).
 // 5 с вместо 2 с реже дёргают LittleFS; редкие erase заметнее на >=5 с.
@@ -86,6 +79,5 @@
 // Геометрия UI
 #define SCREEN_CENTER_X (SCREEN_WIDTH / 2)
 #define SCREEN_CENTER_Y (SCREEN_HEIGHT / 2)
-#define SCREEN_RADIUS   (SCREEN_WIDTH / 2)
 
 #endif

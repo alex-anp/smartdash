@@ -64,7 +64,8 @@ class LGFX : public lgfx::LGFX_Device {
     }
 
     {
-      // Подсветка через PWM. display_set_brightness() переводит проценты в 0..255.
+      // Подсветка через PWM; яркость задаётся одним фиксированным уровнем в
+      // display_init() — регулятора в настройках пока нет.
       auto cfg = _light.config();
       cfg.pin_bl = TFT_BLK;
       cfg.invert = false;
@@ -116,11 +117,4 @@ void display_init() {
 void display_set_rotation(int degrees) {
   int r = constrain(degrees / 90, 0, 3);
   gfx.setRotation((uint_fast8_t)r);
-}
-
-void display_clear(uint16_t color) { gfx.fillScreen(color); }
-
-void display_set_brightness(uint8_t percent) {
-  if (percent > 100) percent = 100;
-  gfx.setBrightness((uint8_t)(percent * 255 / 100));
 }

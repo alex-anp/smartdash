@@ -58,7 +58,12 @@
   `/elm-log`. Catch-all DNS + probing redirects form a captive portal that opens the root
   page on connect
 - [x] WEB button on the About screen starts/stops AP, DNS and HTTP; `web_set_enabled()`
-  saves `cfg_web_enabled` and restores it on boot (default off, radio down when off)
+  saves `cfg_web_enabled` and restores it on boot (default off, radio down when off).
+  The radio switch itself takes hundreds of ms, so it runs in a short-lived task
+  pinned to core 0; `web_loop()` picks up the result and writes `webRunning`,
+  the CSRF token and NVS from the UI task, then redraws About via
+  `ui_web_state_changed()`. While it runs, the button shows STARTING/STOPPING and
+  `web_loop()` does not call `handleClient()`
 - [x] Values persisted in NVS: RPM max/redline, coolant/voltage thresholds, boot animation
   toggle, model name (defaults in `config.h`, inventory in `docs/SETTINGS.md`).
   On-device About shows device info and the WEB button only; web saves call
@@ -78,11 +83,14 @@
 
 ## Libraries
 
-- LovyanGFX 1.3.x (display + touch)
-- NimBLE-Arduino 2.5.x (BLE ELM327; 2.x avoids the core 3.x crash of NimBLE 1.4.3)
+- LovyanGFX 1.3.0 (display + touch) — resolved from `^1.2.7`
+- NimBLE-Arduino 2.5.2 (BLE ELM327; 2.x avoids the core 3.x crash of NimBLE 1.4.3)
+  — resolved from `^2.1.0`
 - WiFi + WebServer (built-in)
 - Preferences (built-in)
-- ArduinoJson 7.4.x (reserved for future config payloads)
+
+ArduinoJson was dropped from `lib_deps` on 2026-11-30: no source file included it.
+Re-add it together with the first code that actually parses or emits JSON.
 
 ## UI snapshot
 
@@ -103,10 +111,15 @@
 - Drag screen: fixed `DRAG MOD` title, status line between title and timer, line
   `speed - ss.cc` (live during the run, reached speed on finish), 10 rows
   (`km/h | time | split`). The run ends at the selected limit or on an RPM drop;
-  taps are ignored. In race mode
+  a double tap (two taps within 400 ms) resets the run: the unfinished CSV is
+  removed and the automaton goes back to waiting for idle. Other taps are ignored.
+  In race mode
   `elm327.cpp` polls only RPM and speed: `010C0D` when the adapter supports it,
   otherwise alternating `010C`/`010D` (some clones answer `7F 01 12` to the
-  combined request). Samples carry a `millis()` timestamp and `DashData` snapshots
+  combined request). A sample is published in the split mode only after `010D`
+  and only when both values are fresh, so the CSV never carries a new speed with
+  a stale RPM. Samples carry `t_ms` = midpoint of the request/response interval
+  (`t_tx_ms`/`t_rx_ms` are its bounds) and `DashData` snapshots
   are copied under a mutex so the UI never renders a half-updated sample.
 
 ## Wiring notes

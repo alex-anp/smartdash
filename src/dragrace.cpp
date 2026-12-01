@@ -33,7 +33,6 @@ int runPeakRpm = 0;          // максимум оборотов в заезд�
 
 bool havePrev = false;
 uint32_t prevT = 0;
-int prevRpm = 0;
 int prevSpeed = 0;
 
 int savedSplits = 0;
@@ -78,10 +77,6 @@ void drag_begin(uint16_t t) {
 void drag_cancel() {
   state = DragState::Disabled;
   havePrev = false;
-}
-
-bool drag_active() {
-  return state == DragState::Waiting || state == DragState::Armed || state == DragState::Running;
 }
 
 // t_ms — millis() в момент получения сэмпла, rpm/speed — значения OBD,
@@ -168,7 +163,6 @@ void drag_feed(uint32_t t_ms, int rpm, int speed_kmh, bool connected) {
   }
 
   prevT = t_ms;
-  prevRpm = rpm;
   prevSpeed = speed_kmh;
   havePrev = true;
 }

@@ -15,8 +15,12 @@
  *    температуру/напряжение раз в 2 с, Drag — только обороты и скорость, Diag —
  *    обычный опрос плюс редкий запрос DTC (Mode 03). Если клон не понимает
  *    010C0D (7F 01 12), быстрые PID уходят раздельно: 010C/010D.
- *  - Ответы приходят асинхронно в notifyCB(); rxBuf защищён rxMux, а список
- *    результатов сканирования — foundMux.
+ *  - Ответы приходят асинхронно в notifyCB() из задачи NimBLE-хоста: колбэк
+ *    пишет байты в кольцо фиксированного размера (rxMux), а rxBuf собирает и
+ *    разбирает только elmTask — строки не аллоцируются под критической секцией.
+ *    Список результатов сканирования защищён foundMux; состояние соединения
+ *    (connected/connecting/chrWrite/chrNotify/dash) изменяет только elmTask,
+ *    колбэки ставят лишь volatile-флаги.
  *
  * Разобранные значения передаются в UI через ui_set_data(); UI сам выполняет
  * отрисовку и никогда не обращается к BLE-объектам напрямую.
@@ -73,6 +77,7 @@ struct PendingAdv {
   char name[40];
   int8_t rssi = -127;
   uint8_t type = BLE_ADDR_PUBLIC;
+  bool byTarget = false;  // совпадение по сохранённому адресу, а не «любой ELM»
 };
 PendingAdv pendingAdv;
 portMUX_TYPE pendingAdvMux = portMUX_INITIALIZER_UNLOCKED;
@@ -111,6 +116,18 @@ portMUX_TYPE targetMux = portMUX_INITIALIZER_UNLOCKED;
 volatile bool requestDisconnect = false;  // запрос на сброс текущего соединения в elm_loop()
 volatile bool intentionalDisconnect = false;  // onDisconnect не должен считать это неудачей MAC
 
+// Колбэки NimBLE работают в своей задаче и потому только выставляют эти флаги, а
+// весь разбор делает elm_loop(). Иначе dash, cmdState, chrWrite/chrNotify и поля
+// плана повтора (retryAt/reconnectGap/steadyUntil) писались бы из двух задач
+// одновременно, а sendCmdAsync() в момент обрыва мог бы разыменовать уже
+// освобождённую характеристику.
+volatile bool linkLost = false;
+volatile bool linkLostWasConnected = false;
+volatile int linkLostReason = 0;
+volatile bool connectFailed = false;
+volatile int connectFailErr = 0;
+volatile bool scanEndedNoMatch = false;
+
 // Общий снимок, который читает draw_elm_screen() на ядре UI.
 ElmScanEntry found[MAX_FOUND];
 size_t foundCount = 0;
@@ -120,9 +137,16 @@ ElmDtcInfo dtc;  // последний ответ Mode 03, защищён тем
 uint32_t lastDtcPoll = 0;
 bool requestDtcSoon = false;  // первый DTC уходит сразу после включения диагностики
 
-// notifyCB() добавляет байты в BLE-задаче; readCmdResult() их там же и читает,
-// но мьютекс явно фиксирует границу на случай отладки и логирования.
+// notifyCB() вызывается из задачи NimBLE-хоста, а ответы разбирает elmTask.
+// Между ними — кольцевой буфер фиксированного размера: в колбэке нельзя трогать
+// String, потому что рост rxBuf сделал бы realloc под portENTER_CRITICAL, то есть
+// с отключёнными прерываниями. rxRing принимает байты, rxBuf собирает из них
+// ответ и принадлежит только elmTask.
 portMUX_TYPE rxMux = portMUX_INITIALIZER_UNLOCKED;
+constexpr size_t RX_RING_SIZE = 512;
+char rxRing[RX_RING_SIZE];
+size_t rxWriteIdx = 0;  // заполняет notifyCB
+size_t rxReadIdx = 0;   // выбирает elmTask
 
 void setStatus(ElmStatus s) { status = s; }
 
@@ -257,11 +281,15 @@ void scheduleRetry(bool immediate, bool directNext) {
     reconnectGap = PAUSE_MIN;
     retryAt = now;
   } else {
-    if (now >= steadyUntil && reconnectGap < PAUSE_MAX) {
+    // Сравнение через разность, а не напрямую: steadyUntil = millis() + STEADY_MS
+    // переполняется вместе с millis(), и тогда «окно стабильности» инвертировалось
+    // бы в обратную сторону.
+    const bool pastSteady = (int32_t)(now - steadyUntil) >= 0;
+    if (pastSteady && reconnectGap < PAUSE_MAX) {
       reconnectGap *= 2;
       if (reconnectGap > PAUSE_MAX) reconnectGap = PAUSE_MAX;
     }
-    retryAt = now + (now < steadyUntil ? PAUSE_MIN : reconnectGap);
+    retryAt = now + (pastSteady ? reconnectGap : PAUSE_MIN);
   }
   char addr[24];
   getTarget(addr, sizeof(addr));
@@ -335,11 +363,44 @@ void notePollResult(bool ok) {
   if (pollGap != prev) storage_log("POLL gap=%u", pollGap);
 }
 
-// Ответы ELM — куски обычного ASCII с завершающим приглашением '>'. Добавляем их
-// в rxBuf, а конечный автомат команд решает, когда ответ считается полным.
+// Сброс кольца без выделения памяти — безопасен и из колбэка NimBLE.
+void resetRxRing() {
+  portENTER_CRITICAL(&rxMux);
+  rxReadIdx = 0;
+  rxWriteIdx = 0;
+  portEXIT_CRITICAL(&rxMux);
+}
+
+// Перелить принятые байты в rxBuf. Только из elmTask: String растёт здесь, где
+// аллокации разрешены.
+void drainRxRing(String& dst) {
+  char chunk[128];
+  for (;;) {
+    portENTER_CRITICAL(&rxMux);
+    size_t got = 0;
+    while (got < sizeof(chunk) && rxReadIdx != rxWriteIdx) {
+      chunk[got++] = rxRing[rxReadIdx];
+      rxReadIdx = (rxReadIdx + 1) % RX_RING_SIZE;
+    }
+    portEXIT_CRITICAL(&rxMux);
+    if (got) dst.concat(chunk, (unsigned)got);
+    if (got < sizeof(chunk)) break;
+  }
+}
+
+// Ответы ELM — куски обычного ASCII с завершающим приглашением '>'. Кладём их в
+// кольцо, а конечный автомат команд в elmTask решает, когда ответ считается
+// полным.
 void notifyCB(NimBLERemoteCharacteristic*, uint8_t* data, size_t len, bool) {
   portENTER_CRITICAL(&rxMux);
-  for (size_t i = 0; i < len; i++) rxBuf += (char)data[i];
+  for (size_t i = 0; i < len; i++) {
+    const size_t next = (rxWriteIdx + 1) % RX_RING_SIZE;
+    // Кольцо полно: остаток не принимаем. Ответ без '>' уйдёт по таймауту и
+    // будет засчитан как неудачный — это корректнее, чем рваная строка.
+    if (next == rxReadIdx) break;
+    rxRing[rxWriteIdx] = (char)data[i];
+    rxWriteIdx = next;
+  }
   portEXIT_CRITICAL(&rxMux);
 }
 
@@ -385,11 +446,12 @@ class ScanCB : public NimBLEScanCallbacks {
     if (!match && !wanted[0] && compatible) match = true;
     if (match) {
       SD_LOG("[ELM] match %s %s\n", addr.c_str(), name.c_str());
-      storage_log("MATCH addr=%s name=%s rssi=%d target=%s", addr.c_str(),
-                  name.c_str(), d->getRSSI(), wanted[0] ? "saved" : "any");
+      // Строку MATCH пишет connectToAdv(): storage_log() берёт мьютекс и пишет в
+      // LittleFS, а этот колбэк выполняется в задаче NimBLE-хоста.
       NimBLEDevice::getScan()->stop();
       portENTER_CRITICAL(&pendingAdvMux);
       pendingAdv.valid = true;
+      pendingAdv.byTarget = wanted[0] != '\0';
       strncpy(pendingAdv.address, addr.c_str(), sizeof(pendingAdv.address) - 1);
       pendingAdv.address[sizeof(pendingAdv.address) - 1] = '\0';
       strncpy(pendingAdv.name, name.c_str(), sizeof(pendingAdv.name) - 1);
@@ -402,54 +464,39 @@ class ScanCB : public NimBLEScanCallbacks {
   }
 
   void onScanEnd(const NimBLEScanResults&, int) override {
-    if (!connected && !connecting && !doConnect) {
-      storage_log("SCAN end: no match");
-      scheduleRetry(false, false);
-    }
+    // scheduleRetry() пишет retryAt/reconnectGap/directConnectNext и тянет LittleFS:
+    // всё это делает elm_loop() по флагу, а не колбэк хост-задачи.
+    if (!connected && !connecting && !doConnect) scanEndedNoMatch = true;
   }
 };
 
-// Колбэк отключения должен сразу сбросить кэшированные характеристики и сообщить
-// UI; иначе после перезагрузки устройства были бы использованы устаревшие дескрипторы.
+// Колбэк отключения только фиксирует факт обрыва: он выполняется в задаче
+// NimBLE-хоста, а chrWrite/chrNotify, dash, cmdState и план повтора принадлежат
+// elmTask и разбираются в handleLinkLost().
 class ClientCB : public NimBLEClientCallbacks {
   void onConnect(NimBLEClient*) override {
     intentionalDisconnect = false;
     SD_LOGln("[ELM] connected");
-    storage_log("GATT onConnect");
+    // Отдельную строку в журнал отсюда не пишем: elm_loop() зовёт finishConnect()
+    // и логирует «GATT connected addr=...» — там есть и адрес.
   }
   void onDisconnect(NimBLEClient*, int reason) override {
     SD_LOGln("[ELM] disconnected");
-    storage_log("GATT onDisconnect reason=%d", reason);
     // Потеря во время поездки — норма (отключилось питание адаптера): это не
     // «не тот MAC», а значит не считаем неудачей и не уходим в scan any.
-    const bool wasConnected = connected;
-    chrWrite = nullptr;
-    chrNotify = nullptr;
+    linkLostWasConnected = connected;
+    linkLostReason = reason;
     connected = false;
-    connecting = false;
-    setStatus(ElmStatus::Idle);
-    cmdState = CMD_IDLE;
-    // Инициализация могла быть на полпути (INIT_WAIT): без сброса handleInit()
-    // бесконечно ждал бы ответ, который уже никогда не придёт.
-    initState = INIT_IDLE;
-    portENTER_CRITICAL(&rxMux);
-    rxBuf.clear();  // только сброс длины: без выделения памяти под мьютексом
-    portEXIT_CRITICAL(&rxMux);
-    dash.connected = false;
-    pushData(dash);
-    if (intentionalDisconnect) {
-      intentionalDisconnect = false;
-      storage_log("GATT disconnect by request, skip retry");
-      return;
-    }
-    if (wasConnected) {
-      targetFailCount = 0;
-      steadyUntil = millis() + STEADY_MS;
-      scheduleRetry(true, true);  // сразу тот же MAC, без сканирования
-    } else {
-      noteTargetFailure();
-      scheduleRetry(false, false);
-    }
+    linkLost = true;
+  }
+  // Обрыв асинхронного connect() NimBLE сообщает именно здесь, а не возвратом
+  // из connect(). Без этого connecting висел бы до CONNECT_TIMEOUT_MS, и каждая
+  // ветка ретраев растягивалась бы вдвое против расписания 2→4→8 с.
+  void onConnectFail(NimBLEClient*, int reason) override {
+    if (!connecting) return;  // отказ уже разобран cleanupLink() или таймаутом
+    SD_LOGln("[ELM] connect failed");
+    connectFailErr = reason;
+    connectFailed = true;
   }
 };
 
@@ -627,10 +674,9 @@ bool pickChars(NimBLEClient* c) {
 // Одновременно может быть только одна команда (cmdState == CMD_IDLE).
 bool sendCmdAsync(const String& cmd, uint32_t timeoutMs = CMD_TIMEOUT_MS) {
   if (!client || !client->isConnected() || !chrWrite || cmdState != CMD_IDLE) return false;
-  portENTER_CRITICAL(&rxMux);
-  rxBuf.clear();  // только сброс длины: без выделения памяти под мьютексом
-  rxBuf.reserve(128);  // ответы короткие: заранее выделяем место, без реаллокаций на каждый байт
-  portEXIT_CRITICAL(&rxMux);
+  resetRxRing();  // байты прошлого запроса не должны попасть в новый ответ
+  rxBuf.clear();  // setLen(0): ёмкость сохраняется, realloc не нужен
+  rxBuf.reserve(128);  // ответы короткие: заранее выделяем место без реаллокаций
   String out = cmd + "\r";
   // WRITE_REQ можно запрашивать только у характеристики с флагом WRITE.
   // У клонов с FFF1 = WRITE_NO_RSP старый код (!canWrite()) запрашивал
@@ -646,19 +692,14 @@ bool sendCmdAsync(const String& cmd, uint32_t timeoutMs = CMD_TIMEOUT_MS) {
 }
 
 // Ответ готов, когда пришло приглашение ELM '>' или истёк срок ожидания.
-// false означает «вызови позже», а не ошибку.
+// false означает «вызови позже», а не ошибку. Вызывается только из elmTask.
 bool readCmdResult(String& resp) {
   if (cmdState != CMD_WAIT) return false;
-  String tmp;
-  bool ready = false;
-  portENTER_CRITICAL(&rxMux);
-  if (rxBuf.indexOf('>') >= 0 || (millis() - cmdSentAt) > cmdTimeout) {
-    tmp = rxBuf;
-    ready = true;
-  }
-  portEXIT_CRITICAL(&rxMux);
-  if (!ready) return false;
-  resp = tmp;
+  drainRxRing(rxBuf);
+  if (rxBuf.indexOf('>') < 0 && (uint32_t)(millis() - cmdSentAt) <= cmdTimeout)
+    return false;
+  resp = rxBuf;
+  rxBuf.clear();  // setLen(0): ёмкость остаётся, следующий ответ допишется без realloc
   resp.replace('\r', '\n');
   cmdState = CMD_IDLE;
   return true;
@@ -807,7 +848,29 @@ bool respHasError(const String& s) {
 
 // 0100 считается удачным только если пришел ответ сервиса 41 — иначе ELM
 // не нашёл ECU на выбранном протоколе, и нужно попробовать следующий.
-bool respHasPid(const String& s) { return s.indexOf("41") >= 0 && !respHasError(s); }
+// Подстроку «41» в сыром ответе искать нельзя: на мёртвом протоколе в текст
+// попадают CAN-адреса вида 1DA1A041 и другой hex-мусор. Разбираем ответ на
+// токены (пробелы и переводы строк, `readCmdResult()` уже заменил CR на LF) и
+// требуем, чтобы токен именно начинался с «41»; префикс multi-frame «N:» снимаем.
+bool respHasPid(const String& s) {
+  if (respHasError(s)) return false;
+  const int n = s.length();
+  int i = 0;
+  while (i < n) {
+    while (i < n && (s[i] == ' ' || s[i] == '\n' || s[i] == '\t' || s[i] == '\r')) ++i;
+    int j = i;
+    while (j < n && s[j] != ' ' && s[j] != '\n' && s[j] != '\t' && s[j] != '\r') ++j;
+    if (j > i) {
+      String tok = s.substring(i, j);
+      tok.toUpperCase();
+      const int colon = tok.lastIndexOf(':');
+      if (colon >= 0) tok = tok.substring(colon + 1);
+      if (tok.startsWith("41") && tok.length() >= 2) return true;
+    }
+    i = j + 1;
+  }
+  return false;
+}
 
 // Продвинуть автомат AT-инициализации на один шаг. Ошибка на любом протоколе
 // не обрывает поиск сразу: перебираются ATSP5 -> ATSP4 -> ATSP0.
@@ -936,6 +999,14 @@ void finishConnect() {
 // Общий путь асинхронного подключения: и по найденному advertisement, и напрямую
 // к сохранённому MAC. connect(..., true) включает exchangeMTU и не блокирует UI.
 bool startConnect(const NimBLEAddress& addr, const String& addrText, uint8_t type, const char* how) {
+  // Пока попытка в пути, второй connect() на том же клиенте NimBLE отвергнет
+  // запрос (m_connStatus != DISCONNECTED), а эта ветка сбросила бы connecting и
+  // запланировала повтор. Поднявшееся соединение осталось бы без GATT discovery.
+  // Новую цель просто откладываем: needScanRestart вернёт нас в скан позже.
+  if (connecting) {
+    needScanRestart = true;
+    return false;
+  }
   connecting = true;
   intentionalDisconnect = false;
   setStatus(ElmStatus::Connecting);
@@ -995,6 +1066,8 @@ bool connectToAdv() {
   pendingAdv.valid = false;
   portEXIT_CRITICAL(&pendingAdvMux);
   if (!chosen.valid || !chosen.address[0]) return false;
+  storage_log("MATCH addr=%s name=%s rssi=%d target=%s", chosen.address, chosen.name,
+              (int)chosen.rssi, chosen.byTarget ? "saved" : "any");
   NimBLEAddress addr(chosen.address, chosen.type);
   rememberLink(String(chosen.address), chosen.type, true, String(chosen.name), chosen.rssi);
   return startConnect(addr, String(chosen.address), chosen.type, "adv");
@@ -1130,7 +1203,11 @@ bool handleFastReply(const String& resp, bool fresh) {
     notePollResult(fresh && valid);
     // Откат на раздельные PID — только когда пауза уже максимальна: иначе
     // missing 410C может быть просто признаком слишком короткой паузы.
-    if (fresh && !p.hasRpm && pollGap >= POLL_GAP_MAX_MS) {
+    // Условия достаточно, если адаптер вообще что-то ответил: клоны, которые
+    // отдают «7F 01 12» или «SEARCHING…BUS INIT…?» без приглашения '>', иначе
+    // никогда не набрали бы MULTI_FAIL_LIMIT и в гонке остался бы неверный запрос.
+    const bool answered = resp.length() > 0;
+    if (answered && !p.hasRpm && pollGap >= POLL_GAP_MAX_MS) {
       if (++multiFails >= MULTI_FAIL_LIMIT) {
         useMultiPid = false;
         cmdPidStep = 0;
@@ -1160,9 +1237,13 @@ bool handleFastReply(const String& resp, bool fresh) {
       dash.speed_kmh = bytes[0];
       hasSpeed = true;
     }
-    notePollResult(fresh && fastPairHasRpm && hasSpeed);
+    // Пару считаем сэмплом только когда пришли оба PID. Иначе в Drag ушёл бы
+    // свежий t_ms со старыми оборотами (или наоборот) и интерполяция
+    // старта/финиша испортилась бы — как и в multi-PID ветке выше.
+    const bool valid = fastPairHasRpm && hasSpeed;
+    notePollResult(fresh && valid);
     fastPairHasRpm = false;
-    return true;
+    return valid;
   }
   return false;  // useMultiPid мог переключиться посреди запроса
 }
@@ -1379,9 +1460,8 @@ void applyProfile() {
   }
 
   if (wasPolling) {
-    portENTER_CRITICAL(&rxMux);
+    resetRxRing();
     rxBuf.clear();  // reserve делает sendCmdAsync перед первой командой нового профиля
-    portEXIT_CRITICAL(&rxMux);
     cmdState = CMD_IDLE;
     cmdPidStep = 0;
     fastPairHasRpm = false;
@@ -1423,17 +1503,96 @@ void cleanupLink() {
   pushData(dash);
 }
 
+// Разбор обрыва связи, зафиксированного колбэком. Работает в elmTask: только эта
+// задача меняет chrWrite/chrNotify, cmdState, dash и поля плана повтора.
+void handleLinkLost() {
+  const bool wasConnected = linkLostWasConnected;
+  const int reason = linkLostReason;
+
+  // Если за это время поднялся новый канал, старый обрыв считаем недействительным:
+  // соединение разберёт блок connecting в этом же такте elm_loop().
+  if (client && client->isConnected()) {
+    intentionalDisconnect = false;
+    return;
+  }
+
+  storage_log("GATT onDisconnect reason=%d", reason);
+  // Кэшированные характеристики после разрыва невалидны: дескрипторы следующего
+  // подключения другие, а connect(..., deleteAttributes=true) освобождает старые
+  // объекты. Сбрасываем их здесь, а не в колбэке.
+  chrWrite = nullptr;
+  chrNotify = nullptr;
+  connected = false;
+  connecting = false;
+  setStatus(ElmStatus::Idle);
+  cmdState = CMD_IDLE;
+  // Инициализация могла быть на полпути (INIT_WAIT): без сброса handleInit()
+  // бесконечно ждал бы ответ, который уже никогда не придёт.
+  initState = INIT_IDLE;
+  resetRxRing();  // rxBuf принадлежит elmTask, но кольцо всё равно чистим
+  dash.connected = false;
+  pushData(dash);
+  if (intentionalDisconnect) {
+    intentionalDisconnect = false;
+    storage_log("GATT disconnect by request, skip retry");
+    return;
+  }
+  if (wasConnected) {
+    targetFailCount = 0;
+    steadyUntil = millis() + STEADY_MS;
+    scheduleRetry(true, true);  // сразу тот же MAC, без сканирования
+  } else {
+    noteTargetFailure();
+    scheduleRetry(false, false);
+  }
+}
+
 // Такт рабочей задачи, вызываемый elmTask каждые 2 мс. Запросы обрабатываются
 // по приоритету: сканирование -> подключение -> AT-инициализация -> смена
 // профиля -> опрос OBD -> пауза переподключения.
 void elm_loop() {
   if (requestDisconnect) cleanupLink();
 
+  // Первым делом разбираем обрыв: дальше идут уже операции «живого» канала.
+  if (linkLost) {
+    linkLost = false;
+    handleLinkLost();
+  }
+
+  // Обрыв асинхронного connect() разбираем здесь, а не в колбэке хост-задачи.
+  if (connectFailed) {
+    connectFailed = false;
+    const int err = connectFailErr;
+    if (connecting) {
+      storage_log("CONNECT fail err=%d addr=%s", err, pendingAddr.c_str());
+      connecting = false;
+      chrWrite = nullptr;
+      chrNotify = nullptr;
+      cmdState = CMD_IDLE;
+      initState = INIT_IDLE;
+      setStatus(ElmStatus::Idle);
+      noteTargetFailure();
+      scheduleRetry(false, false);
+    }
+  }
+
+  // Завершение скана без совпадения планировалось прямо из колбэка NimBLE —
+  // теперь только отсюда, чтобы retryAt/reconnectGap писал один владелец.
+  if (scanEndedNoMatch) {
+    scanEndedNoMatch = false;
+    storage_log("SCAN end: no match");
+    scheduleRetry(false, false);
+  }
+
   if (requestScanStart) {
     requestScanStart = false;
     // Этот вызов может блокироваться на сотни миллисекунд; он выполняется только
     // в BLE-задаче, поэтому цикл UI/тача его не дожидается.
-    NimBLEDevice::getScan()->start(SCAN_TIME_MS, false);
+    // Во время активной попытки подключения NimBLE вернёт BLE_HS_EBUSY, и тогда
+    // запрос скана оставляем на потом: иначе поиск глох бы до ручного тапа «Scan».
+    if (connecting || !NimBLEDevice::getScan()->start(SCAN_TIME_MS, false)) {
+      needScanRestart = true;
+    }
   }
 
   if (doConnect) {
@@ -1518,7 +1677,13 @@ void elm_loop() {
       } else {
         setStatus(ElmStatus::Scanning);
         SD_LOGln("[ELM] restart scan");
-        NimBLEDevice::getScan()->start(SCAN_TIME_MS, false);
+        // BLE_HS_EBUSY случается, если хост ещё не освободил скан после прошлой
+        // попытки. Без проверки результата флаг уже снят и поиск не возобновился
+        // бы до ручного тапа «Scan», поэтому запрос оставляем и откладываем его.
+        if (!NimBLEDevice::getScan()->start(SCAN_TIME_MS, false)) {
+          needScanRestart = true;
+          retryAt = now + PAUSE_MIN;
+        }
       }
     }
   }

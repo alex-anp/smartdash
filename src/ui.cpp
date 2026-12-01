@@ -240,6 +240,9 @@ TouchInput touch;
 // настройки правятся в веб-форме. web_loop() выставляет флаг, ui_loop()
 // инвалидирует кэши и перерисовывает экран (в частности, новую модель).
 bool settingsRedrawPending = false;
+// Радио WEB переключается в своей задаче; по этому флагу About перерисовывает
+// кнопку, когда состояние действительно изменилось.
+bool aboutRedrawPending = false;
 int appliedRotation = -1;  // уже применённый к панели поворот, градусы
 
 // Линейное преобразование RPM в угол с ограничением по текущей шкале.
@@ -331,7 +334,10 @@ void flushDirty() {
   if (!canvas_ok) { dirtyRectCount = 0; needFullFlush = false; return; }
   // Стартовая анимация меняет за 100 мс сразу дугу, скорость и низ — за 4 с
   // это десятки передач. Выводим её целым кадром: анимация не влияет на опрос.
-  if (needFullFlush || !sweep_done || !partialBuf) { flush(); return; }
+  // pushImageDMA() не транспонирует данные под поворот панели, а спрайт всегда
+  // лежит в раскладке rotation 0 — при ROTATION != 0 частичный вывод попал бы в
+  // чужую область. Полный кадр через pushSprite() поворот учитывает сам.
+  if (needFullFlush || !sweep_done || !partialBuf || appliedRotation != 0) { flush(); return; }
   if (dirtyRectCount == 0) return;
 
   for (uint8_t i = 0; i < dirtyRectCount; i++) partialFlushRect(dirtyRects[i]);
@@ -422,7 +428,7 @@ void draw_rpm_scale() {
     float a = rpm_angle(k * 1000) * (float)M_PI / 180.0f;
     int x = SCREEN_CENTER_X + (int)(cosf(a) * RPM_SCALE_LABEL_R);
     int y = SCREEN_CENTER_Y + (int)(sinf(a) * RPM_SCALE_LABEL_R);
-    char buf[4];
+    char buf[8];  // метки шкалы — тысячи оборотов (до 16), диапазон компилятору неизвестен
     snprintf(buf, sizeof(buf), "%d", k);
     d.drawString(buf, x, y, &EURO_Digits);
   }
@@ -859,7 +865,8 @@ void draw_bottom_lcd(int coolant_c, float volt, bool connected) {
 
 // Вариант 1: LED — оранжевые активные сегменты на чёрном фоне, неактивные
 // сегменты светло-серые. Иконки меняют цвет по порогам из README.
-void draw_bottom_led(int coolant_c, float volt, bool connected) {
+// Вызывается только при SMARTDASH_BOTTOM_STYLE=1, поэтому помечена maybe_unused.
+[[maybe_unused]] void draw_bottom_led(int coolant_c, float volt, bool connected) {
   auto& d = g();
   d.fillRect(BOTTOM_X, BOTTOM_Y, BOTTOM_W, BOTTOM_H, TFT_BLACK);
   addDirtyRect(BOTTOM_X, BOTTOM_Y, BOTTOM_W, BOTTOM_H);
@@ -1178,12 +1185,13 @@ void draw_drag_screen() {
 // Первый этап: уже поддерживаемые OBD-значения + статус DTC из Mode 03.
 // Профиль опроса включается только пока экран открыт (см. switchScreen).
 
-// Два байта DTC: два старших бита первого байта — категория P/C/B/U.
-// 0x0133 -> P0133, 0xC158 -> U0158.
+// Два байта DTC по SAE J2012: биты 15-14 — категория P/C/B/U, биты 13-12 —
+// старший разряд номера, затем младшая полубайта старшего байта (биты 11-8) и
+// целиком младший байт. 0x0133 -> P0133, 0xC158 -> U0158.
 void formatDtcCode(uint16_t code, char* out, size_t len) {
   static const char kind[4] = {'P', 'C', 'B', 'U'};
   snprintf(out, len, "%c%X%X%02X", kind[(code >> 14) & 3],
-           (code >> 12) & 3, (code >> 4) & 0xF, code & 0xFF);
+           (code >> 12) & 3, (code >> 8) & 0xF, code & 0xFF);
 }
 
 void draw_diag_screen() {
@@ -1334,11 +1342,16 @@ void draw_about_screen() {
   d.drawString(webOn ? web_ap_ssid().c_str() : "WEB DISABLED", SCREEN_CENTER_X, 264, 1);
 
   // Единственный интерактивный элемент экрана: радио включается только по тапу.
-  const uint16_t btnBg = webOn ? 0x0420 : 0x4208;
+  // Поднятие AP занимает сотни мс и делается в отдельной задаче, поэтому есть
+  // промежуточное состояние — иначе кажется, что тап не сработал.
+  const bool webBusy = web_is_busy();
+  const uint16_t btnBg = webBusy ? 0x6A40 : (webOn ? 0x0420 : 0x4208);
   d.fillRoundRect(WEB_BTN_X, WEB_BTN_Y, WEB_BTN_W, WEB_BTN_H, 8, btnBg);
-  d.setTextColor(webOn ? TFT_GREEN : TFT_BLACK, btnBg);
-  d.drawString(webOn ? "WEB ON - TAP TO DISABLE" : "WEB OFF - TAP TO ENABLE",
-               WEB_BTN_X + WEB_BTN_W / 2, WEB_BTN_Y + WEB_BTN_H / 2, 1);
+  d.setTextColor(webBusy ? TFT_BLACK : (webOn ? TFT_GREEN : TFT_BLACK), btnBg);
+  const char* btnText =
+      webBusy ? (web_is_requested() ? "WEB STARTING..." : "WEB STOPPING...")
+              : (webOn ? "WEB ON - TAP TO DISABLE" : "WEB OFF - TAP TO ENABLE");
+  d.drawString(btnText, WEB_BTN_X + WEB_BTN_W / 2, WEB_BTN_Y + WEB_BTN_H / 2, 1);
 
   d.setTextColor(0x8410, TFT_BLACK);
   d.drawString("SWIPE UP - BACK", SCREEN_CENTER_X, 340, 1);
@@ -1536,8 +1549,10 @@ void switchScreen(Screen next) {
 
   if (screen == Screen::ElmConnect) {
     connectTarget = "";
-    elm_screen_dirty = true;
-    last_elm_draw = 0;
+    // Экран нарисован здесь же и заканчивается flush(): флаги грязноты не ставим,
+    // иначе ui_loop() в этом же такте нарисовал бы и вывел второй полный кадр.
+    elm_screen_dirty = false;
+    last_elm_draw = millis();
     // Поиск/подключение живут в elmTask и продолжаются при любой навигации:
     // открытие или закрытие экрана не должно сбрасывать состояние сканера.
     draw_elm_screen();
@@ -1545,14 +1560,15 @@ void switchScreen(Screen next) {
     drag_begin();
     dragSampleSeen = false;
     elm_set_race_mode(elm_is_connected());
-    dragScreenDirty = true;
     lastDragState = drag_state();
+    dragScreenDirty = false;
+    lastDragDraw = millis();
     draw_drag_screen();
   } else if (screen == Screen::Diag) {
     // Race и diag взаимно исключаются в elmTask: race важнее для замера.
     elm_set_diag_mode(true);
-    diagScreenDirty = true;
-    lastDiagDraw = 0;
+    diagScreenDirty = false;
+    lastDiagDraw = millis();
     draw_diag_screen();
   } else if (screen == Screen::About) {
     draw_about_screen();
@@ -1636,31 +1652,11 @@ bool ui_get_data(DashData& out) {
   return true;
 }
 
-// Простой экран статуса оставлен для совместимости/отладки; обычный сценарий
-// идёт сразу к дашборду с мигающими точками ELM.
-void ui_show_search() {
-  auto& d = g();
-  d.fillScreen(TFT_BLACK);
-  d.setTextDatum(middle_center);
-  d.setTextColor(TFT_ORANGE, TFT_BLACK);
-  d.drawString("Searching ELM...", SCREEN_CENTER_X, SCREEN_CENTER_Y, 4);
-  flush();
-}
-
-// Открываем ELM Monitor только для просмотра состояния. Сам поиск и подключение
-// идут в фоновой задаче elmTask и не перезапускаются при смене экрана.
-void ui_show_elm_connect() { switchScreen(Screen::ElmConnect); }
-
-// Возврат на дашборд с принудительной перерисовкой спрайта.
-void ui_hide_elm_connect() { switchScreen(Screen::Dash); }
-
-// About — модальный экран, открывается свайпом вниз с Dash.
-void ui_show_about() { switchScreen(Screen::About); }
-void ui_hide_about() { switchScreen(Screen::Dash); }
-
 // Веб-форма сохранила новые значения. Обработка идёт в ui_loop(), чтобы не
 // рисовать из обработчика HTTP и не гнать полный кадр на каждое поле формы.
 void ui_settings_changed() { settingsRedrawPending = true; }
+
+void ui_web_state_changed() { aboutRedrawPending = true; }
 
 // Рендер по «грязным» виджетам. У каждого виджета своё сравнение с кэшем, чтобы
 // при изменении только напряжения или точки статуса не перерисовывать дугу RPM.
@@ -1691,9 +1687,13 @@ void ui_show_dash() {
   }
 
   if (dirty) {
-    if (drawn.speed_kmh != cur.speed_kmh) {
-      draw_speed(cur.speed_kmh);
-      drawn.speed_kmh = cur.speed_kmh;
+    // Сравниваем с тем же диапазоном, который реально рисуется: значение выше 99
+    // от мусорного ответа OBD считалось бы «изменившимся» на каждом сэмпле, хотя
+    // картинка не меняется.
+    const int shownSpeed = constrain(cur.speed_kmh, 0, 99);
+    if (drawn.speed_kmh != shownSpeed) {
+      draw_speed(shownSpeed);
+      drawn.speed_kmh = shownSpeed;
     }
     int phase = cur.connected ? -1 : dot_phase;
     // Блок показывает десятые доли вольта, поэтому сравниваем тоже десятые:
@@ -1865,7 +1865,11 @@ void ui_loop() {
       lastDragState = st;
       dragScreenDirty = true;
     }
-    if (dragScreenDirty || now - lastDragDraw >= 100) {
+    // Каждые 100 мс кадр нужен только пока идёт отсчёт: в ожидании, после финиша
+    // и без данных экран статичен, а каждая перерисовка — это fillScreen, ~45
+    // строк и полный вывод кадра из PSRAM.
+    const bool ticking = st == DragState::Running;
+    if (dragScreenDirty || (ticking && now - lastDragDraw >= 100)) {
       lastDragDraw = now;
       dragScreenDirty = false;
       draw_drag_screen();
@@ -1888,6 +1892,11 @@ void ui_loop() {
     }
   } else if (screen == Screen::About) {
     // Статическая: draw_about_screen() вызывается при входе и смене настроек.
+    // Кнопка WEB оживает отдельно — радио поднимается в своей задаче.
+    if (aboutRedrawPending) {
+      aboutRedrawPending = false;
+      draw_about_screen();
+    }
   } else {
     ui_show_dash();
   }

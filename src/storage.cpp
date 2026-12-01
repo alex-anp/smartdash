@@ -56,6 +56,13 @@ static const char* KEY_DRAG_RUN_SEQ = "drag_run_seq";
 static SemaphoreHandle_t dragMutex = nullptr;
 static File dragFile;
 static uint32_t dragSeq = 0;
+// Отсортированный по имени (то есть по номеру заезда) список файлов каталога
+// /drag. Перечисление каталога с выделением String стоит десятки миллисекунд, а
+// storage_drag_begin() вызывается из UI-задачи ровно на переходе в Armed — в
+// момент боевого старта замера. Поэтому каталог сканируется один раз, а дальше
+// список правится инкрементально.
+static std::vector<String> dragCache;
+static bool dragCacheValid = false;
 
 // Вызывается только под logMutex.
 static void ensureLogOpen() {
@@ -95,6 +102,16 @@ static String dragPath(const String& name) {
   return String(DRAG_DIR) + "/" + name;
 }
 
+// Вызывается только под dragMutex. Полный скан каталога — один раз, дальше
+// список правят storage_drag_begin()/remove()/clear().
+static const std::vector<String>& dragListCached() {
+  if (!dragCacheValid) {
+    dragCache = dragList();
+    dragCacheValid = true;
+  }
+  return dragCache;
+}
+
 void storage_init() {
   prefs.begin(NS, false);  // Namespace на чтение/запись
   if (!logMutex) logMutex = xSemaphoreCreateMutex();
@@ -121,6 +138,9 @@ void storage_init() {
     LittleFS.remove(dragPath(old.front()).c_str());
     old.erase(old.begin());
   }
+  // Тот же список оставляем в кэше, чтобы первый же заезд не сканировал каталог.
+  dragCache = old;
+  dragCacheValid = true;
 }
 
 String storage_get_last_elm() {
@@ -149,12 +169,6 @@ String storage_get_last_elm_name() {
 
 void storage_save_last_elm_name(const String &name) {
   if (name.length()) prefs.putString(KEY_LAST_ELM_NAME, name);
-}
-
-void storage_clear_last_elm() {
-  prefs.remove(KEY_LAST_ELM);
-  prefs.remove(KEY_LAST_ELM_TYPE);
-  prefs.remove(KEY_LAST_ELM_NAME);
 }
 
 String storage_get_no_multi_elm() { return prefs.getString(KEY_ELM_NO_MULTI, ""); }
@@ -339,11 +353,16 @@ void storage_drag_begin(uint16_t target, uint32_t startMs) {
     dragFile.println("t_ms,tx_ms,rx_ms,rpm,speed_kmh,event,total_cs,splits");
   }
 
-  // Оставляем только последние заезды: раздел LittleFS небольшой.
-  std::vector<String> files = dragList();
-  while (files.size() > DRAG_MAX_FILES) {
-    LittleFS.remove(dragPath(files.front()).c_str());
-    files.erase(files.begin());
+  // Оставляем только последние заезды: раздел LittleFS небольшой. Каталог не
+  // перечисляем — список уже в кэше, а его изменение здесь известно точно.
+  if (dragFile) {
+    dragListCached();
+    dragCache.push_back(String(name));
+    std::sort(dragCache.begin(), dragCache.end());
+    while (dragCache.size() > DRAG_MAX_FILES) {
+      LittleFS.remove(dragPath(dragCache.front()).c_str());
+      dragCache.erase(dragCache.begin());
+    }
   }
   xSemaphoreGive(dragMutex);
 }
@@ -390,7 +409,16 @@ void storage_drag_reset() {
     if (slash >= 0) name = name.substring(slash + 1);
     dragFile.close();
     dragFile = File();
-    if (name.length()) LittleFS.remove(dragPath(name).c_str());
+    if (name.length()) {
+      LittleFS.remove(dragPath(name).c_str());
+      dragListCached();
+      for (size_t i = 0; i < dragCache.size(); i++) {
+        if (dragCache[i] == name) {
+          dragCache.erase(dragCache.begin() + i);
+          break;
+        }
+      }
+    }
   }
   xSemaphoreGive(dragMutex);
 }
@@ -398,7 +426,7 @@ void storage_drag_reset() {
 size_t storage_drag_count() {
   if (!dragMutex || !fsReady) return 0;
   xSemaphoreTake(dragMutex, portMAX_DELAY);
-  const size_t n = dragList().size();
+  const size_t n = dragListCached().size();
   xSemaphoreGive(dragMutex);
   return n;
 }
@@ -406,23 +434,23 @@ size_t storage_drag_count() {
 String storage_drag_name(size_t index) {
   if (!dragMutex || !fsReady) return String();
   xSemaphoreTake(dragMutex, portMAX_DELAY);
-  std::vector<String> files = dragList();
+  const std::vector<String>& files = dragListCached();
   String name = index < files.size() ? files[index] : String();
   xSemaphoreGive(dragMutex);
   return name;
 }
 
 size_t storage_drag_size_named(const String& name) {
-  if (!name.length()) return 0;
+  if (!name.length() || !dragMutex || !fsReady) return 0;
+  // Тот же мьютекс, что и у записи: иначе размер активного заезда читался бы без
+  // flush() и веб обрезал бы CSV на первом же незаписанном байте.
+  xSemaphoreTake(dragMutex, portMAX_DELAY);
+  if (dragFile) dragFile.flush();
   File f = LittleFS.open(dragPath(name).c_str(), "r");
-  if (!f) return 0;
-  const size_t n = f.size();
-  f.close();
+  const size_t n = f ? f.size() : 0;
+  if (f) f.close();
+  xSemaphoreGive(dragMutex);
   return n;
-}
-
-size_t storage_drag_size(size_t index) {
-  return storage_drag_size_named(storage_drag_name(index));
 }
 
 size_t storage_drag_read_named(const String& name, char* buf, size_t len, size_t offset) {
@@ -435,10 +463,6 @@ size_t storage_drag_read_named(const String& name, char* buf, size_t len, size_t
   if (f) f.close();
   xSemaphoreGive(dragMutex);
   return n;
-}
-
-size_t storage_drag_read(size_t index, char* buf, size_t len, size_t offset) {
-  return storage_drag_read_named(storage_drag_name(index), buf, len, offset);
 }
 
 // Разбор одной строки CSV; вызывается и для последней строки без перевода.
@@ -513,10 +537,6 @@ bool storage_drag_peak_named(const String& name, int* maxSpeedKmh, uint32_t* ela
   return true;
 }
 
-bool storage_drag_peak(size_t index, int* maxSpeedKmh, uint32_t* elapsedMs) {
-  return storage_drag_peak_named(storage_drag_name(index), maxSpeedKmh, elapsedMs);
-}
-
 void storage_drag_remove(const String& name) {
   if (!dragMutex || !fsReady || !name.length()) return;
   // Имя приходит из веб-формы: не даём выйти за каталог /drag.
@@ -527,6 +547,13 @@ void storage_drag_remove(const String& name) {
     dragFile = File();
   }
   LittleFS.remove(dragPath(name).c_str());
+  dragListCached();
+  for (size_t i = 0; i < dragCache.size(); i++) {
+    if (dragCache[i] == name) {
+      dragCache.erase(dragCache.begin() + i);
+      break;
+    }
+  }
   xSemaphoreGive(dragMutex);
 }
 
@@ -549,6 +576,8 @@ void storage_drag_clear() {
       if (n.endsWith(".csv")) LittleFS.remove(dragPath(n).c_str());
     }
   }
+  dragCache.clear();
+  dragCacheValid = true;
   xSemaphoreGive(dragMutex);
 }
 

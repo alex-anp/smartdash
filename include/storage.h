@@ -17,7 +17,6 @@ void storage_save_last_elm_type(uint8_t type);
 // перезагрузки, когда подключение идёт прямо по сохранённому MAC без сканирования.
 String storage_get_last_elm_name();
 void storage_save_last_elm_name(const String &name);
-void storage_clear_last_elm();
 
 // Адаптер, для которого подтверждено, что 010C0D не поддерживается. После
 // отката на раздельные PID он сохраняется, чтобы следующая загрузка не тратила
@@ -56,19 +55,15 @@ void storage_drag_finish(uint32_t totalCs, const char* splits,
 // замера двойным тапом). Ничего не делает, если файл уже закрыт.
 void storage_drag_reset();
 
-// Доступ к файлам заездов по индексу (0 — самый старый).
+// Доступ к файлам заездов. Веб один раз получает список имён и дальше работает
+// по имени, чтобы не перечислять каталог на каждый чанк или строку таблицы.
 size_t storage_drag_count();
-String storage_drag_name(size_t index);
-size_t storage_drag_size(size_t index);
-size_t storage_drag_read(size_t index, char* buf, size_t len, size_t offset);
-// Те же операции по уже известному имени: веб один раз получает список файлов
-// и не перечисляет каталог на каждый чанк/строку таблицы.
+String storage_drag_name(size_t index);  // index 0 — самый старый
 size_t storage_drag_size_named(const String& name);
 size_t storage_drag_read_named(const String& name, char* buf, size_t len, size_t offset);
-bool storage_drag_peak_named(const String& name, int* maxSpeedKmh, uint32_t* elapsedMs);
 // Максимальная скорость заезда и время её достижения от первого сэмпла.
 // Возвращает false, если файла нет или в нём нет сэмплов движения.
-bool storage_drag_peak(size_t index, int* maxSpeedKmh, uint32_t* elapsedMs);
+bool storage_drag_peak_named(const String& name, int* maxSpeedKmh, uint32_t* elapsedMs);
 void storage_drag_remove(const String& name);  // удалить один заезд по имени файла
 void storage_drag_clear();
 

@@ -21,6 +21,8 @@
 #include <WebServer.h>
 #include <DNSServer.h>
 #include <esp_random.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include <math.h>
 #include <stdlib.h>
 
@@ -29,6 +31,18 @@ static DNSServer dnsServer;  // AsyncUDP внутри, processNextRequest() не
 static bool webRunning = false;
 static String csrfToken;  // токен мутирующих запросов, меняется при каждом подъёме AP
 static const size_t HTTP_TAIL_BYTES = 32 * 1024;
+
+// Поднятие AP (WiFi.mode + softAP + DNS + listen) и его снятие занимают сотни
+// миллисекунд. web_loop() вызывается из loop(), то есть из UI-задачи, а UI-задача
+// не должна ждать радио (см. AGENTS.md), поэтому переключением занимается
+// отдельная задача на core 0. Она меняет только радио: webRunning, csrfToken и
+// NVS пишет UI-задача в web_loop() по флагу результата.
+static volatile bool webBusy = false;
+static volatile bool webDone = false;
+static volatile bool webRan = false;
+static volatile bool webWanted = false;
+static volatile bool webWasRunning = false;
+static TaskHandle_t webTask = nullptr;
 
 String web_ap_ssid() {
   // Суффикс для конкретного устройства, например SmartDash-A1B2C3D4.
@@ -628,6 +642,45 @@ void handle_settings_post() {
   server.send(303, "text/plain", "OK");
 }
 
+// Непосредственная работа с радио. Вызывается из worker-задачи, поэтому здесь ни
+// webRunning, ни csrfToken, ни NVS — только WiFi/DNS/HTTP.
+static void applyRadio(bool enable, bool wasRunning) {
+  bool actual = enable;
+  if (enable && !wasRunning) {
+    WiFi.mode(WIFI_AP);
+    if (!WiFi.softAP(web_ap_ssid().c_str(), WIFI_AP_PASS)) {
+      actual = false;
+    } else {
+      // "*" — catch-all: любые домены из проверок интернета резолвятся в IP AP.
+      // Обработка пакетов идёт в AsyncUDP сама, web_loop() её не опрашивает.
+      const IPAddress ip = WiFi.softAPIP();
+      if (!dnsServer.start(53, "*", ip)) {
+        actual = false;
+      } else {
+        server.begin();
+      }
+    }
+    if (!actual) {
+      server.stop();
+      dnsServer.stop();
+      WiFi.softAPdisconnect(true);
+    }
+  } else if (!enable && wasRunning) {
+    server.stop();
+    dnsServer.stop();
+    WiFi.softAPdisconnect(true);  // true — выключить радио, не только сам AP
+  }
+  webRan = actual;
+  webDone = true;
+}
+
+static void webRadioTask(void*) {
+  applyRadio(webWanted, webWasRunning);
+  webTask = nullptr;
+  webBusy = false;
+  vTaskDelete(nullptr);
+}
+
 }  // namespace
 
 void web_init() {
@@ -777,47 +830,65 @@ void web_init() {
   web_set_enabled(gSettings.webEnabled);
 }
 
+static void webApplyResult();  // объявление: определена ниже, рядом с web_loop()
+
 void web_set_enabled(bool enabled) {
-  bool actual = enabled;
-  if (enabled && !webRunning) {
-    WiFi.mode(WIFI_AP);
-    if (!WiFi.softAP(web_ap_ssid().c_str(), WIFI_AP_PASS)) {
-      actual = false;
-    } else {
-      // "*" — catch-all: любые домены из проверок интернета резолвятся в IP AP.
-      // Обработка пакетов идёт в AsyncUDP сама, web_loop() её не опрашивает.
-      const IPAddress ip = WiFi.softAPIP();
-      if (!dnsServer.start(53, "*", ip)) {
-        actual = false;
-      } else {
-        server.begin();
-        csrfToken = "";
-        ensureCsrfToken();
-      }
+  // Предыдущая операция ещё не закончилась — новая кнопка просто игнорируется,
+  // экран About показывает промежуточное состояние.
+  if (webBusy) return;
+  if (enabled == webRunning) {
+    // Радио уже в нужном состоянии: остаётся только рассинхронизация флага.
+    if (gSettings.webEnabled != enabled) {
+      gSettings.webEnabled = enabled;
+      settings_save();
     }
-    if (!actual) {
-      dnsServer.stop();
-      WiFi.softAPdisconnect(true);
-      csrfToken = "";
-    }
-  } else if (!enabled && webRunning) {
-    server.stop();
-    dnsServer.stop();
-    WiFi.softAPdisconnect(true);  // true — выключить радио, не только сам AP
-    csrfToken = "";
+    return;
   }
 
+  webWanted = enabled;
+  webWasRunning = webRunning;
+  webDone = false;
+  webRan = webRunning;
+  webBusy = true;
+  if (xTaskCreatePinnedToCore(webRadioTask, "webradio", 8192, nullptr, 1, &webTask, 0) == pdPASS)
+    return;
+
+  // Задачу поднять не удалось — делаем синхронно, чтобы кнопка не «зависла».
+  webTask = nullptr;
+  applyRadio(enabled, webWasRunning);
+  webBusy = false;
+  webApplyResult();
+}
+
+// Забрать результат радио-операции. Только из UI-задачи: здесь живут webRunning,
+// csrfToken и NVS.
+static void webApplyResult() {
+  const bool actual = webRan;
   webRunning = actual;
+  // Токен мутирующих запросов живёт ровно одну сессию AP.
+  csrfToken = "";
+  if (actual) ensureCsrfToken();
   // В NVS сохраняем реально работающее состояние, а не запрошенное.
   if (gSettings.webEnabled != actual) {
     gSettings.webEnabled = actual;
     settings_save();
   }
+  ui_web_state_changed();
 }
 
 bool web_is_enabled() { return webRunning; }
 
+bool web_is_busy() { return webBusy; }
+
+bool web_is_requested() { return webWanted; }
+
 void web_loop() {
-  if (!webRunning) return;
+  if (webDone) {
+    webDone = false;
+    webApplyResult();
+  }
+  // Пока worker переключает радио, handleClient() трогать нельзя: server ещё не
+  // begin() или уже stop()'нут.
+  if (webBusy || !webRunning) return;
   server.handleClient();
 }

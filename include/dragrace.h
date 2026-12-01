@@ -43,7 +43,6 @@ struct DragResult {
 
 void drag_begin(uint16_t target = DRAG_TARGET_DEFAULT);  // сброс и ожидание холостых
 void drag_cancel();                                      // выключить автомат
-bool drag_active();                                      // Waiting/Armed/Running
 void drag_feed(uint32_t t_ms, int rpm, int speed_kmh, bool connected);
 
 DragState drag_state();
