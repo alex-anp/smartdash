@@ -208,8 +208,12 @@ String logPage(bool cleared) {
   p += " bytes (rotation at 1 MB)</p>";
   p += "<p class='hint'>Text view shows the last 32 KB by default.</p>";
   p += "</fieldset>";
+  p += "<div class='row'>";
   p += "<a class='btn' href='/elm-log'>VIEW TAIL</a>";
-  p += "<a class='btn' href='/elm-log?all=1'>VIEW FULL LOG</a>";
+  p += "<a class='btn' href='/elm-log?all=1'>VIEW FULL LOG</a></div>";
+  p += "<div class='row'>";
+  p += "<a class='btn alt' href='/elm-log?dl=1'>DOWNLOAD TAIL</a>";
+  p += "<a class='btn alt' href='/elm-log?all=1&amp;dl=1'>DOWNLOAD FULL</a></div>";
   p += "<form method='post' action='/elm-log'>" + csrfField() +
        "<input type='hidden' name='action' value='clear'>"
        "<button type='submit' class='btn danger' "
@@ -795,8 +799,14 @@ void web_init() {
     // Ротация во время выгрузки сдвинула бы границы prev/cur и оборвала чанки.
     storage_hold_log_rotation(true);
     const size_t size = storage_log_size();
-    const size_t start = boolArg("all") ? 0 : storage_log_tail_start(HTTP_TAIL_BYTES);
+    const bool full = boolArg("all");
+    const size_t start = full ? 0 : storage_log_tail_start(HTTP_TAIL_BYTES);
 
+    // ?dl=1 — скачивание файлом, а не просмотр текстом в браузере.
+    if (boolArg("dl")) {
+      server.sendHeader("Content-Disposition", String("attachment; filename=\"") +
+                        (full ? "elm-full.log" : "elm-tail.log") + "\"");
+    }
     server.setContentLength(CONTENT_LENGTH_UNKNOWN);
     server.send(200, "text/plain; charset=utf-8", "");
     char buf[512];

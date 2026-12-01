@@ -130,7 +130,8 @@ Re-add it together with the first code that actually parses or emits JSON.
   SETTINGS / DRAG LOG / ELM LOG buttons, the config form at `/settings`, the drag page at
   `/drag` (VIEW opens `/drag-view?n=...` with speed/rpm chart and sample table,
   DOWNLOAD uses `/drag-csv?n=...&dl=1`, DELETE removes one run) and the log page at `/log`
-  (text at `/elm-log`); `DNSServer` in catch-all mode plus redirects for `/generate_204`,
+  (VIEW/DOWNLOAD at `/elm-log`, the latter with `?dl=1`); `DNSServer` in catch-all mode plus
+  redirects for `/generate_204`,
   `/hotspot-detect.html`, `/connecttest.txt` and `onNotFound` make a captive portal, so a
   phone opens the root page right after joining the AP. The AP is off by default and is
   toggled by the WEB button on the About screen (`cfg_web_enabled`).

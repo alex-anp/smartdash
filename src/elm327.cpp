@@ -234,6 +234,11 @@ uint8_t targetType = BLE_ADDR_PUBLIC;       // тип адреса сохран�
 bool targetTypeKnown = false;               // false = старая запись NVS без типа
 uint8_t pendingAddrType = BLE_ADDR_PUBLIC;  // тип адреса текущей попытки
 String rxBuf;
+// Разбор ответов идёт только в elmTask. Эти буферы переиспользуются: локальные
+// String/vector в горячем цикле опроса (5–10 Гц) давали бы alloc/free на каждый
+// ответ и со временем фрагментировали кучу.
+String cmdResp;     // результат readCmdResult()
+String hexCompact;  // ответ без пробелов для поиска PID
 
 void getTarget(char* out, size_t len) {
   portENTER_CRITICAL(&targetMux);
@@ -470,6 +475,11 @@ class ScanCB : public NimBLEScanCallbacks {
   }
 };
 
+// Объект живёт всё время работы прошивки. NimBLE не забирает колбэк скана в
+// владение и не удаляет его: второй аргумент setScanCallbacks() — это
+// wantDuplicates, а не deleteOnDestroy. Поэтому экземпляр должен быть статичным.
+ScanCB scanCB;
+
 // Колбэк отключения только фиксирует факт обрыва: он выполняется в задаче
 // NimBLE-хоста, а chrWrite/chrNotify, dash, cmdState и план повтора принадлежат
 // elmTask и разбираются в handleLinkLost().
@@ -676,7 +686,9 @@ bool sendCmdAsync(const String& cmd, uint32_t timeoutMs = CMD_TIMEOUT_MS) {
   if (!client || !client->isConnected() || !chrWrite || cmdState != CMD_IDLE) return false;
   resetRxRing();  // байты прошлого запроса не должны попасть в новый ответ
   rxBuf.clear();  // setLen(0): ёмкость сохраняется, realloc не нужен
-  rxBuf.reserve(128);  // ответы короткие: заранее выделяем место без реаллокаций
+  // Всё, что вмещает кольцо, должно влезть в rxBuf без realloc. Повторный
+  // reserve() ничего не аллоцирует: ёмкость уже есть после первой команды.
+  rxBuf.reserve(RX_RING_SIZE - 1);
   String out = cmd + "\r";
   // WRITE_REQ можно запрашивать только у характеристики с флагом WRITE.
   // У клонов с FFF1 = WRITE_NO_RSP старый код (!canWrite()) запрашивал
@@ -727,26 +739,25 @@ void compactHex(const String& resp, String& compact) {
   }
 }
 
-bool findPid(const String& compact, uint8_t service, uint8_t pid, std::vector<int>& bytes) {
-  bytes.clear();
+bool findPid(const String& compact, uint8_t service, uint8_t pid, int* bytes, size_t& count) {
+  count = 0;
   char pat[6];  // 4 hex-цифры + '\0'; 6 убирает предупреждение format-truncation
   snprintf(pat, sizeof(pat), "%02X%02X", service + 0x40, pid);
   int pos = compact.indexOf(pat);
   if (pos < 0) return false;
   pos += 4;
-  while (pos + 1 < (int)compact.length() && bytes.size() < 8) {
+  while (pos + 1 < (int)compact.length() && count < 8) {
     int b = hexByte(compact, pos);
     if (b < 0) break;
-    bytes.push_back(b);
+    bytes[count++] = b;
     pos += 2;
   }
-  return !bytes.empty();
+  return count != 0;
 }
 
-bool parsePid(const String& resp, uint8_t service, uint8_t pid, std::vector<int>& bytes) {
-  String compact;
-  compactHex(resp, compact);
-  return findPid(compact, service, pid, bytes);
+bool parsePid(const String& resp, uint8_t service, uint8_t pid, int* bytes, size_t& count) {
+  compactHex(resp, hexCompact);
+  return findPid(hexCompact, service, pid, bytes, count);
 }
 
 // Разбор ответа с двумя быстрыми PID. В пакетном ответе нет разделителей, поэтому
@@ -761,24 +772,23 @@ struct FastPids {
 };
 
 FastPids parseFastPids(const String& resp) {
-  String compact;
-  compactHex(resp, compact);
+  compactHex(resp, hexCompact);
   FastPids out;
   int pos = 0;
-  while (pos + 3 < (int)compact.length()) {
-    const int h = compact.indexOf("41", pos);
+  while (pos + 3 < (int)hexCompact.length()) {
+    const int h = hexCompact.indexOf("41", pos);
     if (h < 0) break;
-    const int pid = hexByte(compact, h + 2);
+    const int pid = hexByte(hexCompact, h + 2);
     int nbytes = 0;
     if (pid == 0x0C) nbytes = 2;
     else if (pid == 0x0D) nbytes = 1;
-    if (nbytes == 0 || h + 4 + 2 * nbytes > (int)compact.length()) {
+    if (nbytes == 0 || h + 4 + 2 * nbytes > (int)hexCompact.length()) {
       pos = h + 2;  // не наш PID (например, часть CAN-адреса) — ищем дальше
       continue;
     }
-    const int b0 = hexByte(compact, h + 4);
+    const int b0 = hexByte(hexCompact, h + 4);
     if (pid == 0x0C) {
-      const int b1 = hexByte(compact, h + 6);
+      const int b1 = hexByte(hexCompact, h + 6);
       if (b0 >= 0 && b1 >= 0) {
         out.rpmRaw = b0 * 256 + b1;
         out.hasRpm = true;
@@ -899,17 +909,16 @@ void handleInit() {
     return;
   }
 
-  String resp;
-  if (!readCmdResult(resp)) return;
+  if (!readCmdResult(cmdResp)) return;
   const char* sent = initPhase == INIT_AT ? initCmds[initIdx]
                      : initPhase == INIT_PROTO ? protoCmds[protoIdx]
                                               : "0100";
   (void)sent;  // при выключенных логах аргумент SD_LOG не используется
-  SD_LOG("[ELM] %s -> %s\n", sent, resp.c_str());
-  storage_log("AT %s -> %s", sent, resp.c_str());
+  SD_LOG("[ELM] %s -> %s\n", sent, cmdResp.c_str());
+  storage_log("AT %s -> %s", sent, cmdResp.c_str());
 
   if (initPhase == INIT_AT) {
-    if (respHasError(resp)) {
+    if (respHasError(cmdResp)) {
       initState = INIT_FAIL;
       return;
     }
@@ -919,7 +928,7 @@ void handleInit() {
   }
 
   if (initPhase == INIT_PROTO) {
-    if (respHasError(resp)) {
+    if (respHasError(cmdResp)) {
       storage_log("PROTO %s rejected", protoCmds[protoIdx]);
       if (++protoIdx >= PROTO_N) {
         initState = INIT_FAIL;
@@ -932,7 +941,7 @@ void handleInit() {
     return;
   }
 
-  if (respHasPid(resp)) {
+  if (respHasPid(cmdResp)) {
     initState = INIT_DONE;
     connected = true;
     targetFailCount = 0;
@@ -1225,15 +1234,16 @@ bool handleFastReply(const String& resp, bool fresh) {
     return valid;
   }
 
-  std::vector<int> bytes;
+  int bytes[8];
+  size_t nbytes = 0;
   if (cmdPending == "010C") {
-    fastPairHasRpm = parsePid(resp, 0x01, 0x0C, bytes) && bytes.size() >= 2;
+    fastPairHasRpm = parsePid(resp, 0x01, 0x0C, bytes, nbytes) && nbytes >= 2;
     if (fastPairHasRpm) dash.rpm = (bytes[0] * 256 + bytes[1]) / 4;
     return false;  // ждём скорость; пара считается после ответа 010D
   }
   if (cmdPending == "010D") {
     bool hasSpeed = false;
-    if (parsePid(resp, 0x01, 0x0D, bytes) && bytes.size() >= 1) {
+    if (parsePid(resp, 0x01, 0x0D, bytes, nbytes) && nbytes >= 1) {
       dash.speed_kmh = bytes[0];
       hasSpeed = true;
     }
@@ -1262,11 +1272,10 @@ void handlePoll() {
   uint32_t now = millis();
 
   if (cmdState == CMD_WAIT) {
-    String resp;
-    if (!readCmdResult(resp)) return;
-    const bool fresh = resp.indexOf('>') >= 0;
+    if (!readCmdResult(cmdResp)) return;
+    const bool fresh = cmdResp.indexOf('>') >= 0;
     if (pollLogBudget > 0) {
-      storage_log("POLL %s -> %s", cmdPending.c_str(), resp.c_str());
+      storage_log("POLL %s -> %s", cmdPending.c_str(), cmdResp.c_str());
       pollLogBudget--;
     }
     dash.connected = true;
@@ -1275,7 +1284,7 @@ void handlePoll() {
     // иначе NO DATA разогнал бы адаптивную паузу и испортил бы замер.
     if (cmdPending == "03") {
       ElmDtcInfo snap;
-      const ElmDtcState st = parseDtcReply(resp, snap);
+      const ElmDtcState st = parseDtcReply(cmdResp, snap);
       portENTER_CRITICAL(&foundMux);
       dtc = snap;
       dtc.state = st;
@@ -1289,16 +1298,17 @@ void handlePoll() {
     const bool fast = cmdPending == "010C0D" || cmdPending == "010C" || cmdPending == "010D";
     bool push = false;
     if (fast) {
-      push = handleFastReply(resp, fresh);
+      push = handleFastReply(cmdResp, fresh);
     } else {
       // Медленные PID есть только на основном экране.
-      std::vector<int> bytes;
+      int bytes[8];
+      size_t nbytes = 0;
       if (cmdPending == "0105") {
-        if (parsePid(resp, 0x01, 0x05, bytes) && bytes.size() >= 1)
+        if (parsePid(cmdResp, 0x01, 0x05, bytes, nbytes) && nbytes >= 1)
           dash.coolant_c = bytes[0] - 40;
       } else if (cmdPending == "ATRV") {
         float v;
-        if (parseVoltage(resp, v)) dash.volt = v;
+        if (parseVoltage(cmdResp, v)) dash.volt = v;
       }
       // Для медленных запросов проверяем только таймаут: NO DATA у 0105 нормальна.
       notePollResult(fresh);
@@ -1376,7 +1386,7 @@ void elm_init() {
   setStatus(ElmStatus::Idle);
   clearFound();
   NimBLEScan* scan = NimBLEDevice::getScan();
-  scan->setScanCallbacks(new ScanCB(), false);
+  scan->setScanCallbacks(&scanCB, false);  // false = дубликаты не нужны (фильтр включён)
   scan->setActiveScan(true);
   scan->setInterval(45);
   scan->setWindow(15);
@@ -1644,8 +1654,7 @@ void elm_loop() {
     if (connected && initState == INIT_DONE && cmdState == CMD_WAIT) {
       // Дождаться/выбросить ответ предыдущей команды, чтобы не слать новую
       // поверх ещё занятого адаптера. Таймаут в readCmdResult() ограничен.
-      String ignored;
-      if (!readCmdResult(ignored)) return;
+      if (!readCmdResult(cmdResp)) return;
     }
     applyProfile();
   }
