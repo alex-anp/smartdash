@@ -18,6 +18,15 @@ void storage_save_last_elm_type(uint8_t type);
 String storage_get_last_elm_name();
 void storage_save_last_elm_name(const String &name);
 
+// Телефон, к которому ANCS подключался успешнее всего. Ключи — зеркало
+// last_elm*: адрес, тип адреса и имя для окна Phone Monitor после перезагрузки.
+String storage_get_last_phone();
+void storage_save_last_phone(const String& addr);
+int storage_get_last_phone_type();
+void storage_save_last_phone_type(uint8_t type);
+String storage_get_last_phone_name();
+void storage_save_last_phone_name(const String& name);
+
 // Адаптер, для которого подтверждено, что 010C0D не поддерживается. После
 // отката на раздельные PID он сохраняется, чтобы следующая загрузка не тратила
 // несколько секунд на повторное зондирование multi-PID.
@@ -44,6 +53,16 @@ void storage_hold_log_rotation(bool hold);
 size_t storage_log_tail_start(size_t tailBytes);
 void storage_clear_log();
 
+// Журнал навигации: поток уведомлений ANCS пишется в отдельный файл /nav.log
+// (+ /nav.prev.log при 512 КБ), механика та же, что у /elm.log. Отдельный
+// мьютекс и дескриптор: журналы независимы, запись одного не ждёт другого.
+void storage_nav_log(const char* fmt, ...);
+size_t storage_nav_log_size();
+size_t storage_read_nav_log(char* buf, size_t len, size_t offset);
+void storage_hold_nav_rotation(bool hold);
+size_t storage_nav_log_tail_start(size_t tailBytes);
+void storage_clear_nav_log();
+
 // Подробные данные заезда: по одному CSV-файлу на заезд в каталоге /drag.
 // Имя вида "0001_t60_b52.csv" кодирует номер, цель и номер загрузки.
 void storage_drag_begin(uint16_t target, uint32_t startMs);
@@ -69,6 +88,8 @@ void storage_drag_clear();
 
 // Вывод через USB Serial: "log" (хвост) и "log all" (весь файл).
 void storage_dump_log_serial(bool all);
+// То же для журнала навигации: 'nav notelog' / 'nav notelog all'.
+void storage_dump_nav_log_serial(bool all);
 void storage_serial_loop();
 
 #endif

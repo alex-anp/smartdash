@@ -14,6 +14,7 @@
 
 #include <Arduino.h>
 
+#include "ancs.h"
 #include "config.h"
 #include "display.h"
 #include "elm327.h"
@@ -33,13 +34,17 @@ void setup() {
   storage_init();   // Открыть NVS до первого чтения сохранённого адреса ELM
   settings_init();  // Загрузить настройки из того же NVS до отрисовки UI
   storage_log("BOOT");
-  Serial.println("SmartDash: 'log', 'log all', 'clear', 'sim rpm=... spd=... coolant=... volt=...', 'scr'");
+  Serial.println("SmartDash: 'log', 'log all', 'clear', 'sim rpm=... spd=... coolant=... volt=...', 'nav help', 'scr'");
   display_init();  // ST77916 + подсветка + CST816S
   ui_init();       // Выделить спрайт и сбросить кэши отрисовки
   // Заставки больше нет: первый кадр дашборда рисуется в первом же loop(), а BLE
   // начинает подключение сразу после инициализации, без 700 мс простоя на старте.
   web_init();      // Поднять точку доступа SmartDash-<id>
   elm_init();      // Запустить BLE-задачу на core 0
+  // ANCS-модуль (этап P0) поднимается после elm_init(), потому что NimBLE-стек
+  // инициализируется там и второй раз не инициализируется. Сам режим выключен,
+  // пока его не включит 'nav on': радио остаётся у ELM327.
+  ancs_init();
 
   // Автоподключение к сохранённому ELM327 или поиск любого совместимого адаптера.
   String last = storage_get_last_elm();

@@ -30,6 +30,12 @@ void ui_settings_changed();                  // Веб изменил настр
 void ui_web_state_changed();                 // Радио WEB поднялось/опустилось: обновить About
 void ui_loop();                              // Опрос ввода, анимация, тикер и рендер активного экрана
 
+// Отладочный переход на экран по имени: dash / drag / diag / nav / about / elm /
+// phone (команда `view <name>` в USB Serial). Глагол не `screen`: тот уже занят
+// как alias выгрузки кадра в screenshot_handle_line(). Нужен, чтобы снять новый
+// экран через tools/screenshot.py без тапов пальцем.
+bool ui_show_screen(const char* name);
+
 // Прямой доступ к готовому кадру в PSRAM — только для отладки (выгрузка
 // скриншота по USB). Вызывать можно только из UI-задачи: elmTask в спрайт
 // не пишет, но и читать его из двух задач небезопасно. Возвращает nullptr,

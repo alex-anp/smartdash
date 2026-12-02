@@ -19,6 +19,10 @@
 - `Serial.printf` over USB CDC can block ~800 ms, so runtime logs are disabled
   unless `-DSMARTDASH_SERIAL_DEBUG=1` is added to `build_flags`
 - BLE scan/connect/AT state machine runs on core 0; UI + web run on core 1
+- The NimBLE radio has a single owner: `elm_set_paused(true)` releases the ELM client and
+  the shared scan object so `src/ancs.cpp` can use them, and ANCS issues its first BLE call
+  only after `elm_is_paused()`. `useOwnScan()` in `src/elm327.cpp` restores the ELM scan
+  callbacks before every scan start, because `NimBLEDevice::getScan()` is device-wide
 - `src/perf.cpp` writes `PERF` lines every `PERF_REPORT_MS` (5 s): average/max for
   `ui` (with setup/input/draw sub-lanes), `elm`, `web`, `serial`, the cost of the
   report itself (`log`), and the maximum interval between `loop()` entries (`period`).
@@ -39,7 +43,7 @@
   multi-PID is unsupported (the adapter answers `7F 01 12` to `010C0D`)
 - [x] Display update: incremental RPM arc and dirty-rectangle sprite pushes instead of full-frame flush
 - [x] One-shot startup sweep, no endless demo
-- [x] Navigation: from Dash swipe up opens ELM Monitor, swipe down opens About (former read-only Settings); swipe down on ELM and swipe up on About go back; swipe left cycles Dash -> Drag -> Diag -> Dash forward, swipe right cycles it backward; vertical swipes ignored on Drag/Diag; BOOT always moves one step forward
+- [x] Navigation: from Dash swipe up opens ELM Monitor, swipe down opens About (former read-only Settings); swipe down on ELM and swipe up on About go back; from Nav swipe up opens Phone Monitor, swipe down is ignored; swipe left cycles Dash -> Drag -> Diag -> Nav -> Dash forward, swipe right cycles it backward; vertical swipes ignored on Drag/Diag/Nav; BOOT always moves one step forward
 - [x] ELM Monitor shows scan results while searching/connecting, and connected adapter
   info (name, address, address type, protocol, RSSI, uptime) once AT init is done;
   opening the screen does not start a scan, `Scan` button does
@@ -69,6 +73,30 @@
   On-device About shows device info and the WEB button only; web saves call
   `ui_settings_changed()` to force a full redraw
 - [ ] Remaining settings (units, zone colors, Drag/ELM parameters)
+- [ ] Navigation mode, stage P3 (nav log) — see `docs/NAV_DEV.md`. Stages P0/P2
+  (transport + passive Nav screen with the Phone Monitor modal) plus P3:
+  every collected notification is written to its own `/nav.log` (NAVS on the
+  Notification Source event, NAVD with the assembled texts; rotation at
+  512 KB, its own mutex so ancsTask writes never wait for an `/elm.log`
+  upload), exposed over USB (`nav notelog [all]`, `nav noteclear`) and the web
+  (`/nav` page, `/nav-log` text endpoint, CSRF-protected clear). `nav note
+  app=... title=... msg=...` injects a fake notification through the same
+  pipeline (script: `tools/sim_nav.py`). Verified live with an iPhone on
+  2026-12-02: after pairing, full texts (app/title/msg, Cyrillic + emoji)
+  arrive and render on the Nav screen — see the NAV_DEV notes about the
+  pairing window and buffer sizing before touching this code
+- NimBLE trap found on hardware: `NimBLEDevice::createServer()` breaks advertising
+  when its `start()` lands on an active GAP procedure — `NimBLEAdvertising::start()` ->
+  `NimBLEServer::start()` -> `resetGATT()` -> `ble_svc_gap_init()`, while
+  `ble_gatts_reset()` returns `EBUSY` during a scan/advertising/connection, so the stack
+  hits `assert failed: ble_svc_gap_init` and reboots. ANCS therefore creates the server
+  in `ancs_init()` but starts it itself (`ensureServer()`) only when no scan, advertising
+  or connection is active; afterwards `NimBLEAdvertising::start()` sees `m_gattsStarted`
+  and skips `resetGATT()`. The server is needed for
+  `NimBLEServer::getClient(connHandle)`: over the incoming iPhone link the device stays
+  a peripheral while acting as the ANCS GATT client. Incoming connections are also
+  watched with `NimBLEDevice::setCustomGapHandler` (`ble_gap_conn_find()` gives the peer
+  address; the connect event carries only `conn_handle`)
 - [x] Test with a real ELM327: connection, AT init and data reception confirmed
 - [x] `010C0D` multi-PID support used with automatic legacy fallback
 

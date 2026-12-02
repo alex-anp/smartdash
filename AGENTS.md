@@ -36,8 +36,15 @@ ESP32-S3 прибор Honda Dunk AF78 на PlatformIO/Arduino. Один env: `jc
   строки под `portENTER_CRITICAL`.
 - Ответы адаптера идут в кольцо `rxRing[512]` (без аллокаций), `rxBuf` наполняет
   и разбирает только `elmTask` через `drainRxRing()`.
-- Порядок `setup()`: `storage_init` → display → ui → web → elm. Менять нельзя: NVS должен
-  быть открыт до чтения сохранённого адреса ELM.
+- Радио NimBLE имеет одного владельца. `src/ancs.cpp` (режим телефона) работает только
+  после `elm_set_paused(true)` и проверяет это через `elm_is_paused()`: на паузе
+  `elm_loop()` не создаёт клиентов, не планирует повторы и не трогает скан.
+  Объект `NimBLEDevice::getScan()` на устройство один, поэтому `useOwnScan()` возвращает
+  себе колбэки перед каждым стартом скана ELM, а ANCS ставит свои. Снятие паузы
+  возобновляет подключение к `last_elm` (или `Scan`).
+- Порядок `setup()`: `storage_init` → display → ui → web → elm → ancs. Менять нельзя: NVS должен
+  быть открыт до чтения сохранённого адреса ELM, а `ancs_init()` идёт после `elm_init()`,
+  потому что `NimBLEDevice::init()` вызывается там и второй раз не вызывается.
 
 ## Диагностика (не через Serial)
 
@@ -49,6 +56,25 @@ ESP32-S3 прибор Honda Dunk AF78 на PlatformIO/Arduino. Один env: `jc
   `/elm-log` (`?all=1` — весь файл). Очистка — только `POST /elm-log` с полем
   `action=clear` и CSRF-токеном, после неё редирект на `/log?cleared=1`;
   `GET ?clear=1` ничего не делает.
+- ANCS-режим (`src/ancs.cpp`, этапы P0–P3) выключен по умолчанию и включается командой
+  `nav on` в USB Serial:
+  `nav on|off|adv|scan|phone|connect <MAC> [r]|info|dump|dismiss|auto <0|1>|note app=<s> title=<s> msg=<s>|notelog [all]|noteclear`.
+  `nav info` и `nav dump` печатают из BLE-задачи, поэтому на время вывода обмен с
+  телефоном встаёт (тач и UI не задеваются). Журнал ELM — строки `ANCS *` (adv, scan,
+  таблица GATT телефона, CHARS, SUB, SUBSCRIBED, security, link lost, `ANCSSTAT`
+  раз в 10 с), `NAVS raw=...` (сырые 8 байт события) и `NAVD` / `ANCS
+  NOTE|APP|TTL|SUB|MSG`. Порядок байт UID определяется автоматически: при пустом
+  `NAVD` команда уходит реверсом, результат — строка `ANCS UID
+  order=as-sent|reversed`. Отдельный журнал уведомлений — `/nav.log` (ротация
+  512 КБ, свой мьютекс): `NAVS` в момент события и `NAVD` с собранными текстами;
+  выгрузка — `nav notelog [all]` по USB или веб-страница `/nav` + текст `/nav-log`;
+  симуляция без телефона — `nav note ...` (сценарий `tools/sim_nav.py`), публикует
+  уведомление тем же конвейером, что и живой ANCS. План и состояние — `docs/NAV_DEV.md`
+  (раздел «Грабли, найденные живым iPhone» — обязательное чтение перед правками
+  attr-конвейера).
+- Отладочный переход на экран без тапов: `view dash|drag|diag|nav|phone|elm|about`. Глагол
+  именно `view` — `screen`, `scr` и `screenshot` заняты выгрузкой кадра
+  (`screenshot_handle_line`). Кадр снимает `tools/screenshot.py`.
 - Раз в `PERF_REPORT_MS` (5 с) в тот же журнал пишутся строки `PERF`: среднее/макс
   по `ui` (с подучастками setup/input/draw), `elm`, `web`, `serial`, стоимость самой
   записи (`log`) и интервал между входами в `loop()` (`period=avg/max`).
@@ -70,6 +96,7 @@ ESP32-S3 прибор Honda Dunk AF78 на PlatformIO/Arduino. Один env: `jc
   драйвером панели. PNG делается RGBA: области за круглым краем экрана
   прозрачные, край сглажен на ~1 px.
 - NVS namespace `smartdash`: `last_elm`, `last_elm_type`, `last_elm_name`,
+  `last_phone`, `last_phone_type`, `last_phone_name` (зеркало elm-ключей для ANCS),
   `elm_no_multi` (MAC адаптера, у которого `010C0D` не поддерживается — после
   отката повторное зондирование на каждой загрузке не делается), `drag_last`,
   `drag_best_60/80/100`, `drag_run_seq`, плюс пользовательские `cfg_*` из `src/settings.cpp`
@@ -99,6 +126,30 @@ ESP32-S3 прибор Honda Dunk AF78 на PlatformIO/Arduino. Один env: `jc
 ## BLE/ELM: проверенные грабли
 
 - ESP32-S3 не имеет Bluetooth Classic — нужен BLE-ELM327.
+- `NimBLEDevice::createServer()` ломает рекламу, если его `start()` попадает на активную
+  GAP-процедуру: `NimBLEAdvertising::start()` → `NimBLEServer::start()` → `resetGATT()` →
+  `ble_svc_gap_init()`, а `ble_gatts_reset()` при активном скане/рекламе/соединении
+  возвращает `EBUSY`, и стек падает в `assert failed: ble_svc_gap_init` с перезагрузкой
+  (проверено на плате 2026-12-01). Поэтому ANCS создаёт сервер в `ancs_init()`, но
+  стартует его сам (`ensureServer()`) только когда по данным стека
+  (`ble_gap_adv_active()`, `ble_gap_disc_active()`, `ble_gap_conn_active()`,
+  `ble_gap_conn_find()` по всем хендлам) нет ни скана, ни рекламы, ни соединения;
+  своих флагов мало: скан ELM `cleanupLink()` не останавливает, а `disconnect()`
+  завершается асинхронно. После старта `NimBLEAdvertising::start()` видит
+  `m_gattsStarted` и `resetGATT()` уже не зовёт. Сервер нужен ради
+  `NimBLEServer::getClient(connHandle)`: по входящему подключению iPhone прибор
+  остаётся peripheral, а GATT-клиентом ANCS выступает он же. Событие connect
+  приносит только `conn_handle`, адрес берётся из `ble_gap_conn_find()`.
+- Реклама для ANCS: в основной пакет идут флаги (0x06), 16-битный **HID**
+  (0x1812), appearance `0x03C0` и имя `SmartDash` (22 байта из 31); в scan
+  response — 128-битный **service solicitation (AD 0x15)** с UUID ANCS.
+  Именно adopted-сервис + appearance делают прибор видимым в «Настройки →
+  Bluetooth»: одного solicitation iOS не хватает (проверено на железе), а
+  обычный UUID сервиса (AD 0x03/0x07) Settings тоже игнорирует — так же
+  устроен официальный пример esp-idf `ble_ancs`. Скан рядом с рекламой не
+  крутится, только по `nav scan`; `NimBLEAdvertisementData::addServiceUUID()`
+  принимает только дефисную форму UUID (36 символов) и молча игнорирует
+  32-символьную компактную.
 - Полный GATT discovery обязателен. Приоритет характеристик: `FFF1=Notify / FFF2=Write`;
   для Vgate/iCar — профиль `18F0` (`write=2AF1`, `notify=2AF0`).
   Fallback `write=0x2a00` / `notify=0xfff1` **не работает**: AT-команды не доходят
@@ -133,8 +184,12 @@ ESP32-S3 прибор Honda Dunk AF78 на PlatformIO/Arduino. Один env: `jc
 ## UI и замер разгона
 
 - Навигация по осям: с Dash свайп вверх — ELM Monitor, вниз — About (бывший экран
-  настроек); с About вверх — Dash, с ELM вниз — назад. Горизонтальная карусель —
-  Dash → Drag → Diag → Dash: свайп влево крутит вперёд, вправо — назад.
+  настроек); с About вверх — Dash, с ELM вниз — назад, с Nav вверх — Phone Monitor,
+  вниз игнорируется; на Nav тап по левой половине экрана — предыдущее (более старое)
+  уведомление, по правой — к свежим (листание живёт в `navNoteSel`, сбрасывается при
+  уходе с экрана; вторая строка — счётчик `MESSAGE N/M`, буфер до 99 записей —
+  `ANCS_MAX_NOTES`, читается по одной через `ancs_get_note()`). Горизонтальная карусель —
+  Dash → Drag → Diag → Nav → Dash: свайп влево крутит вперёд, вправо — назад.
   На Drag вертикальные свайпы игнорируются, двойной тап (два тапа за 400 мс)
   сбрасывает замер: незавершённый CSV удаляется, автомат возвращается в ожидание
   холостых. BOOT делает один шаг вперёд по карусели и закрывает модальные экраны.

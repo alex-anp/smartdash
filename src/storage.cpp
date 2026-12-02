@@ -7,8 +7,10 @@
  * Доступ из BLE-задачи и Serial/HTTP защищён мьютексом.
  */
 #include "storage.h"
+#include "ancs.h"
 #include "screenshot.h"
 #include "sim.h"
+#include "ui.h"
 
 #include <LittleFS.h>
 #include <freertos/FreeRTOS.h>
@@ -31,10 +33,23 @@ static bool logFileOpen = false;
 // могут внезапно поменяться, и чанки придут уже от других файлов.
 static volatile bool holdLogRotation = false;
 
+// Журнал навигации (ANCS) — независимые мьютекс и дескриптор. Файл меньше
+// (512 КБ на файл: раздел один на оба журнала и каталог заездов), но держится
+// открытым между строками по той же причине: частые уведомления в поездке.
+static SemaphoreHandle_t navLogMutex = nullptr;
+static File navLogFile;
+static bool navLogFileOpen = false;
+static volatile bool holdNavRotation = false;
+
 static const char* NS = "smartdash";
 static const char* KEY_LAST_ELM = "last_elm";
 static const char* KEY_LAST_ELM_TYPE = "last_elm_type";
 static const char* KEY_LAST_ELM_NAME = "last_elm_name";
+// Зеркало last_elm* для ANCS: адрес, тип адреса и имя iPhone. Ключи ровно по
+// 15 символов — длиннее NVS не позволяет.
+static const char* KEY_LAST_PHONE = "last_phone";
+static const char* KEY_LAST_PHONE_TYPE = "last_phone_type";
+static const char* KEY_LAST_PHONE_NAME = "last_phone_name";
 static const char* KEY_ELM_NO_MULTI = "elm_no_multi";  // MAC адаптера без поддержки 010C0D
 static const char* KEY_DRAG_LAST = "drag_last";
 static const char* KEY_DRAG_BEST_OLD = "drag_best";  // совместимость со старой прошивкой
@@ -43,7 +58,13 @@ static const char* KEY_LOG_BOOT = "log_boot";
 static const char* LOG_PATH = "/elm.log";
 static const char* LOG_PREV_PATH = "/elm.prev.log";
 
+static const char* NAV_LOG_PATH = "/nav.log";
+static const char* NAV_LOG_PREV_PATH = "/nav.prev.log";
+
 static const uint32_t LOG_ROTATE_BYTES = 1024 * 1024;  // 1 МБ на файл
+// Ротация nav-журнала реже, чем у elm: 512 КБ на файл. Раздел LittleFS один на
+// всё (3.4 МБ): два журнала по 1 МБ + prev-файлы + каталог заездов не помещаются.
+static const uint32_t NAV_LOG_ROTATE_BYTES = 512 * 1024;
 static const size_t SERIAL_TAIL_BYTES = 16 * 1024;
 static uint32_t bootCount = 0;
 
@@ -78,6 +99,26 @@ static void rotateLogIfNeeded() {
   LittleFS.remove(LOG_PREV_PATH);
   LittleFS.rename(LOG_PATH, LOG_PREV_PATH);
   ensureLogOpen();
+}
+
+// --- Журнал навигации (ANCS) --------------------------------------------------
+// Механика ровно как у /elm.log, но с отдельными мьютексом, дескриптором и
+// порогом ротации (512 КБ). Отдельный мьютекс нарочно: уведомления приходят
+// из ancsTask, и запись NAVS/NAVD не должна ждать выгрузки /elm.log в вебе.
+
+static void ensureNavLogOpen() {
+  if (navLogFileOpen || !fsReady) return;
+  navLogFile = LittleFS.open(NAV_LOG_PATH, "a");
+  navLogFileOpen = (bool)navLogFile;
+}
+
+static void rotateNavLogIfNeeded() {
+  if (holdNavRotation || !navLogFileOpen || navLogFile.size() < NAV_LOG_ROTATE_BYTES) return;
+  navLogFile.close();
+  navLogFileOpen = false;
+  LittleFS.remove(NAV_LOG_PREV_PATH);
+  LittleFS.rename(NAV_LOG_PATH, NAV_LOG_PREV_PATH);
+  ensureNavLogOpen();
 }
 
 // Имена zero-padded, поэтому лексикографический порядок = порядок заездов.
@@ -116,6 +157,7 @@ void storage_init() {
   prefs.begin(NS, false);  // Namespace на чтение/запись
   if (!logMutex) logMutex = xSemaphoreCreateMutex();
   if (!dragMutex) dragMutex = xSemaphoreCreateMutex();
+  if (!navLogMutex) navLogMutex = xSemaphoreCreateMutex();
   bootCount = prefs.getUInt(KEY_LOG_BOOT, 0) + 1;
   prefs.putUInt(KEY_LOG_BOOT, bootCount);
 
@@ -123,6 +165,7 @@ void storage_init() {
   fsReady = LittleFS.begin(true);
   if (!fsReady) return;
   ensureLogOpen();
+  ensureNavLogOpen();
 
   // Каталог заездов и ограничение истории. Номер берём из NVS, а не из файлов:
   // после очистки каталога нумерация не должна начинаться заново.
@@ -171,9 +214,30 @@ void storage_save_last_elm_name(const String &name) {
   if (name.length()) prefs.putString(KEY_LAST_ELM_NAME, name);
 }
 
-String storage_get_no_multi_elm() { return prefs.getString(KEY_ELM_NO_MULTI, ""); }
+// ANCS: тот же набор, что у адаптера. Пустой адрес = к телефону ещё не
+// подключались, тип -1 = сохранён без типа (старая запись).
+String storage_get_last_phone() { return prefs.getString(KEY_LAST_PHONE, ""); }
 
-void storage_save_no_multi_elm(const String &addr) {
+void storage_save_last_phone(const String &addr) {
+  if (addr.length()) prefs.putString(KEY_LAST_PHONE, addr);
+}
+
+int storage_get_last_phone_type() {
+  uint32_t v = prefs.getUInt(KEY_LAST_PHONE_TYPE, 0xFFFFFFFFu);
+  return v <= 1u ? (int)v : -1;
+}
+
+void storage_save_last_phone_type(uint8_t type) {
+  prefs.putUInt(KEY_LAST_PHONE_TYPE, type);
+}
+
+String storage_get_last_phone_name() { return prefs.getString(KEY_LAST_PHONE_NAME, ""); }
+
+void storage_save_last_phone_name(const String &name) {
+  if (name.length()) prefs.putString(KEY_LAST_PHONE_NAME, name);
+}
+
+String storage_get_no_multi_elm() { return prefs.getString(KEY_ELM_NO_MULTI, ""); }void storage_save_no_multi_elm(const String &addr) {
   if (addr.length()) prefs.putString(KEY_ELM_NO_MULTI, addr);
 }
 
@@ -327,6 +391,129 @@ void storage_clear_log() {
   LittleFS.remove(LOG_PATH);
   LittleFS.remove(LOG_PREV_PATH);
   xSemaphoreGive(logMutex);
+}
+
+// --- Функции журнала навигации (объявления механики выше, у rotate) ----------
+
+void storage_nav_log(const char* fmt, ...) {
+  if (!navLogMutex || !fsReady) return;
+  // 512 байт, а не 168 как у /elm.log: NAVD-строка несёт до ~250 байт текста
+  // уведомления, и обрезка на 167 рвала многобайтовый UTF-8 посреди символа
+  // (живой лог 2026-12-02: «...на Тверс»). Стек ancsTask (6144) это держит.
+  char line[512];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(line, sizeof(line), fmt, ap);
+  va_end(ap);
+  for (size_t i = 0; i < sizeof(line); i++) {
+    if (line[i] == '\r' || line[i] == '\n' || line[i] == '\t') line[i] = '|';
+    if (line[i] == '\0') break;
+  }
+
+  xSemaphoreTake(navLogMutex, portMAX_DELAY);
+  ensureNavLogOpen();
+  rotateNavLogIfNeeded();
+  if (navLogFileOpen) {
+    const uint32_t t = millis();
+    char full[540];
+    snprintf(full, sizeof(full), "b%lu t%lu.%03lu %s", (unsigned long)bootCount,
+             (unsigned long)(t / 1000), (unsigned long)(t % 1000), line);
+    navLogFile.println(full);
+  }
+  xSemaphoreGive(navLogMutex);
+}
+
+static size_t navFileSize(const char* path) {
+  if (!LittleFS.exists(path)) return 0;
+  File f = LittleFS.open(path, "r");
+  if (!f) return 0;
+  const size_t n = f.size();
+  f.close();
+  return n;
+}
+
+size_t storage_nav_log_size() {
+  if (!navLogMutex || !fsReady) return 0;
+  xSemaphoreTake(navLogMutex, portMAX_DELAY);
+  size_t n = navFileSize(NAV_LOG_PREV_PATH);
+  if (navLogFileOpen) {
+    navLogFile.flush();
+    n += navLogFile.size();
+  } else {
+    n += navFileSize(NAV_LOG_PATH);
+  }
+  xSemaphoreGive(navLogMutex);
+  return n;
+}
+
+size_t storage_read_nav_log(char* buf, size_t len, size_t offset) {
+  if (!navLogMutex || !fsReady || !buf || !len) return 0;
+  xSemaphoreTake(navLogMutex, portMAX_DELAY);
+  if (navLogFileOpen) navLogFile.flush();
+  const size_t prevSize = navFileSize(NAV_LOG_PREV_PATH);
+  const size_t curSize = navLogFileOpen ? navLogFile.size() : navFileSize(NAV_LOG_PATH);
+  const char* path = nullptr;
+  size_t inFileOffset = 0;
+  size_t available = 0;
+  if (offset < prevSize) {
+    path = NAV_LOG_PREV_PATH;
+    inFileOffset = offset;
+    available = prevSize - offset;
+  } else if (offset < prevSize + curSize) {
+    path = NAV_LOG_PATH;
+    inFileOffset = offset - prevSize;
+    available = curSize - inFileOffset;
+  }
+
+  size_t n = 0;
+  if (path && available) {
+    File f = LittleFS.open(path, "r");
+    if (f && f.seek(inFileOffset, SeekSet)) {
+      if (len > available) len = available;
+      n = f.read((uint8_t*)buf, len);
+    }
+    if (f) f.close();
+  }
+  xSemaphoreGive(navLogMutex);
+  return n;
+}
+
+void storage_hold_nav_rotation(bool hold) {
+  if (!navLogMutex) return;
+  xSemaphoreTake(navLogMutex, portMAX_DELAY);
+  holdNavRotation = hold;
+  xSemaphoreGive(navLogMutex);
+}
+
+size_t storage_nav_log_tail_start(size_t tailBytes) {
+  const size_t size = storage_nav_log_size();
+  if (!size || !tailBytes || size <= tailBytes) return 0;
+  const size_t start = size - tailBytes;
+  char buf[256];
+  size_t pos = start;
+  while (pos > 0) {
+    const size_t len = pos > sizeof(buf) ? sizeof(buf) : pos;
+    const size_t from = pos - len;
+    const size_t n = storage_read_nav_log(buf, len, from);
+    if (!n) break;
+    for (size_t i = n; i > 0; --i) {
+      if (buf[i - 1] == '\n') return from + i;
+    }
+    pos = from;
+  }
+  return start;
+}
+
+void storage_clear_nav_log() {
+  if (!navLogMutex || !fsReady) return;
+  xSemaphoreTake(navLogMutex, portMAX_DELAY);
+  if (navLogFileOpen) {
+    navLogFile.close();
+    navLogFileOpen = false;
+  }
+  LittleFS.remove(NAV_LOG_PATH);
+  LittleFS.remove(NAV_LOG_PREV_PATH);
+  xSemaphoreGive(navLogMutex);
 }
 
 // --- Подробные данные заезда -------------------------------------------------
@@ -604,13 +791,45 @@ void storage_dump_log_serial(bool all) {
     pos += n;
   }
   Serial.println("\n=== end of log ===");
-  Serial.println("Commands: log - tail, log all - full, clear - reset, sim - test data, scr - screenshot, help - hint");
+  Serial.println("Commands: log - tail, log all - full, clear - reset, sim - test data, nav - ANCS, scr - screenshot, help - hint");
   storage_hold_log_rotation(false);
+}
+
+// Выгрузка журнала навигации по USB: 'nav notelog' (хвост 16 КБ) и
+// 'nav notelog all'. Ротация на время выгрузки запрещается тем же способом,
+// что и у /elm.log.
+void storage_dump_nav_log_serial(bool all) {
+  storage_hold_nav_rotation(true);
+  const size_t size = storage_nav_log_size();
+  if (!size) {
+    storage_hold_nav_rotation(false);
+    Serial.println("NAV log: empty or LittleFS unavailable");
+    return;
+  }
+  const size_t start = all ? 0 : storage_nav_log_tail_start(SERIAL_TAIL_BYTES);
+
+  Serial.printf("\n=== NAV notification log (%s), %u bytes ===\n", all ? "all" : "tail",
+                (unsigned int)(size - start));
+  char buf[256];
+  size_t pos = start;
+  while (pos < size) {
+    size_t want = sizeof(buf);
+    if (want > size - pos) want = size - pos;
+    size_t n = storage_read_nav_log(buf, want, pos);
+    if (!n) break;
+    Serial.write((uint8_t*)buf, n);
+    pos += n;
+  }
+  Serial.println("\n=== end of nav log ===");
+  storage_hold_nav_rotation(false);
 }
 
 // Неблокирующий разбор команд из USB Serial: verb [arg].
 void storage_serial_loop() {
-  static char line[128];  // команды sim с несколькими полями длиннее 32 байт
+  // 512 байт: команды 'nav note' несут кириллицу в UTF-8 (2 байта на символ),
+  // и 128-байтового буфера не хватало — строка отбрасывалась молча, как
+  // «Unknown command».
+  static char line[512];
   static size_t len = 0;
 
   // Пока идёт бинарная выгрузка кадра, пришедшие команды только мешают потоку:
@@ -629,8 +848,9 @@ void storage_serial_loop() {
 
       // Тестовый режим читает тот же поток, поэтому 'sim ...' разбирается
       // здесь, а не отдельным читателем Serial (иначе строки перехватывались
-      // бы пополам между двумя обработчиками).
+      // бы пополам между двумя обработчиками). ANCS-команды 'nav ...' — там же.
       if (sim_handle_line(line)) continue;
+      if (ancs_handle_line(line)) continue;
       if (screenshot_handle_line(line)) continue;
 
       char verb[16] = {0};
@@ -654,8 +874,18 @@ void storage_serial_loop() {
       } else if (strcmp(verb, "clear") == 0 || strcmp(verb, "c") == 0) {
         storage_clear_log();
         Serial.println("ELM log cleared");
+      } else if (strcmp(verb, "view") == 0) {
+        // Отладочный переход: нужен, чтобы снять новый экран скриншотом без тапов.
+        // Глагол именно `view`: `screen` занят под alias выгрузки кадра в
+        // screenshot_handle_line().
+        if (ui_show_screen(arg)) {
+          Serial.printf("view: %s\r\n", arg);
+        } else {
+          Serial.println("usage: view dash|drag|diag|nav|phone|elm|about");
+        }
       } else if (strcmp(verb, "help") == 0 || strcmp(verb, "h") == 0) {
-        Serial.println("Commands: log, log all, clear, sim (rpm/spd/coolant/volt), sim off, scr - screenshot");
+        Serial.println("Commands: log, log all, clear, sim (rpm/spd/coolant/volt), sim off, "
+                       "nav help, view <screen>, scr - screenshot");
       } else {
         Serial.println("Unknown command. Type 'help'.");
       }

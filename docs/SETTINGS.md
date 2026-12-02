@@ -74,6 +74,9 @@
 | NVS: `drag_last`, `drag_best_60/80/100`, `drag_best` (legacy) | результаты замеров | нет | Данные, а не настройки |
 | NVS: `cfg_rpm_max`, `cfg_rpm_redline`, `cfg_cool_*`, `cfg_volt_*`, `cfg_rotation`, `cfg_boot_anim`, `cfg_model` | пользовательские настройки | сделано | Пишутся `src/settings.cpp` по вызову из веб-формы; дефолты — из `config.h` |
 | NVS: `cfg_web_enabled` | включён ли Wi-Fi AP | сделано | Переключается кнопкой на экране About, дефолт `false`; применяется `web_set_enabled()` |
+| NVS: `last_phone`, `last_phone_type`, `last_phone_name` | адрес/тип/имя iPhone | нет | Состояние ANCS-подключения, не настройка; сброса нет |
+| `/nav.log` (ротация 512 КБ) | журнал уведомлений ANCS | нет | Датасет для парсера манёвров (P3); выгрузка — `nav notelog` / страница `/nav` |
+| HTTP-страницы `/nav`, `/nav-log` | добавлены к `/`, `/settings`, `/drag`, `/log` | нет | Работают при включённом AP; очистка — только `POST /nav-log` с CSRF |
 | NVS: `log_boot` | счётчик загрузок | нет | Внутреннее |
 | `LOG_ROTATE_BYTES` / хвосты 16 КБ (Serial) и 32 КБ (HTTP) | 1 МБ | нет | Внутренняя работа журнала |
 | HTTP-порт / страницы `/`, `/settings`, `/drag`, `/log` | 80 / корень с кнопками SETTINGS, DRAG LOG и ELM LOG | нет | Работают только пока включён AP; заезды — `/drag-view`, `/drag-csv`, `/drag-delete`, текст журнала — `/elm-log` |
@@ -99,9 +102,11 @@
 
 Корневая страница `http://192.168.4.1/` после подключения открывается сама и ведёт
 на форму `/settings`, список заездов `/drag` (график `/drag-view?n=...`, CSV
-`/drag-csv?n=...&dl=1`, удаление `/drag-delete?n=...&name=...`) и страницу журнала
+`/drag-csv?n=...&dl=1`, удаление `/drag-delete?n=...&name=...`), страницу журнала
 `/log` (в том же стиле, кнопки `VIEW TAIL`, `VIEW FULL LOG`, `DOWNLOAD TAIL`,
-`DOWNLOAD FULL`, `CLEAR LOG`; текст — `/elm-log`, скачивание добавляет `?dl=1`). Форма отдаётся по адресу `http://192.168.4.1/settings`; поля крупные, с `min`/`max`/`step`,
+`DOWNLOAD FULL`, `CLEAR LOG`; текст — `/elm-log`, скачивание добавляет `?dl=1`) и
+страницу журнала навигации `/nav` (кнопка `NAV LOG`, те же TAIL/FULL/DOWNLOAD/CLEAR;
+текст — `/nav-log`, очистка — только `POST /nav-log` с CSRF). Форма отдаётся по адресу `http://192.168.4.1/settings`; поля крупные, с `min`/`max`/`step`,
 удобно тыкать с телефона. POST сохраняет значения, вызывает `settings_normalize()` и
 `ui_settings_changed()`, затем делает редирект на `/settings?saved=1` (PRG, чтобы обновление
 страницы не повторяло запись). Экран About на приборе не показывает поля настроек — там

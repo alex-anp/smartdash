@@ -105,6 +105,12 @@ volatile bool profileSwitch = false;  // запрос смены профиля 
 volatile bool profileRace = false;    // новое значение профиля, применяем в elmTask
 volatile bool profileDiag = false;    // новое значение diag-профиля
 
+// Пауза радио для ANCS: elm_set_paused() только пишет запрос, освобождением
+// занимается elm_loop(). Пока радио на паузе, здесь не создаются клиенты, не
+// планируются повторы и не трогается объект сканирования — его владелец ANCS.
+volatile bool radioPaused = false;
+volatile bool radioPauseReq = false;
+
 // Состояние AT-инициализации нужно уже в колбэке onDisconnect(): при потере
 // связи сбрасываем его здесь, чтобы handleInit() не застрял в INIT_WAIT.
 enum InitState { INIT_IDLE, INIT_SEND, INIT_WAIT, INIT_DONE, INIT_FAIL };
@@ -479,6 +485,17 @@ class ScanCB : public NimBLEScanCallbacks {
 // владение и не удаляет его: второй аргумент setScanCallbacks() — это
 // wantDuplicates, а не deleteOnDestroy. Поэтому экземпляр должен быть статичным.
 ScanCB scanCB;
+
+// Объект сканирования в NimBLE один на всё устройство. Пока ANCS держит радио,
+// он ставит свои колбэки и фильтры, поэтому перед каждым стартом возвращаем
+// себе настройки — setScanCallbacks() и параметры идемпотентны.
+void useOwnScan() {
+  NimBLEScan* s = NimBLEDevice::getScan();
+  s->setScanCallbacks(&scanCB, false);  // false = дубликаты не нужны (фильтр включён)
+  s->setActiveScan(true);
+  s->setInterval(45);
+  s->setWindow(15);
+}
 
 // Колбэк отключения только фиксирует факт обрыва: он выполняется в задаче
 // NimBLE-хоста, а chrWrite/chrNotify, dash, cmdState и план повтора принадлежат
@@ -1561,6 +1578,35 @@ void handleLinkLost() {
 // по приоритету: сканирование -> подключение -> AT-инициализация -> смена
 // профиля -> опрос OBD -> пауза переподключения.
 void elm_loop() {
+  // Смена владельца радио. NimBLE-клиент и объект сканирования на устройстве
+  // одни, поэтому ANCS получает их только после того, как здесь всё сброшено.
+  if (radioPauseReq != radioPaused) {
+    const bool toPause = radioPauseReq;
+    radioPaused = toPause;
+    if (toPause) {
+      // Активное асинхронное подключение cleanupLink() не прерывает: он знает
+      // только о состоявшемся соединении.
+      if (connecting && client && !client->isConnected()) client->cancelConnect();
+      cleanupLink();
+      setStatus(ElmStatus::Idle);
+      storage_log("ELM radio -> ANCS (paused)");
+    } else {
+      storage_log("ELM radio <- ANCS (resumed)");
+      const String saved = storage_get_last_elm();
+      if (saved.length()) {
+        elm_connect_saved(saved);
+      } else {
+        // Адаптер никогда не подключался: ищем, как при первой загрузке.
+        elm_start_scan();
+      }
+    }
+  }
+
+  // На паузе здесь не создаются клиенты, не планируются повторы и не трогается
+  // сканер — его владелец ANCS. Флаги запросов сохраняются и разбираются после
+  // снятия паузы.
+  if (radioPaused) return;
+
   if (requestDisconnect) cleanupLink();
 
   // Первым делом разбираем обрыв: дальше идут уже операции «живого» канала.
@@ -1600,6 +1646,7 @@ void elm_loop() {
     // в BLE-задаче, поэтому цикл UI/тача его не дожидается.
     // Во время активной попытки подключения NimBLE вернёт BLE_HS_EBUSY, и тогда
     // запрос скана оставляем на потом: иначе поиск глох бы до ручного тапа «Scan».
+    useOwnScan();
     if (connecting || !NimBLEDevice::getScan()->start(SCAN_TIME_MS, false)) {
       needScanRestart = true;
     }
@@ -1689,6 +1736,7 @@ void elm_loop() {
         // BLE_HS_EBUSY случается, если хост ещё не освободил скан после прошлой
         // попытки. Без проверки результата флаг уже снят и поиск не возобновился
         // бы до ручного тапа «Scan», поэтому запрос оставляем и откладываем его.
+        useOwnScan();
         if (!NimBLEDevice::getScan()->start(SCAN_TIME_MS, false)) {
           needScanRestart = true;
           retryAt = now + PAUSE_MIN;
@@ -1729,6 +1777,12 @@ void elm_set_diag_mode(bool enabled) {
   profileDiag = enabled;
   profileSwitch = true;
 }
+
+// Отпустить/вернуть радио. Здесь только заявка: освобождение клиента, сброс
+// плана повторов и переподключение делает elm_loop() на core 0.
+void elm_set_paused(bool paused) { radioPauseReq = paused; }
+
+bool elm_is_paused() { return radioPaused; }
 
 ElmStatus elm_status() { return status; }
 

@@ -22,6 +22,7 @@
 #include <esp_heap_caps.h>
 
 #include "battery_icon.h"
+#include "ancs.h"
 #include "config.h"
 #include "display.h"
 #include "dragrace.h"
@@ -171,23 +172,38 @@ uint32_t last_sweep_ms = 0;
 int sweep_step = 0;
 bool sweep_done = false;
 
-enum class Screen { Dash, ElmConnect, Drag, Diag, About };
+enum class Screen
+{
+  Dash,
+  ElmConnect,
+  Drag,
+  Diag,
+  Nav,
+  About,
+  PhoneConnect
+};
 Screen screen = Screen::Dash;
 Screen elmReturnScreen = Screen::Dash;  // куда вернуться при свайпе вниз с ELM
+Screen phoneReturnScreen = Screen::Nav; // то же для окна подключения к телефону
 
-// Навигация разделена по осям и по текущему экрану (ELM/About — модальные):
+// Навигация разделена по осям и по текущему экрану (ELM/About/Phone — модальные):
 //   с Dash: вверх — ELM Monitor, вниз — About;
-//   горизонтальная карусель: Dash → Drag → Diag → Dash;
+//   с Nav: вверх — Phone Monitor, вниз игнорируется;
+//   горизонтальная карусель: Dash → Drag → Diag → Nav → Dash;
 //     свайп влево — вперёд по карусели, свайп вправо — назад;
 //     BOOT всегда крутит вперёд, с модального экрана уходит на Dash;
-//   с ELM Monitor: вниз — вернуться туда, откуда пришли;
+//   с ELM Monitor и Phone Monitor: вниз — вернуться туда, откуда пришли;
 //   с About: вверх — Dash;
-//   на Drag/ Diag вертикальные свайпы игнорируются: на Drag это прервало бы
-//   замер, на Diag просто нечего открывать по вертикали.
+//   на Drag/Diag/Nav вертикальные свайпы игнорируются: на Drag это прервало бы
+//   замер, на Diag и Nav открывать по вертикали нечего.
 Screen carouselMainScreen(Screen s, bool forward) {
-  if (s == Screen::Dash) return forward ? Screen::Drag : Screen::Diag;
+  if (s == Screen::Dash)
+    return forward ? Screen::Drag : Screen::Nav;
   if (s == Screen::Drag) return forward ? Screen::Diag : Screen::Dash;
-  if (s == Screen::Diag) return forward ? Screen::Dash : Screen::Drag;
+  if (s == Screen::Diag)
+    return forward ? Screen::Nav : Screen::Drag;
+  if (s == Screen::Nav)
+    return forward ? Screen::Dash : Screen::Diag;
   return Screen::Dash;  // модальные экраны в карусели не участвуют
 }
 
@@ -220,6 +236,23 @@ int drawn_dot_phase = -1;
 uint32_t last_elm_draw = 0;
 bool elm_screen_dirty = true;
 String connectTarget;
+
+// Экран навигации и окно подключения к телефону обновляются раз в 600 мс, как
+// ELM Monitor: полный кадр сюда идёт по данным из BLE-задачи, а не по каждому
+// тачу. radioCleared помнит, что Dash уже переведён в «нет данных» на время,
+// пока радио держит телефон.
+uint32_t last_nav_draw = 0;
+bool navScreenDirty = true;
+uint32_t last_phone_draw = 0;
+bool phoneScreenDirty = true;
+bool phoneHoldsRadio = false; // elm_is_paused() в прошлом такте
+AncsStatus lastAncsStatus = AncsStatus::Off;
+size_t lastNotes = 0;
+size_t lastFound = 0;
+// Выбранное сообщение на Nav: 0 — самое свежее, растёт к старым. Живёт только
+// в UI-задаче, поэтому мьютекс не нужен; при приходе нового сообщения сброс
+// не делаем — пользователь листает историю с фиксированной позиции.
+size_t navNoteSel = 0;
 
 // Конечный автомат тача. Свайп определяется, пока палец ещё на экране (маленькая
 // задержка); тап формируется только при отпускании и смещении менее 24 px.
@@ -823,7 +856,17 @@ void draw_elm_status(bool connected) {
     d.setTextDatum(middle_center);
     d.setTextColor(TFT_GREEN, TFT_BLACK);
     d.drawString("ELM OK", SCREEN_CENTER_X, STATUS_Y, 2);
-  } else {
+  }
+  else if (elm_is_paused())
+  {
+    // Радио у телефона: адаптер не «потерян», а отдан сознательно. Без этой
+    // ветки мигающие точки выглядели бы как вечный поиск мёртвого ELM.
+    d.setTextDatum(middle_center);
+    d.setTextColor(TFT_ORANGE, TFT_BLACK);
+    d.drawString("ELM OFF", SCREEN_CENTER_X, STATUS_Y, 2);
+  }
+  else
+  {
     d.setTextDatum(middle_right);
     d.setTextColor(TFT_ORANGE, TFT_BLACK);
     d.drawString("ELM", SCREEN_CENTER_X - 12, STATUS_Y, 2);
@@ -984,24 +1027,40 @@ void draw_elm_screen() {
 
   ElmConnectedInfo info;
   const bool linked = elm_get_connected(info);
+  // Пока ANCS держит радио, «поиска нет» — это не потеря адаптера, а отданный
+  // канал. Без этой строки пустой тахометр выглядит как сдохший ELM327.
+  const bool phoneHolds = elm_is_paused();
   uint16_t statusColor = linked ? TFT_GREEN :
                          (st == ElmStatus::Idle) ? 0x8410 : TFT_ORANGE;
-  d.setTextColor(statusColor, TFT_BLACK);
-  d.drawString(linked ? "ELM CONNECTED" : elm_status_text(st), SCREEN_CENTER_X, 74, 2);
-  if (!linked && (st == ElmStatus::Scanning || st == ElmStatus::Connecting ||
-                  st == ElmStatus::Initializing)) {
+  d.setTextColor(phoneHolds ? TFT_ORANGE : statusColor, TFT_BLACK);
+  d.drawString(linked ? "ELM CONNECTED"
+                      : (phoneHolds ? "PHONE HOLDS RADIO" : elm_status_text(st)),
+               SCREEN_CENTER_X, 74, 2);
+  if (!linked && !phoneHolds && (st == ElmStatus::Scanning || st == ElmStatus::Connecting || st == ElmStatus::Initializing))
+  {
     draw_status_dots(d, 300, 74, statusColor, 0x4208, dot_phase);
   }
 
   d.drawRoundRect(130, 94, 100, 28, 6, 0x4208);
   d.setTextColor(0xC618, TFT_BLACK);
-  d.drawString("Scan", SCREEN_CENTER_X, 108, 2);
+  d.drawString(phoneHolds ? "To ELM" : "Scan", SCREEN_CENTER_X, 108, 2);
 
   d.drawFastHLine(40, 128, 280, 0x2104);
 
   if (linked) {
     draw_connected_info(d, info);
-  } else {
+  }
+  else if (phoneHolds)
+  {
+    d.setTextColor(0xC618, TFT_BLACK);
+    d.drawString("ANCS owns the radio", SCREEN_CENTER_X, 168, 2);
+    d.drawString("OBD polling is stopped while", SCREEN_CENTER_X, 196, 1);
+    d.drawString("the phone holds the radio", SCREEN_CENTER_X, 214, 1);
+    d.setTextColor(0x8410, TFT_BLACK);
+    d.drawString("Tap To ELM to switch back", SCREEN_CENTER_X, 250, 1);
+  }
+  else
+  {
     ElmScanEntry entries[5];
     size_t n = elm_get_found(entries, 5);
     if (n == 0) {
@@ -1040,8 +1099,468 @@ void draw_elm_screen() {
   d.drawFastHLine(40, 288, 280, 0x2104);
 
   d.setTextDatum(middle_center);
+  flush();
+}
+
+// Встроенные шрифты LovyanGFX (f16/f32) покрывают только латиницу, а iPhone
+// присылает кириллицу (тексты Яндекс Карт, контакты, имена приложений). Свой
+// шрифт с кириллицей — отдельная задача этапа (docs/NAV_DEV.md), поэтому текст
+// переводится в транслитерацию: кириллица -> латиница, типографские символы
+// (« » — … №) -> ASCII, всё прочее (эмодзи и пр.) пропускается. Так вместо
+// строки точек остаётся читаемый текст.
+void latinSafe(char *dst, size_t cap, const char *src)
+{
+  // Русский алфавит: заглавные 0x0410..0x042F, строчные на 0x20 больше.
+  // Базовый блок покрывает и болгарский/сербский; отдельные буквы — ниже.
+  static const char *const kLower[32] = {
+      "a", "b", "v", "g", "d", "e", "zh", "z", "i", "y", "k", "l",
+      "m", "n", "o", "p", "r", "s", "t", "u", "f", "kh", "ts", "ch",
+      "sh", "shch", "", "y", "", "e", "yu", "ya"};
+  static const char *const kUpper[32] = {
+      "A", "B", "V", "G", "D", "E", "Zh", "Z", "I", "Y", "K", "L",
+      "M", "N", "O", "P", "R", "S", "T", "U", "F", "Kh", "Ts", "Ch",
+      "Sh", "Shch", "", "Y", "", "E", "Yu", "Ya"};
+  size_t j = 0;
+  if (src)
+  {
+    for (size_t i = 0; src[i];)
+    {
+      const unsigned char c = (unsigned char)src[i];
+      uint32_t cp = 0;
+      size_t len = 1;
+      if (c < 0x80)
+      {
+        cp = c;
+      }
+      else if ((c & 0xE0) == 0xC0 && (src[i + 1] & 0xC0) == 0x80)
+      {
+        cp = ((uint32_t)(c & 0x1F) << 6) | (src[i + 1] & 0x3F);
+        len = 2;
+      }
+      else if ((c & 0xF0) == 0xE0 && (src[i + 1] & 0xC0) == 0x80 &&
+               (src[i + 2] & 0xC0) == 0x80)
+      {
+        cp = ((uint32_t)(c & 0x0F) << 12) | ((uint32_t)(src[i + 1] & 0x3F) << 6) |
+             (src[i + 2] & 0x3F);
+        len = 3;
+      }
+      else if ((c & 0xF8) == 0xF0 && (src[i + 1] & 0xC0) == 0x80 &&
+               (src[i + 2] & 0xC0) == 0x80 && (src[i + 3] & 0xC0) == 0x80)
+      {
+        cp = ((uint32_t)(c & 0x07) << 18) | ((uint32_t)(src[i + 1] & 0x3F) << 12) |
+             ((uint32_t)(src[i + 2] & 0x3F) << 6) | (src[i + 3] & 0x3F);
+        len = 4;
+      }
+      else
+      {
+        i++; // битый байт вне UTF-8 — пропускаем
+        continue;
+      }
+      i += len;
+
+      const char *rep = nullptr;
+      char one[2] = {0, 0};
+      if (cp < 0x80)
+      {
+        if (cp >= 0x20 && cp < 0x7F)
+        {
+          one[0] = (char)cp;
+          rep = one;
+        }
+        else if (cp == '\t' || cp == '\n' || cp == '\r')
+        {
+          rep = " ";
+        }
+      }
+      else if (cp >= 0x0430 && cp <= 0x044F)
+      {
+        rep = kLower[cp - 0x0430];
+      }
+      else if (cp >= 0x0410 && cp <= 0x042F)
+      {
+        rep = kUpper[cp - 0x0410];
+      }
+      else
+      {
+        switch (cp)
+        {
+        // Буквы вне базового блока: ё и украинско-белорусско-сербские.
+        case 0x0401:
+          rep = "Yo";
+          break;
+        case 0x0451:
+          rep = "yo";
+          break;
+        case 0x0404:
+          rep = "Ye";
+          break;
+        case 0x0454:
+          rep = "ye";
+          break;
+        case 0x0406:
+          rep = "I";
+          break;
+        case 0x0456:
+          rep = "i";
+          break;
+        case 0x0407:
+          rep = "Yi";
+          break;
+        case 0x0457:
+          rep = "yi";
+          break;
+        case 0x040E:
+          rep = "U";
+          break;
+        case 0x045E:
+          rep = "u";
+          break;
+        case 0x0490:
+          rep = "G";
+          break;
+        case 0x0491:
+          rep = "g";
+          break;
+        case 0x0402:
+          rep = "Dj";
+          break;
+        case 0x0452:
+          rep = "dj";
+          break;
+        case 0x0408:
+          rep = "J";
+          break;
+        case 0x0458:
+          rep = "j";
+          break;
+        case 0x0409:
+          rep = "Lj";
+          break;
+        case 0x0459:
+          rep = "lj";
+          break;
+        case 0x040A:
+          rep = "Nj";
+          break;
+        case 0x045A:
+          rep = "nj";
+          break;
+        case 0x040B:
+          rep = "C";
+          break;
+        case 0x045B:
+          rep = "c";
+          break;
+        case 0x0455:
+          rep = "dz";
+          break;
+        case 0x040F:
+          rep = "Dz";
+          break;
+        case 0x045F:
+          rep = "dz";
+          break;
+        // Типографика, обычная в сообщениях и названиях.
+        case 0x00A0:
+          rep = " ";
+          break;
+        case 0x00AB:
+        case 0x00BB:
+        case 0x201C:
+        case 0x201D:
+          rep = "\"";
+          break;
+        case 0x2018:
+        case 0x2019:
+          rep = "'";
+          break;
+        case 0x2013:
+        case 0x2014:
+          rep = "-";
+          break;
+        case 0x2026:
+          rep = "...";
+          break;
+        case 0x2116:
+          rep = "No";
+          break;
+        case 0x2192:
+          rep = "->";
+          break;
+        default:
+          break; // эмодзи и прочее — пропускаем
+        }
+      }
+      if (!rep)
+        continue;
+      for (const char *p = rep; *p; p++)
+      {
+        if (j + 1 >= cap)
+          goto done;
+        dst[j++] = *p;
+      }
+    }
+  }
+done:
+  dst[j] = '\0';
+}
+
+const char *ancs_status_text(AncsStatus s)
+{
+  switch (s)
+  {
+  case AncsStatus::WaitRadio:
+    return "WAITING FOR RADIO";
+  case AncsStatus::Advertising:
+    return "ADVERTISING";
+  case AncsStatus::Scanning:
+    return "SEARCHING PHONE";
+  case AncsStatus::Connecting:
+    return "CONNECTING";
+  case AncsStatus::Linked:
+    return "ANCS LINKED";
+  default:
+    return "PHONE OFF";
+  }
+}
+
+// Экран навигации. Он пассивен: ни подключение, ни отключение телефона отсюда не
+// делаются — только показ последних уведомлений и статус радио внизу (тот же
+// приём, что индикатор ELM на Dash). Управление радио — в окне Phone Monitor.
+void draw_nav_screen()
+{
+  auto &d = g();
+  const AncsStatus st = ancs_status();
+  AncsPhoneInfo info;
+  const bool linked = ancs_get_connected(info);
+  (void)info; // имя телефона в статусе больше не показываем: там PHONE ON
+  const size_t n = ancs_note_count();
+  // Позиция просмотра ограничиваем здесь же: если сообщения уже вытеснены,
+  // тап не «повиснет» за пределами истории.
+  if (navNoteSel >= n)
+    navNoteSel = n ? n - 1 : 0;
+
+  d.fillScreen(TFT_BLACK);
+  d.setTextDatum(middle_center);
+  d.setTextColor(TFT_WHITE, TFT_BLACK);
+  d.drawString("NAV", SCREEN_CENTER_X, 38, 4);
+
+  // Вторая строка — счётчик сообщений: первое число — позиция показанного
+  // (1 — самое свежее, нумерация от новых к старым), второе — всего в буфере.
+  // Буфер кольцевой до 99 записей, поэтому счётчик без ведущего нуля.
+  char buf[48];
+  char safe[48];
+  snprintf(buf, sizeof(buf), "MESSAGE %u/%u", (unsigned)(n ? navNoteSel + 1 : 0),
+           (unsigned)n);
+  d.setTextColor(0xC618, TFT_BLACK);
+  d.drawString(buf, SCREEN_CENTER_X, 74, 2);
+  d.drawFastHLine(40, 92, 280, 0x2104);
+
+  if (n == 0)
+  {
+    d.setTextColor(0x4208, TFT_BLACK);
+    d.drawString("phone notifications appear here", SCREEN_CENTER_X, 170, 1);
+    d.drawString("open PHONE to connect", SCREEN_CENTER_X, 190, 1);
+  }
+  else
+  {
+    // navNoteSel отсчитывается от конца: 0 — самое свежее. Буфер вырос до 99
+    // записей, поэтому читаем ровно одно сообщение, а не копию целиком.
+    AncsNote note;
+    const size_t sel = navNoteSel;
+    if (!ancs_get_note(note, sel))
+      return;
+
+    // Строка 1 — приложение (крупно, оранжевым), строка 2 — тема (крупно,
+    // белым), дальше — блок текста сообщения с переносом по словам.
+    latinSafe(safe, sizeof(safe), note.app);
+    d.setTextColor(0xC618, TFT_BLACK);
+    snprintf(buf, sizeof(buf), "%.16s", safe);
+    d.drawString(buf, SCREEN_CENTER_X, 112, 2);
+
+    latinSafe(safe, sizeof(safe), note.title);
+    d.setTextColor(TFT_WHITE, TFT_BLACK);
+    snprintf(buf, sizeof(buf), "%.16s", safe);
+    d.drawString(buf, SCREEN_CENTER_X, 134, 2);
+    d.drawFastHLine(40, 148, 280, 0x2104);
+    // Текст сообщения: до 6 строк по 24 символа (Font2, шаг 16 px) между
+    // разделителем y=148 и линией статуса y=268. Перенос по словам, длинное
+    // слово переносится посимвольно. Не влезшее и неполные атрибуты —
+    // строкой ниже (y=258, мелким шрифтом).
+    if (note.message[0])
+    {
+      latinSafe(safe, sizeof(safe), note.message);
+      char line[26];
+      size_t from = 0;
+      const size_t total = strlen(safe);
+      int row = 0;
+      while (from < total && row < 6)
+      {
+        size_t take;
+        if (total - from <= 24)
+        {
+          take = total - from;
+        }
+        else
+        {
+          // Ищем пробел от 24 символов назад: слово не должно начинаться
+          // со строки, если оно переносится.
+          take = 24;
+          while (take > 0 && safe[from + take] != ' ')
+            take--;
+          if (take == 0)
+            take = 24; // длинное слово — рубим посимвольно
+        }
+        snprintf(line, sizeof(line), "%.*s", (int)take, safe + from);
+        d.setTextColor(TFT_WHITE, TFT_BLACK);
+        d.drawString(line, SCREEN_CENTER_X, 162 + row * 16, 2);
+        row++;
+        from += take;
+        while (from < total && safe[from] == ' ')
+          from++; // пробел на стыке строк
+      }
+      if (from < total || !note.complete)
+      {
+        snprintf(buf, sizeof(buf), "%s%s", from < total ? "..." : "",
+                 !note.complete ? " partial" : "");
+        d.setTextColor(0x8410, TFT_BLACK);
+        d.drawString(buf, SCREEN_CENTER_X, 256, 1);
+      }
+    }
+    else
+    {
+      d.setTextColor(0x8410, TFT_BLACK);
+      d.drawString("no text", SCREEN_CENTER_X, 180, 2);
+      // Неполнота видна и без текста. Раньше маркер partial рисовался только
+      // в ветке с непустым message, и заметка с непришедшими атрибутами
+      // выглядела так же, как «атрибуты пришли пустыми» (превью выключены) —
+      // а это разные диагнозы: первый про UID/Control Point, второй про
+      // настройки iPhone.
+      if (!note.complete)
+        d.drawString("partial", SCREEN_CENTER_X, 200, 1);
+    }
+  }
+
+  d.drawFastHLine(60, 268, 240, 0x2104);
+
+  // Статус телефона внизу: два состояния — отключён и подключён. Промежуточные
+  // (реклама, подключение) показываются точками, пока линк не поднялся.
+  const uint16_t statusColor = linked                    ? TFT_GREEN
+                               : (st == AncsStatus::Off) ? 0x8410
+                                                         : TFT_ORANGE;
+  d.setTextColor(statusColor, TFT_BLACK);
+  if (linked)
+  {
+    d.drawString("PHONE ON", SCREEN_CENTER_X, 290, 2);
+  }
+  else if (st == AncsStatus::Off)
+  {
+    d.drawString("PHONE OFF", SCREEN_CENTER_X, 290, 2);
+  }
+  else
+  {
+    d.drawString("PHONE", SCREEN_CENTER_X - 20, 290, 2);
+    draw_status_dots(d, SCREEN_CENTER_X + 22, 290, TFT_ORANGE, 0x4208, dot_phase);
+  }
+
   d.setTextColor(0x8410, TFT_BLACK);
-  d.drawString(linked ? "TAP SCAN TO RECONNECT" : "Tap device to connect",
+  d.drawString("SWIPE UP - PHONE", SCREEN_CENTER_X, 320, 1);
+  d.drawString("TAP LEFT/RIGHT - MESSAGES", SCREEN_CENTER_X, 338, 1);
+
+  flush();
+}
+
+// Окно подключения к телефону — модалка по образцу ELM Monitor: список найденных
+// устройств, кнопки Scan и Stop/Disconnect. Только здесь ANCS просит радио у ELM.
+void draw_phone_screen()
+{
+  auto &d = g();
+  const AncsStatus st = ancs_status();
+  const bool on = ancs_is_enabled();
+  AncsPhoneInfo info;
+  const bool linked = ancs_get_connected(info);
+
+  d.fillScreen(TFT_BLACK);
+  d.setTextDatum(middle_center);
+  d.setTextColor(TFT_WHITE, TFT_BLACK);
+  d.drawString("PHONE", SCREEN_CENTER_X, 38, 4);
+
+  const uint16_t statusColor = linked ? TFT_GREEN : (on ? TFT_ORANGE : 0x8410);
+  d.setTextColor(statusColor, TFT_BLACK);
+  d.drawString(on ? ancs_status_text(st) : "ANCS DISABLED", SCREEN_CENTER_X, 74, 2);
+  if (on && !linked && (st == AncsStatus::Scanning || st == AncsStatus::Connecting || st == AncsStatus::WaitRadio))
+  {
+    draw_status_dots(d, 300, 74, statusColor, 0x4208, dot_phase);
+  }
+
+  char buf[48];
+  char safe[48];
+  if (!on)
+  {
+    // Выключено: одна кнопка Connect — включает режим, включает рекламу и
+    // подключается к сохранённому телефону (если он есть в NVS).
+    d.drawRoundRect(90, 94, 180, 28, 6, 0x4208);
+    d.setTextColor(TFT_WHITE, TFT_BLACK);
+    d.drawString("Connect", SCREEN_CENTER_X, 108, 2);
+    d.setTextColor(0x8410, TFT_BLACK);
+    d.drawString("ELM327 will be disconnected", SCREEN_CENTER_X, 146, 1);
+    d.drawString("Pair the phone in iOS Bluetooth", SCREEN_CENTER_X, 164, 1);
+    d.drawString("settings first", SCREEN_CENTER_X, 180, 1);
+  }
+  else
+  {
+    // Включено: одна кнопка Disconnect — возвращает радио адаптеру.
+    d.drawRoundRect(90, 94, 180, 28, 6, 0x4208);
+    d.setTextColor(TFT_WHITE, TFT_BLACK);
+    d.drawString("Disconnect", SCREEN_CENTER_X, 108, 2);
+  }
+  d.drawFastHLine(40, 128, 280, 0x2104);
+
+  if (linked)
+  {
+    latinSafe(safe, sizeof(safe), info.name);
+    d.setTextColor(0x8410, TFT_BLACK);
+    d.drawString("NAME", SCREEN_CENTER_X, 148, 1);
+    d.setTextColor(TFT_WHITE, TFT_BLACK);
+    d.drawString(safe, SCREEN_CENTER_X, 166, 2);
+
+    d.setTextColor(0x8410, TFT_BLACK);
+    d.drawString("ADDRESS", SCREEN_CENTER_X, 190, 1);
+    d.setTextColor(TFT_WHITE, TFT_BLACK);
+    d.drawString(info.address, SCREEN_CENTER_X, 208, 2);
+
+    const char *type = !info.typeKnown ? "?" : (info.addrType == 0 ? "Public" : "Random");
+    const uint32_t upS = (millis() - info.sinceMs) / 1000;
+    d.setTextColor(0xC618, TFT_BLACK);
+    snprintf(buf, sizeof(buf), "%s  MTU %u  UP %u:%02u", type, (unsigned)info.mtu,
+             (unsigned)(upS / 60), (unsigned)(upS % 60));
+    d.drawString(buf, SCREEN_CENTER_X, 232, 1);
+
+    const size_t total = ancs_note_count();
+    d.setTextColor(0x8410, TFT_BLACK);
+    snprintf(buf, sizeof(buf), "%u notification%s captured", (unsigned)total,
+             total == 1 ? "" : "s");
+    d.drawString(buf, SCREEN_CENTER_X, 254, 1);
+  }
+  else if (on)
+  {
+    // Без подключения: прибор рекламируется, iPhone подключается сам из
+    // «Настройки → Bluetooth». Список найденных телефонов не показываем —
+    // поиск по рекламе оставлен как диагностика по USB ('nav scan').
+    d.setTextColor(0x8410, TFT_BLACK);
+    d.drawString("Advertising - pair from phone", SCREEN_CENTER_X, 176, 2);
+    d.drawString("iPhone: Settings - Bluetooth -", SCREEN_CENTER_X, 198, 1);
+    d.drawString("tap SmartDash and allow notifications", SCREEN_CENTER_X, 214, 1);
+  }
+  else
+  {
+    d.setTextColor(0x4208, TFT_BLACK);
+    d.drawString("Tap Connect to start ANCS", SCREEN_CENTER_X, 180, 1);
+  }
+
+  d.drawFastHLine(40, 288, 280, 0x2104);
+  d.setTextColor(0x8410, TFT_BLACK);
+  d.drawString(on ? "Tap Disconnect to free radio" : "ELM327 keeps the radio now",
                SCREEN_CENTER_X, 308, 1);
   d.drawString("SWIPE DOWN - BACK", SCREEN_CENTER_X, 322, 1);
 
@@ -1358,8 +1877,9 @@ void draw_about_screen() {
   flush();
 }
 
-// Тап-зоны: на ELM — Scan/список, на About — только кнопка WEB.
-// Дашборд и замер тапы игнорируют: навигация свайпом.
+// Тап-зоны: на ELM — Scan/список, на Phone — Start/Scan/Stop/список, на About —
+// только кнопка WEB. Дашборд, Drag, Diag и Nav тапы игнорируют: навигация свайпом,
+// а случайное касание не должно менять радио.
 void handle_tap(int32_t x, int32_t y) {
   if (screen == Screen::About) {
     if (in_rect(x, y, WEB_BTN_X, WEB_BTN_Y,
@@ -1369,9 +1889,65 @@ void handle_tap(int32_t x, int32_t y) {
     }
     return;
   }
+  if (screen == Screen::Nav)
+  {
+    // Листание истории уведомлений тапами по половинам экрана: тап слева —
+    // предыдущее (более старое) сообщение, справа — следующее (к свежим).
+    // Вертикальные свайпы оставлены для навигации между экранами.
+    const size_t n = ancs_note_count();
+    if (n == 0)
+      return; // листать нечего
+    if (x < SCREEN_CENTER_X)
+    {
+      if (navNoteSel + 1 < n)
+      {
+        navNoteSel++;
+        navScreenDirty = true;
+      }
+    }
+    else
+    {
+      if (navNoteSel > 0)
+      {
+        navNoteSel--;
+        navScreenDirty = true;
+      }
+    }
+    return;
+  }
+  if (screen == Screen::PhoneConnect)
+  {
+    const bool on = ancs_is_enabled();
+    if (in_rect(x, y, 90, 94, 270, 122))
+    {
+      if (on)
+      {
+        // «Disconnect» возвращает радио адаптеру: выключение режима снимает
+        // подписки, отпускает elmTask и запускает обычный цикл ELM.
+        ancs_set_enabled(false);
+      }
+      else
+      {
+        // «Connect» включает режим и подключается к сохранённому телефону
+        // из NVS (если телефон не спарен — просто ждёт в рекламе).
+        ancs_set_enabled(true);
+        ancs_connect_saved();
+      }
+      phoneScreenDirty = true;
+    }
+    return;
+  }
+
   if (screen != Screen::ElmConnect) return;
 
   if (in_rect(x, y, 130, 94, 230, 122)) {
+    if (elm_is_paused())
+    {
+      // Радио держит телефон: тап по Scan переключает обратно на ELM327.
+      ancs_set_enabled(false);
+      elm_screen_dirty = true;
+      return;
+    }
     connectTarget = "";
     elm_start_scan();
     elm_screen_dirty = true;
@@ -1407,9 +1983,10 @@ void resetDragRun() {
 
 // Опрос CST816S. Свайп >=60 px за 1 с:
 //   вверх с Dash — ELM Monitor, вниз с Dash — About (бывший Settings);
-//   вниз с ELM Monitor — назад, вверх с About — Dash;
-//   влево — вперёд по карусели Dash → Drag → Diag → Dash, вправо — назад.
-//   С Drag/Diag вертикальные игнорируются.
+//   вверх с Nav — Phone Monitor, вниз с Nav игнорируется;
+//   вниз с ELM Monitor и Phone Monitor — назад, вверх с About — Dash;
+//   влево — вперёд по карусели Dash → Drag → Diag → Nav → Dash, вправо — назад.
+//   С Drag/Diag/Nav вертикальные свайпы игнорируются, на модалках карусели нет.
 // Диагонали — тоже.
 void poll_touch() {
   int32_t x = 0, y = 0;
@@ -1438,17 +2015,32 @@ void poll_touch() {
         Screen target = screen;
         bool vertical = ady >= 60 && ady > adx * 2;
         bool horizontal = adx >= 60 && adx > ady * 2 &&
-                          screen != Screen::ElmConnect && screen != Screen::About;
+                          screen != Screen::ElmConnect && screen != Screen::About &&
+                          screen != Screen::PhoneConnect;
 
         if (vertical && dy < 0 && screen == Screen::Dash) {
           target = Screen::ElmConnect;
         } else if (vertical && dy > 0 && screen == Screen::Dash) {
           target = Screen::About;
-        } else if (vertical && dy < 0 && screen == Screen::About) {
+        }
+        else if (vertical && dy < 0 && screen == Screen::Nav)
+        {
+          target = Screen::PhoneConnect;
+        }
+        else if (vertical && dy < 0 && screen == Screen::About)
+        {
           target = Screen::Dash;
-        } else if (vertical && dy > 0 && screen == Screen::ElmConnect) {
+        }
+        else if (vertical && dy > 0 && screen == Screen::ElmConnect)
+        {
           target = elmReturnScreen;
-        } else if (horizontal) {
+        }
+        else if (vertical && dy > 0 && screen == Screen::PhoneConnect)
+        {
+          target = phoneReturnScreen;
+        }
+        else if (horizontal)
+        {
           // Свайп влево (dx < 0) листает карусель вперёд, вправо — назад.
           target = carouselMainScreen(screen, dx < 0);
         }
@@ -1502,7 +2094,8 @@ void poll_button() {
   if (level && !last && millis() - touch.lastClick > 250) {
     touch.lastClick = millis();
     SD_LOGln("[UI] button press");
-    bool modal = screen == Screen::ElmConnect || screen == Screen::About;
+    bool modal = screen == Screen::ElmConnect || screen == Screen::About ||
+                 screen == Screen::PhoneConnect;
     Screen target = modal ? Screen::Dash : otherMainScreen(screen);
     switchScreen(target);
   }
@@ -1515,6 +2108,10 @@ void switchScreen(Screen next) {
   if (screen == next) return;
   Screen prev = screen;
   if (next == Screen::ElmConnect && prev != Screen::ElmConnect) elmReturnScreen = prev;
+  if (next == Screen::PhoneConnect && prev != Screen::PhoneConnect)
+    phoneReturnScreen = prev;
+  if (prev == Screen::Nav)
+    navNoteSel = 0; // при возврате — снова самое свежее
   screen = next;
 
   if (prev == Screen::Drag) {
@@ -1572,7 +2169,21 @@ void switchScreen(Screen next) {
     draw_diag_screen();
   } else if (screen == Screen::About) {
     draw_about_screen();
-  } else {
+  }
+  else if (screen == Screen::Nav)
+  {
+    navScreenDirty = false;
+    last_nav_draw = millis();
+    draw_nav_screen();
+  }
+  else if (screen == Screen::PhoneConnect)
+  {
+    phoneScreenDirty = false;
+    last_phone_draw = millis();
+    draw_phone_screen();
+  }
+  else
+  {
     ui_show_dash();
   }
 }
@@ -1737,6 +2348,10 @@ void ui_loop() {
     if (!gSettings.bootAnim) sweep_done = true;
     if (screen == Screen::About) draw_about_screen();  // модель правится в вебе
     else if (screen == Screen::ElmConnect) elm_screen_dirty = true;
+    else if (screen == Screen::Nav)
+      navScreenDirty = true;
+    else if (screen == Screen::PhoneConnect)
+      phoneScreenDirty = true;
     else if (screen == Screen::Drag) dragScreenDirty = true;
     else if (screen == Screen::Diag) diagScreenDirty = true;
   }
@@ -1818,6 +2433,36 @@ void ui_loop() {
     dirty = true;
   }
 
+  // Радио перешло к телефону: OBD молчит, и прошлые значения показывать нельзя —
+  // иначе нулевой тахометр выглядит как потерянный адаптер.
+  const bool phoneHolds = elm_is_paused() && !sim;
+  if (phoneHolds != phoneHoldsRadio)
+  {
+    phoneHoldsRadio = phoneHolds;
+    if (phoneHolds)
+    {
+      cur = DashData();
+      cur.connected = false;
+      dirty = true;
+      needFullFlush = true;
+      storage_log("UI dash cleared: radio held by phone");
+    }
+    elm_screen_dirty = true;
+  }
+
+  // Экраны телефона перерисовываются по событию, а не каждый такт.
+  const AncsStatus stNow = ancs_status();
+  const size_t notesNow = ancs_note_count();
+  const size_t foundNow = ancs_found_count();
+  if (stNow != lastAncsStatus || notesNow != lastNotes || foundNow != lastFound)
+  {
+    lastAncsStatus = stNow;
+    lastNotes = notesNow;
+    lastFound = foundNow;
+    navScreenDirty = true;
+    phoneScreenDirty = true;
+  }
+
   if (screen == Screen::Drag) {
     // Профиль опроса должен следовать за подключением: если ELM инициализировался
     // уже после входа на Drag, флаг race-mode иначе остался бы выключенным.
@@ -1890,21 +2535,74 @@ void ui_loop() {
       elm_screen_dirty = false;
       draw_elm_screen();
     }
-  } else if (screen == Screen::About) {
+  }
+  else if (screen == Screen::Nav)
+  {
+    if (navScreenDirty || now - last_nav_draw >= 600)
+    {
+      last_nav_draw = now;
+      navScreenDirty = false;
+      draw_nav_screen();
+    }
+  }
+  else if (screen == Screen::PhoneConnect)
+  {
+    if (phoneScreenDirty || now - last_phone_draw >= 600)
+    {
+      last_phone_draw = now;
+      phoneScreenDirty = false;
+      draw_phone_screen();
+    }
+  }
+  else if (screen == Screen::About)
+  {
     // Статическая: draw_about_screen() вызывается при входе и смене настроек.
     // Кнопка WEB оживает отдельно — радио поднимается в своей задаче.
     if (aboutRedrawPending) {
       aboutRedrawPending = false;
       draw_about_screen();
     }
-  } else {
+  }
+  else
+  {
     ui_show_dash();
   }
   perf_add(PERF_UI_DRAW, micros() - t);
 }
 
-const uint8_t* ui_framebuffer(int* width, int* height) {
-  // Спрайт создаётся один раз в ui_init() и живёт в PSRAM. Вызов допустим только
+// Отладочный переход по имени экрана — для проверки новых экранов скриншотом.
+// Делает ровно то же, что свайп: switchScreen перерисовывает статику и инвалидирует
+// кэши виджетов.
+bool ui_show_screen(const char *name)
+{
+  if (!name)
+    return false;
+  static const struct
+  {
+    const char *key;
+    Screen screen;
+  } map[] = {
+      {"dash", Screen::Dash},
+      {"drag", Screen::Drag},
+      {"diag", Screen::Diag},
+      {"nav", Screen::Nav},
+      {"phone", Screen::PhoneConnect},
+      {"elm", Screen::ElmConnect},
+      {"about", Screen::About},
+  };
+  for (const auto &m : map)
+  {
+    if (strcmp(name, m.key) == 0)
+    {
+      switchScreen(m.screen);
+      return true;
+    }
+  }
+  return false;
+}
+
+const uint8_t *ui_framebuffer(int *width, int *height)
+{ // Спрайт создаётся один раз в ui_init() и живёт в PSRAM. Вызов допустим только
   // из UI-задачи: так кадр гарантированно не меняется во время чтения.
   if (!canvas_ok) return nullptr;
   if (width) *width = SCREEN_WIDTH;

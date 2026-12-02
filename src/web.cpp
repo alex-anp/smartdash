@@ -195,6 +195,7 @@ String rootPage() {
   p += "<a class='btn' href='/settings'>SETTINGS</a>";
   p += "<a class='btn alt' href='/drag'>DRAG LOG</a>";
   p += "<a class='btn alt' href='/log'>ELM LOG</a>";
+  p += "<a class='btn alt' href='/nav'>NAV LOG</a>";
   return p + pageTail();
 }
 
@@ -218,6 +219,33 @@ String logPage(bool cleared) {
        "<input type='hidden' name='action' value='clear'>"
        "<button type='submit' class='btn danger' "
        "onclick=\"return confirm('Clear ELM log?')\">CLEAR LOG</button></form>";
+  p += "<a class='btn alt' href='/'>MAIN</a>";
+  return p + pageTail();
+}
+
+// Журнал навигации: страница в том же стиле, что и /log; текст — /nav-log,
+// очистка — POST /nav-log с CSRF-токеном.
+String navPage(bool cleared) {
+  String p = pageHead("Nav log");
+  if (cleared) p += "<p class='ok'>Nav log cleared.</p>";
+  p += "<fieldset><legend>NAV LOG</legend>";
+  p += "<p class='hint'>Stored: ";
+  p += String(storage_nav_log_size());
+  p += " bytes (rotation at 512 KB)</p>";
+  p += "<p class='hint'>Notifications from the phone (ANCS) for the maneuver "
+       "parser dataset. Personal messages are logged too - clear the log after "
+       "export.</p>";
+  p += "</fieldset>";
+  p += "<div class='row'>";
+  p += "<a class='btn' href='/nav-log'>VIEW TAIL</a>";
+  p += "<a class='btn' href='/nav-log?all=1'>VIEW FULL LOG</a></div>";
+  p += "<div class='row'>";
+  p += "<a class='btn alt' href='/nav-log?dl=1'>DOWNLOAD TAIL</a>";
+  p += "<a class='btn alt' href='/nav-log?all=1&amp;dl=1'>DOWNLOAD FULL</a></div>";
+  p += "<form method='post' action='/nav-log'>" + csrfField() +
+       "<input type='hidden' name='action' value='clear'>"
+       "<button type='submit' class='btn danger' "
+       "onclick=\"return confirm('Clear nav log?')\">CLEAR LOG</button></form>";
   p += "<a class='btn alt' href='/'>MAIN</a>";
   return p + pageTail();
 }
@@ -708,6 +736,45 @@ void web_init() {
   // Журнал — отдельная страница в том же стиле; ?cleared=1 — подтверждение очистки.
   server.on("/log", []() {
     server.send(200, "text/html; charset=utf-8", logPage(boolArg("cleared")));
+  });
+
+  // Журнал навигации: страница в том же стиле, текст — /nav-log, очистка — POST.
+  server.on("/nav", HTTP_GET, []() {
+    server.send(200, "text/html; charset=utf-8", navPage(boolArg("cleared")));
+  });
+  server.on("/nav-log", HTTP_POST, []() {
+    if (!csrfValid() || server.arg("action") != "clear") {
+      server.send(403, "text/plain; charset=utf-8", "Forbidden");
+      return;
+    }
+    storage_clear_nav_log();
+    server.sendHeader("Location", "/nav?cleared=1");
+    server.send(303, "text/plain", "OK");
+  });
+  server.on("/nav-log", HTTP_GET, []() {
+    // Ротация во время выгрузки сдвинула бы границы prev/cur — запрещаем.
+    storage_hold_nav_rotation(true);
+    const size_t size = storage_nav_log_size();
+    const bool full = boolArg("all");
+    const size_t start = full ? 0 : storage_nav_log_tail_start(HTTP_TAIL_BYTES);
+    if (boolArg("dl")) {
+      server.sendHeader("Content-Disposition", String("attachment; filename=\"") +
+                        (full ? "nav-full.log" : "nav-tail.log") + "\"");
+    }
+    server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+    server.send(200, "text/plain; charset=utf-8", "");
+    char buf[512];
+    size_t pos = start;
+    while (pos < size) {
+      size_t want = sizeof(buf);
+      if (want > size - pos) want = size - pos;
+      size_t n = storage_read_nav_log(buf, want, pos);
+      if (!n) break;
+      server.sendContent(buf, n);
+      pos += n;
+    }
+    server.sendContent("");
+    storage_hold_nav_rotation(false);
   });
 
   // Подробные данные заездов: по одному CSV на заезд в /drag.
