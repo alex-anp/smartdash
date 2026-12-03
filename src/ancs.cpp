@@ -32,6 +32,8 @@
 #include "ancs.h"
 
 #include <Arduino.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 
 #include "config.h"
 #include "elm327.h"
@@ -177,18 +179,20 @@ struct {
   char message[256];
 } simNote;
 
-// Цель подключения. Копируется под stateMux, как targetAddr в elm327.cpp.
-portMUX_TYPE stateMux = portMUX_INITIALIZER_UNLOCKED;
+// Цель подключения. Копируется под stateMutex, как targetAddr в elm327.cpp.
+// Таблицы и записи ANCS заметно больше DashData, поэтому здесь тоже мьютекс:
+// копирование AncsNote/списка скана не должно отключать прерывания на BLE-ядре.
+SemaphoreHandle_t stateMutex = nullptr;
 char targetAddr[24] = "";
 bool targetRandom = false;
 
 // Байты событий Notification Source: кольцо между задачей хоста и ancs_loop().
-portMUX_TYPE nsMux = portMUX_INITIALIZER_UNLOCKED;
+SemaphoreHandle_t nsMutex = nullptr;
 uint8_t nsRing[ANCS_NS_RING][8];
 volatile size_t nsWrite = 0;
 volatile size_t nsRead = 0;
 
-portMUX_TYPE dsMux = portMUX_INITIALIZER_UNLOCKED;
+SemaphoreHandle_t dsMutex = nullptr;
 struct DsChunk {
   uint16_t len;
   uint8_t data[ANCS_DS_MAX];
@@ -196,6 +200,25 @@ struct DsChunk {
 DsChunk dsRing[ANCS_DS_RING];
 volatile size_t dsWrite = 0;
 volatile size_t dsRead = 0;
+
+inline void lockState() {
+  if (stateMutex) xSemaphoreTake(stateMutex, portMAX_DELAY);
+}
+inline void unlockState() {
+  if (stateMutex) xSemaphoreGive(stateMutex);
+}
+inline void lockNs() {
+  if (nsMutex) xSemaphoreTake(nsMutex, portMAX_DELAY);
+}
+inline void unlockNs() {
+  if (nsMutex) xSemaphoreGive(nsMutex);
+}
+inline void lockDs() {
+  if (dsMutex) xSemaphoreTake(dsMutex, portMAX_DELAY);
+}
+inline void unlockDs() {
+  if (dsMutex) xSemaphoreGive(dsMutex);
+}
 
 AncsScanEntry found[ANCS_MAX_FOUND];
 size_t foundCount = 0;
@@ -327,6 +350,17 @@ struct Pending {
   char subtitle[128] = "";
   char message[256] = "";
 };
+
+// Явное обнуление слота. `Pending()` и `Pending p = {}` по стандарту тоже
+// обнуляют все поля, но здесь это критично для char-буферов и не должно
+// зависеть от флагов сборки/оптимизации. Все поля Pending — тривиальные типы;
+// если появится String или объект с конструктором, memset использовать нельзя.
+// lastAttr выставляется отдельно: ноль — это ATTR_APP, а не ATTR_NONE.
+void resetPending(Pending& p) {
+  memset(&p, 0, sizeof(p));
+  p.lastAttr = ATTR_NONE;
+}
+
 Pending pend[ANCS_MAX_PENDING];
 
 // Слот, который прямо сейчас ждёт продолжения значения (attrLeft > 0). Data
@@ -402,7 +436,7 @@ Pending* allocPending() {
     // b245 t1088 uid=50331648 показал «585ZOLOTOY» с текстом от uid=0, между
     // NAVS и ANCS NOTE не было ни одной строки NAVD (атрибуты не запрашивались).
     if (dsContSlot == &pend[i]) dsContSlot = nullptr;
-    pend[i] = Pending();
+    resetPending(pend[i]);
     return &pend[i];
   }
   // Места нет: вытесняем самый старый слот.
@@ -411,7 +445,7 @@ Pending* allocPending() {
     if ((int32_t)(pend[i].atMs - oldest->atMs) < 0) oldest = &pend[i];
   }
   if (dsContSlot == oldest) dsContSlot = nullptr;
-  *oldest = Pending();
+  resetPending(*oldest);
   return oldest;
 }
 
@@ -424,7 +458,7 @@ Pending* allocPending() {
 // причём между NAVS и ANCS NOTE не было ни одной строки NAVD.
 void releasePending(Pending& p) {
   if (dsContSlot == &p) dsContSlot = nullptr;
-  p = Pending();
+  resetPending(p);
 }
 
 // Слот по байтам UID из Data Source. *order: 0 — как прислали, 1 — реверсом.
@@ -560,7 +594,7 @@ void applyNote(const Pending& p) {
   logNote(p);
   navLogNote(p);
 
-  portENTER_CRITICAL(&stateMux);
+  lockState();
   AncsNote* slot = findNoteLocked(p.uidKey);
   if (slot) {
     // Свежие атрибуты могли не дойти (таймаут Control Point) — не затираем
@@ -615,19 +649,19 @@ void applyNote(const Pending& p) {
   // его и не было, остаётся только строка NAVS в журнале (записана выше).
   noteTotal++;
   notesVersion++;
-  portEXIT_CRITICAL(&stateMux);
+  unlockState();
 }
 
 // Новый линк: iOS заново присылает pre-existing, то есть актуальный состав
 // шторки. Старые записи гасим, чтобы на экране не оставались фантомы
 // уведомлений, закрытых в телефоне за время, пока прибор был отключён.
 void resetNotesForLink() {
-  portENTER_CRITICAL(&stateMux);
+  lockState();
   noteHead = 0;
   noteCount = 0;
   noteActive = 0;
   notesVersion++;
-  portEXIT_CRITICAL(&stateMux);
+  unlockState();
 }
 
 // UTF-8 из iPhone кладётся как есть; перевод строк и кавычки заменяем, чтобы
@@ -684,7 +718,7 @@ void appendAttr(Pending& p, uint8_t attr, const uint8_t* data, size_t len, bool 
 
 void notifCB(NimBLERemoteCharacteristic*, uint8_t* data, size_t len, bool) {
   if (len < 8) return;
-  portENTER_CRITICAL(&nsMux);
+  lockNs();
   const size_t next = (nsWrite + 1) % ANCS_NS_RING;
   if (next != nsRead) {
     memcpy(nsRing[nsWrite], data, 8);
@@ -693,12 +727,12 @@ void notifCB(NimBLERemoteCharacteristic*, uint8_t* data, size_t len, bool) {
   } else {
     nsDropped++;
   }
-  portEXIT_CRITICAL(&nsMux);
+  unlockNs();
 }
 
 void dataCB(NimBLERemoteCharacteristic*, uint8_t* data, size_t len, bool) {
   if (!len) return;
-  portENTER_CRITICAL(&dsMux);
+  lockDs();
   const size_t next = (dsWrite + 1) % ANCS_DS_RING;
   if (next != dsRead) {
     DsChunk& c = dsRing[dsWrite];
@@ -709,7 +743,7 @@ void dataCB(NimBLERemoteCharacteristic*, uint8_t* data, size_t len, bool) {
   } else {
     dsDropped++;
   }
-  portEXIT_CRITICAL(&dsMux);
+  unlockDs();
 }
 
 bool advertisesAncs(const NimBLEAdvertisedDevice* d) {
@@ -728,7 +762,7 @@ void recordFound(const NimBLEAdvertisedDevice* d, bool ancs) {
   std::string name = d->haveName() ? d->getName() : "";
   if (name.empty()) name = "<unknown>";
 
-  portENTER_CRITICAL(&stateMux);
+  lockState();
   int idx = -1;
   for (size_t i = 0; i < foundCount; i++) {
     if (strcmp(found[i].address, addr.c_str()) == 0) {
@@ -765,7 +799,7 @@ void recordFound(const NimBLEAdvertisedDevice* d, bool ancs) {
     found[idx] = tmp;
     idx++;
   }
-  portEXIT_CRITICAL(&stateMux);
+  unlockState();
 }
 
 class AncsScanCB : public NimBLEScanCallbacks {
@@ -775,10 +809,10 @@ class AncsScanCB : public NimBLEScanCallbacks {
     if (!ancs || !autoConn || connecting || connected) return;
     // Само подключение делает ancs_loop(): connect() блокируется, а адрес и тип
     // нужно успеть скопировать, пока устройство живёт внутри onResult().
-    portENTER_CRITICAL(&stateMux);
+    lockState();
     copyText(targetAddr, sizeof(targetAddr), d->getAddress().toString().c_str());
     targetRandom = d->getAddress().getType() == BLE_ADDR_RANDOM;
-    portEXIT_CRITICAL(&stateMux);
+    unlockState();
     NimBLEDevice::getScan()->stop();
     reqConnect = true;
   }
@@ -810,7 +844,7 @@ AncsClientCB ancsClientCB;
 // После обрыва слоты с незапрошенными атрибутами бесполезны: уведомление
 // придёт заново уже в другой сессии, а старый UID только займёт место.
 void clearPending() {
-  for (size_t i = 0; i < ANCS_MAX_PENDING; i++) pend[i] = Pending();
+  for (size_t i = 0; i < ANCS_MAX_PENDING; i++) resetPending(pend[i]);
   dsContSlot = nullptr;
 }
 
@@ -841,9 +875,9 @@ void teardownLink(const char* why) {
   peerConn = 0xFFFF;
   clearGatt();
   clearPending();
-  portENTER_CRITICAL(&stateMux);
+  lockState();
   linkedValid = false;
-  portEXIT_CRITICAL(&stateMux);
+  unlockState();
   if (why) storage_log("ANCS link off: %s", why);
 }
 
@@ -979,21 +1013,21 @@ void performAction(const Pending& p, uint8_t action) {
 // ---------- Шаги режима ----------
 
 void resetCaptures() {
-  portENTER_CRITICAL(&nsMux);
+  lockNs();
   nsRead = nsWrite = 0;
-  portEXIT_CRITICAL(&nsMux);
-  portENTER_CRITICAL(&dsMux);
+  unlockNs();
+  lockDs();
   dsRead = dsWrite = 0;
-  portEXIT_CRITICAL(&dsMux);
-  portENTER_CRITICAL(&stateMux);
+  unlockDs();
+  lockState();
   noteHead = 0;
   noteCount = 0;
   noteActive = 0;
   notesVersion++;
   foundCount = 0;
   ancsFound = 0;
-  portEXIT_CRITICAL(&stateMux);
-  for (size_t i = 0; i < ANCS_MAX_PENDING; i++) pend[i] = Pending();
+  unlockState();
+  for (size_t i = 0; i < ANCS_MAX_PENDING; i++) resetPending(pend[i]);
   // Счётчики тоже с нуля: строка ANCSSTAT должна описывать текущий заход, а не
   // накопленное с загрузки.
   nsTotal = dsTotal = 0;
@@ -1170,10 +1204,10 @@ void startScan(const char* why) {
   scan->setActiveScan(true);
   scan->setInterval(45);
   scan->setWindow(15);
-  portENTER_CRITICAL(&stateMux);
+  lockState();
   foundCount = 0;
   ancsFound = 0;
-  portEXIT_CRITICAL(&stateMux);
+  unlockState();
   if (!scan->start(ANCS_SCAN_MS, false)) {
     storage_log("ANCS scan busy (%s)", why);
     return;
@@ -1232,9 +1266,9 @@ bool connectTo(const char* addr, bool random, const char* why) {
 
 void finishConnect() {
   char addr[24];
-  portENTER_CRITICAL(&stateMux);
+  lockState();
   copyText(addr, sizeof(addr), targetAddr);
-  portEXIT_CRITICAL(&stateMux);
+  unlockState();
 
   connecting = false;
   connected = true;
@@ -1266,12 +1300,16 @@ void finishConnect() {
 
 // Подписки поднялись: с этого момента приходят Notification Source и Data Source.
 void markLinked(const char* addr, bool rnd, uint16_t mtu) {
-  portENTER_CRITICAL(&stateMux);
+  // Чтение NVS и String делаем до мьютекса: callback скана в задаче хоста не
+  // должен ждать, пока LittleFS/NVS отдаст сохранённое имя телефона.
+  String saved;
+  if (!nameRead) saved = storage_get_last_phone_name();
+
+  lockState();
   copyText(linked.address, sizeof(linked.address), addr);
   // Имя уже прочитано из 0x2A00 или сохранено в NVS — не затираем его
   // <unknown>: markLinked() вызывается повторно при переподписке.
   if (!nameRead) {
-    const String saved = storage_get_last_phone_name();
     copyText(linked.name, sizeof(linked.name),
              saved.length() ? saved.c_str() : "<unknown>");
   }
@@ -1287,7 +1325,7 @@ void markLinked(const char* addr, bool rnd, uint16_t mtu) {
   linked.addrType = rnd ? BLE_ADDR_RANDOM : BLE_ADDR_PUBLIC;
   linked.typeKnown = true;
   linkedValid = true;
-  portEXIT_CRITICAL(&stateMux);
+  unlockState();
 
   setStatus(Linked);
   storage_log("ANCS SUBSCRIBED name=%s addr=%s", linked.name, addr);
@@ -1310,9 +1348,9 @@ void readPeerName() {
       if (v.length() > 0 && v.length() < sizeof(((AncsPhoneInfo*)0)->name)) {
         char nm[40];
         copyText(nm, sizeof(nm), v.c_str());
-        portENTER_CRITICAL(&stateMux);
+        lockState();
         copyText(linked.name, sizeof(linked.name), nm);
-        portEXIT_CRITICAL(&stateMux);
+        unlockState();
         storage_log("ANCS PHONE NAME name=%s", nm);
         storage_save_last_phone_name(String(nm));
         nameRead = true;  // прочитали — запоминаем на всё соединение
@@ -1370,10 +1408,10 @@ void pumpGatt() {
     lastAliveOkMs = now;
     char addr[24];
     bool rnd = false;
-    portENTER_CRITICAL(&stateMux);
+    lockState();
     copyText(addr, sizeof(addr), targetAddr);
     rnd = targetRandom;
-    portEXIT_CRITICAL(&stateMux);
+    unlockState();
     markLinked(addr, rnd, cli->getMTU());
     return;
   }
@@ -1448,9 +1486,9 @@ void handleLinkLost() {
   cli = nullptr;
   cliFromServer = false;
   peerConn = 0xFFFF;
-  portENTER_CRITICAL(&stateMux);
+  lockState();
   linkedValid = false;
-  portEXIT_CRITICAL(&stateMux);
+  unlockState();
   // Новый линк начнёт с pre-existing, то есть с актуальной шторки: старое
   // состояние гасим сразу, ещё до подписки, чтобы на экране не висели
   // уведомления, закрытые в телефоне за время офлайна.
@@ -1461,10 +1499,10 @@ void handleLinkLost() {
 
 void handlePeerUp() {
   peerUp = false;
-  portENTER_CRITICAL(&stateMux);
+  lockState();
   copyText(targetAddr, sizeof(targetAddr), peerAddr);
   targetRandom = peerAddrType == BLE_ADDR_RANDOM;
-  portEXIT_CRITICAL(&stateMux);
+  unlockState();
   storage_log("ANCS peer connected addr=%s type=%d", peerAddr, (int)peerAddrType);
   if (!autoConn || connected || connecting) return;
   if (!srv) {
@@ -1522,15 +1560,15 @@ void drainNs() {
   uint8_t ev[8];
   size_t requests = 0;
   for (;;) {
-    portENTER_CRITICAL(&nsMux);
+    lockNs();
     if (nsRead == nsWrite) {
-      portEXIT_CRITICAL(&nsMux);
+      unlockNs();
       break;
     }
     // Только заглядываем: вынимаем событие из кольца ниже, когда точно
     // известно, что его есть куда положить.
     memcpy(ev, nsRing[nsRead], 8);
-    portEXIT_CRITICAL(&nsMux);
+    unlockNs();
 
     const uint8_t* uid4 = ev + NS_UID;
     const uint8_t eventId = ev[NS_EVENT_ID];
@@ -1542,9 +1580,9 @@ void drainNs() {
     // времени опубликует готовые записи и освободит место.
     if (eventId != EVENT_REMOVED && !findPending(uid4, nullptr) && !hasFreePending()) break;
 
-    portENTER_CRITICAL(&nsMux);
+    lockNs();
     nsRead = (nsRead + 1) % ANCS_NS_RING;
-    portEXIT_CRITICAL(&nsMux);
+    unlockNs();
 
     storage_log("NAVS raw=%02X %02X %02X %02X %02X %02X %02X %02X", (unsigned)ev[0],
                 (unsigned)ev[1], (unsigned)ev[2], (unsigned)ev[3], (unsigned)ev[4], (unsigned)ev[5],
@@ -1570,7 +1608,8 @@ void drainNs() {
         applyNote(*p);
         releasePending(*p);
       } else {
-        Pending gone = {};
+        Pending gone;
+        resetPending(gone);
         gone.uidKey = uidOf(uid4);
         gone.event = EVENT_REMOVED;
         gone.category = category;
@@ -1624,14 +1663,14 @@ void drainNs() {
 void drainDs() {
   DsChunk c;
   for (;;) {
-    portENTER_CRITICAL(&dsMux);
+    lockDs();
     if (dsRead == dsWrite) {
-      portEXIT_CRITICAL(&dsMux);
+      unlockDs();
       break;
     }
     c = dsRing[dsRead];
     dsRead = (dsRead + 1) % ANCS_DS_RING;
-    portEXIT_CRITICAL(&dsMux);
+    unlockDs();
 
     // Data Source: [0] commandID, [1..4] UID, дальше — блоки атрибутов.
     constexpr size_t DS_HDR = 5;
@@ -1848,14 +1887,14 @@ void printInfo() {
   uint16_t mtu = 0;
   size_t n = 0;
   AncsScanEntry list[ANCS_MAX_FOUND];
-  portENTER_CRITICAL(&stateMux);
+  lockState();
   hasLink = linkedValid;
   copyText(addr, sizeof(addr), linked.address);
   copyText(name, sizeof(name), linked.name);
   mtu = linked.mtu;
   n = foundCount < ANCS_MAX_FOUND ? foundCount : ANCS_MAX_FOUND;
   for (size_t i = 0; i < n; i++) list[i] = found[i];
-  portEXIT_CRITICAL(&stateMux);
+  unlockState();
 
   Serial.printf("ANCS: state=%d on=%d linked=%d sub=%d conn=%d adv=%d scan=%d auto=%d uid=%s\r\n",
                 (int)status, (int)enabled, (int)connected, (int)gattSubscribed, (int)connecting,
@@ -1876,7 +1915,7 @@ void printInfo() {
 }
 
 // Пересобрать индекс активных записей по порядку прихода событий.
-// Вызывается под stateMux. Сортировка вставками: активных записей не больше
+// Вызывается под stateMutex. Сортировка вставками: активных записей не больше
 // 99, а изменения приходят пачками, так что O(n²) на 99 элементах дешевле
 // отдельного qsort с компаратором.
 void rebuildOrderLocked() {
@@ -1901,15 +1940,15 @@ void rebuildOrderLocked() {
 }
 
 // Выгрузка собирается в локальную копию по одному уведомлению: Serial.printf
-// через USB CDC блокируется на сотни миллисекунд, и держать под мьютексом
-// прерывания столько нельзя.
+// через USB CDC блокируется на сотни миллисекунд, и держать stateMutex столько
+// нельзя — BLE-задача всё это время ждала бы публикации заметок.
 void printNotes() {
   size_t total = 0;
   size_t active = 0;
-  portENTER_CRITICAL(&stateMux);
+  lockState();
   total = noteCount;
   active = noteActive;
-  portEXIT_CRITICAL(&stateMux);
+  unlockState();
   // В кольце лежат все разобранные записи, а на экране — только активные:
   // погашенные печатаются отдельной строкой-счётчиком, чтобы дамп объяснял
   // разницу.
@@ -1918,20 +1957,20 @@ void printNotes() {
   // записи в порядке готовности атрибутов, и дамп в этом порядке не совпадал
   // с тем, что видит пользователь (живой iPhone 2026-12-03).
   //
-  // Копия — одна запись за шаг и под критической секцией: AncsNote весит
+  // Копия — одна запись за шаг и под мьютексом: AncsNote весит
   // ~600 байт, и массив из 99 штук (60 КБ) не влез бы в стек ancsTask (6 КБ).
   const size_t ordered = [&] {
-    portENTER_CRITICAL(&stateMux);
+    lockState();
     rebuildOrderLocked();
     const size_t n = noteActive;
-    portEXIT_CRITICAL(&stateMux);
+    unlockState();
     return n;
   }();
   for (size_t i = 0; i < ordered; i++) {
     AncsNote n = {};
-    portENTER_CRITICAL(&stateMux);
+    lockState();
     if (i < noteActive) memcpy(&n, &notes[noteOrder[i]], sizeof(AncsNote));
-    portEXIT_CRITICAL(&stateMux);
+    unlockState();
     Serial.printf("  uid=%lu ev=%u cat=%u cnt=%u flags=%02X %s%s\r\n", (unsigned long)n.uid,
                   (unsigned)n.event, (unsigned)n.category, (unsigned)n.count, (unsigned)n.flags,
                   n.complete ? "" : "(partial) ", n.active ? "" : "(closed)");
@@ -1947,10 +1986,10 @@ void logFoundMatches() {
   scanDone = false;
   size_t n = 0;
   AncsScanEntry list[ANCS_MAX_FOUND];
-  portENTER_CRITICAL(&stateMux);
+  lockState();
   n = foundCount < ANCS_MAX_FOUND ? foundCount : ANCS_MAX_FOUND;
   for (size_t i = 0; i < n; i++) list[i] = found[i];
-  portEXIT_CRITICAL(&stateMux);
+  unlockState();
   size_t ancs = 0;
   for (size_t i = 0; i < n; i++) {
     if (!list[i].ancs) continue;
@@ -1991,10 +2030,10 @@ void ancs_loop_once() {
       teardownLink(nullptr);
       // Найденные телефоны тоже сбрасываем: иначе `nav info` при выключенном
       // режиме показывает старый список, будто скан ещё жив.
-      portENTER_CRITICAL(&stateMux);
+      lockState();
       foundCount = 0;
       ancsFound = 0;
-      portEXIT_CRITICAL(&stateMux);
+      unlockState();
       elm_set_paused(false);
       setStatus(AncsStatus::Off);
       storage_log("ANCS mode off: radio back to ELM");
@@ -2020,10 +2059,11 @@ void ancs_loop_once() {
   // всё сразу. Работает при включённом режиме — как живой путь.
   if (simNoteReq) {
     simNoteReq = false;
-    Pending p = {};
+    Pending p;
+    resetPending(p);
     p.used = true;
     p.atMs = millis();
-    portENTER_CRITICAL(&stateMux);
+    lockState();
     // simNote.uid != 0 — повторное событие по известному UID (так проверяются
     // update и remove); иначе новый UID, как у живого Added.
     p.uidKey = simNote.uid ? simNote.uid : simNoteSeq++;
@@ -2035,7 +2075,7 @@ void ancs_loop_once() {
     copyText(p.title, sizeof(p.title), simNote.title);
     copyText(p.subtitle, sizeof(p.subtitle), simNote.subtitle);
     copyText(p.message, sizeof(p.message), simNote.message);
-    portEXIT_CRITICAL(&stateMux);
+    unlockState();
     storage_nav_log("NAVS uid=%lu ev=%u cat=%u cnt=%u flags=%02X sim=1",
                     (unsigned long)p.uidKey, (unsigned)p.event, 0u, 0u, 0u);
     applyNote(p);
@@ -2085,10 +2125,10 @@ void ancs_loop_once() {
     const String saved = storage_get_last_phone();
     const int type = storage_get_last_phone_type();
     if (saved.length()) {
-      portENTER_CRITICAL(&stateMux);
+      lockState();
       copyText(targetAddr, sizeof(targetAddr), saved.c_str());
       targetRandom = type == 1;
-      portEXIT_CRITICAL(&stateMux);
+      unlockState();
       connectTo(saved.c_str(), type == 1, "saved");
     } else {
       storage_log("ANCS no saved phone");
@@ -2099,10 +2139,10 @@ void ancs_loop_once() {
     reqConnect = false;
     char addr[24];
     bool rnd = false;
-    portENTER_CRITICAL(&stateMux);
+    lockState();
     copyText(addr, sizeof(addr), targetAddr);
     rnd = targetRandom;
-    portEXIT_CRITICAL(&stateMux);
+    unlockState();
     connectTo(addr, rnd, "request");
   }
 
@@ -2197,6 +2237,12 @@ void ancsTask(void*) {
 // ---------- Публичный API ----------
 
 void ancs_init() {
+  // Мьютексы создаются до первой задачи/колбэка: обычный portMUX отключал бы
+  // прерывания на всё время копирования AncsNote и списков скана.
+  stateMutex = xSemaphoreCreateMutex();
+  nsMutex = xSemaphoreCreateMutex();
+  dsMutex = xSemaphoreCreateMutex();
+
   // Настраивается после NimBLEDevice::init() в elm_init(). iPhone требует
   // бондинга; MITM и passkey не нужны — iOS спаривается по Just Works и сам
   // показывает запрос на разрешение уведомлений.
@@ -2235,32 +2281,32 @@ AncsStatus ancs_status() { return status; }
 void ancs_connect(const String& addr) {
   char copy[24];
   copyText(copy, sizeof(copy), addr.c_str());
-  portENTER_CRITICAL(&stateMux);
+  lockState();
   copyText(targetAddr, sizeof(targetAddr), copy);
-  portEXIT_CRITICAL(&stateMux);
+  unlockState();
   reqConnect = true;
 }
 
 size_t ancs_get_found(AncsScanEntry* out, size_t max) {
   if (!out || max == 0) return 0;
-  portENTER_CRITICAL(&stateMux);
+  lockState();
   size_t n = foundCount < max ? foundCount : max;
   for (size_t i = 0; i < n; i++) memcpy(&out[i], &found[i], sizeof(AncsScanEntry));
-  portEXIT_CRITICAL(&stateMux);
+  unlockState();
   return n;
 }
 
 bool ancs_get_connected(AncsPhoneInfo& out) {
-  portENTER_CRITICAL(&stateMux);
+  lockState();
   const bool valid = linkedValid;
   if (valid) out = linked;
-  portEXIT_CRITICAL(&stateMux);
+  unlockState();
   return valid;
 }
 
 size_t ancs_get_notes(AncsNote* out, size_t max) {
   if (!out || max == 0) return 0;
-  portENTER_CRITICAL(&stateMux);
+  lockState();
   // Порядок: от старых к новым по номеру прихода события (seq), а не по
   // порядку публикации в кольце. Погашенные записи не отдаются.
   rebuildOrderLocked();
@@ -2270,7 +2316,7 @@ size_t ancs_get_notes(AncsNote* out, size_t max) {
   for (size_t k = first; k < total && n < max; k++) {
     memcpy(&out[n++], &notes[noteOrder[k]], sizeof(AncsNote));
   }
-  portEXIT_CRITICAL(&stateMux);
+  unlockState();
   return n;
 }
 
@@ -2279,21 +2325,21 @@ size_t ancs_get_notes(AncsNote* out, size_t max) {
 // Позиция считается только по активным записям, чтобы экран не «проваливался»
 // в удалённые уведомления.
 bool ancs_get_note(AncsNote& out, size_t posFromEnd) {
-  portENTER_CRITICAL(&stateMux);
+  lockState();
   rebuildOrderLocked();
   bool foundNote = false;
   if (posFromEnd < noteActive) {
     memcpy(&out, &notes[noteOrder[noteActive - 1 - posFromEnd]], sizeof(AncsNote));
     foundNote = true;
   }
-  portEXIT_CRITICAL(&stateMux);
+  unlockState();
   return foundNote;
 }
 
 // Симуляция одного уведомления без телефона: 'nav note app=... title=... msg=...'
 // (этап P3, проверка экрана Nav и /nav.log). Вызывается из UI-задачи, поэтому
-// копирование в буфер симуляции идёт под stateMux: ancs_loop() читает его в
-// BLE-задаче, и без критической секции тексты могли бы зачитаться наполовину
+// копирование в буфер симуляции идёт под stateMutex: ancs_loop() читает его в
+// BLE-задаче, и без блокировки тексты могли бы зачитаться наполовину
 // записанными. Очередь однолитровая: пока ancs_loop() не разобрал предыдущее,
 // новое отвергается.
 bool ancs_sim_note(const char* app, const char* title, const char* msg) {
@@ -2304,9 +2350,9 @@ bool ancs_sim_note(const char* app, const char* title, const char* msg) {
 // ev 2 — removed (уведомление убрали из шторки). uid 0 с ev 0 — новый note.
 bool ancs_sim_event(uint32_t uid, uint8_t ev, const char* app, const char* title,
                     const char* msg) {
-  portENTER_CRITICAL(&stateMux);
+  lockState();
   if (simNoteReq) {
-    portEXIT_CRITICAL(&stateMux);
+    unlockState();
     return false;  // предыдущее ещё не разобрано
   }
   simNote.uid = uid;
@@ -2316,15 +2362,15 @@ bool ancs_sim_event(uint32_t uid, uint8_t ev, const char* app, const char* title
   copyText(simNote.message, sizeof(simNote.message), msg ? msg : "");
   simNote.subtitle[0] = '\0';
   simNoteReq = true;
-  portEXIT_CRITICAL(&stateMux);
+  unlockState();
   return true;
 }
 
-// Позиция записи в списке активных по UID. Обход кольца под критической
-// секцией: экран Nav зовёт это один раз на кадр, а не копирует 99 записей.
+// Позиция записи в списке активных по UID. Обход кольца под мьютексом:
+// экран Nav зовёт это один раз на кадр, а не копирует 99 записей.
 bool ancs_note_pos(uint32_t uid, size_t& posFromEnd) {
   bool found = false;
-  portENTER_CRITICAL(&stateMux);
+  lockState();
   rebuildOrderLocked();
   for (size_t k = 0; k < noteActive; k++) {
     if (notes[noteOrder[k]].uid != uid) continue;
@@ -2332,28 +2378,28 @@ bool ancs_note_pos(uint32_t uid, size_t& posFromEnd) {
     found = true;
     break;
   }
-  portEXIT_CRITICAL(&stateMux);
+  unlockState();
   return found;
 }
 
 size_t ancs_found_count() {
-  portENTER_CRITICAL(&stateMux);
+  lockState();
   const size_t n = foundCount;
-  portEXIT_CRITICAL(&stateMux);
+  unlockState();
   return n;
 }
 
 size_t ancs_note_count() {
-  portENTER_CRITICAL(&stateMux);
+  lockState();
   const size_t n = noteActive;
-  portEXIT_CRITICAL(&stateMux);
+  unlockState();
   return n;
 }
 
 uint32_t ancs_notes_version() {
-  portENTER_CRITICAL(&stateMux);
+  lockState();
   const uint32_t v = notesVersion;
-  portEXIT_CRITICAL(&stateMux);
+  unlockState();
   return v;
 }
 

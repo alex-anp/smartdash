@@ -401,4 +401,4 @@ ELM327 (BLE) -> elmTask (core 0) -> DashData+t_ms -> snapshot -> ui_loop() (core
 
 ## Лицензия
 
-MIT — лицензия проекта. Цифры шкалы RPM нарисованы вручную по `reference/font.png` / `tools/digits-mask.txt`.
+MIT — лицензия проекта.

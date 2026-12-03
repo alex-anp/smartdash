@@ -19,6 +19,7 @@
 #include <math.h>
 #include <string.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 #include <esp_heap_caps.h>
 
 #include "battery_icon.h"
@@ -160,9 +161,11 @@ bool static_drawn = false;
 
 // Snapshot из BLE-задачи. Он копируется под мьютексом и забирается в ui_loop(),
 // чтобы cur не менялся прямо во время отрисовки (и чтобы был таймштамп сэмпла).
+// Именно мьютекс, а не portMUX: DashData может вырасти, и цена копирования не
+// должна превращаться во время с выключенными прерываниями на BLE-ядре.
 DashData latest;
 bool haveLatest = false;
-portMUX_TYPE dataMux = portMUX_INITIALIZER_UNLOCKED;
+SemaphoreHandle_t dataMutex = nullptr;
 
 // Одноразовая стартовая анимация вместо бесконечного демо. Идёт, только пока ELM
 // не подключён; 40 шагов × 100 мс ≈ 4 секунды, затем все значения остаются нулями.
@@ -2556,6 +2559,7 @@ void switchScreen(Screen next) {
 // Выделяем спрайт и заполняем кэш отрисовки невозможными значениями, чтобы первая
 // же ui_show_dash() перерисовала все виджеты, включая видимый ноль скорости.
 void ui_init() {
+  if (!dataMutex) dataMutex = xSemaphoreCreateMutex();
   pinMode(BTN_PIN, INPUT_PULLUP);
   apply_rotation();  // первый кадр рисуется в нужной ориентации
   if (!canvas_ok) {
@@ -2593,8 +2597,10 @@ void ui_init() {
   }
   settingsRedrawPending = false;
 
+  if (dataMutex) xSemaphoreTake(dataMutex, portMAX_DELAY);
   latest = {};
   haveLatest = false;
+  if (dataMutex) xSemaphoreGive(dataMutex);
   lastDragDraw = 0;
   dragScreenDirty = true;
   lastDragState = DragState::Disabled;
@@ -2606,23 +2612,23 @@ void ui_init() {
 // Вызывается из BLE-задачи. Только сохраняет снимок под мьютексом; сама отрисовка
 // остаётся на ядре UI, поэтому LGFX не используется из двух потоков.
 void ui_set_data(const DashData& data) {
-  portENTER_CRITICAL(&dataMux);
+  if (dataMutex) xSemaphoreTake(dataMutex, portMAX_DELAY);
   latest = data;
   haveLatest = true;
-  portEXIT_CRITICAL(&dataMux);
+  if (dataMutex) xSemaphoreGive(dataMutex);
 }
 
 // UI забирает только самый свежий снимок. cur меняется исключительно в ui_loop(),
 // поэтому отрисовка не видит «полуобновлённых» значений.
 bool ui_get_data(DashData& out) {
-  portENTER_CRITICAL(&dataMux);
+  if (dataMutex) xSemaphoreTake(dataMutex, portMAX_DELAY);
   if (!haveLatest) {
-    portEXIT_CRITICAL(&dataMux);
+    if (dataMutex) xSemaphoreGive(dataMutex);
     return false;
   }
   out = latest;
   haveLatest = false;
-  portEXIT_CRITICAL(&dataMux);
+  if (dataMutex) xSemaphoreGive(dataMutex);
   return true;
 }
 

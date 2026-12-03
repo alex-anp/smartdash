@@ -28,6 +28,7 @@
 #include "elm327.h"
 
 #include <NimBLEDevice.h>
+#include <ctype.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <string.h>
@@ -699,19 +700,26 @@ bool pickChars(NimBLEClient* c) {
 
 // Неблокирующий запрос AT/OBD: очищаем RX-буфер, пишем "CMD\r", запускаем таймаут.
 // Одновременно может быть только одна команда (cmdState == CMD_IDLE).
-bool sendCmdAsync(const String& cmd, uint32_t timeoutMs = CMD_TIMEOUT_MS) {
+bool sendCmdAsync(const char* cmd, uint32_t timeoutMs = CMD_TIMEOUT_MS) {
+  if (!cmd || !*cmd) return false;
   if (!client || !client->isConnected() || !chrWrite || cmdState != CMD_IDLE) return false;
   resetRxRing();  // байты прошлого запроса не должны попасть в новый ответ
   rxBuf.clear();  // setLen(0): ёмкость сохраняется, realloc не нужен
   // Всё, что вмещает кольцо, должно влезть в rxBuf без realloc. Повторный
   // reserve() ничего не аллоцирует: ёмкость уже есть после первой команды.
   rxBuf.reserve(RX_RING_SIZE - 1);
-  String out = cmd + "\r";
+  // Команда уходит на каждом ответе адаптера; String(cmd + "\r") здесь
+  // аллоцировал бы небольшой блок в куче несколько раз в секунду.
+  char out[32];
+  const size_t outLen = strlen(cmd);
+  if (outLen + 1 > sizeof(out)) return false;
+  memcpy(out, cmd, outLen);
+  out[outLen] = '\r';
   // WRITE_REQ можно запрашивать только у характеристики с флагом WRITE.
   // У клонов с FFF1 = WRITE_NO_RSP старый код (!canWrite()) запрашивал
   // неподдерживаемый WRITE_REQ и все AT-команды падали.
   bool response = chrWrite->canWrite();
-  bool ok = chrWrite->writeValue((uint8_t*)out.c_str(), out.length(), response);
+  bool ok = chrWrite->writeValue((uint8_t*)out, outLen + 1, response);
   if (!ok) return false;
   cmdPending = cmd;
   cmdSentAt = millis();
@@ -734,13 +742,25 @@ bool readCmdResult(String& resp) {
   return true;
 }
 
+int hexNibble(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+// Байт из двух hex-символов по индексу. Работает и с String, и с обычным
+// буфером разбора, не создавая временных строк.
+int hexByteAt(const char* s, size_t len, int idx) {
+  if (!s || idx < 0 || (size_t)idx + 1 >= len) return -1;
+  const int hi = hexNibble(s[idx]);
+  const int lo = hexNibble(s[idx + 1]);
+  return (hi < 0 || lo < 0) ? -1 : ((hi << 4) | lo);
+}
+
 int hexByte(const String& s, int idx) {
   if (idx + 1 >= (int)s.length()) return -1;
-  char buf[3] = {s[idx], s[idx + 1], 0};
-  char* end = nullptr;
-  long v = strtol(buf, &end, 16);
-  if (!end || end == buf) return -1;
-  return (int)v;
+  return hexByteAt(s.c_str(), s.length(), idx);
 }
 
 // В ответе OBD могут быть пробелы, CRLF и эхо команды. Оставляем только hex-цифры;
@@ -867,10 +887,31 @@ void startInit() {
   if (!useMultiPid) storage_log("PROFILE legacy (saved) addr=%s", pendingAddr.c_str());
 }
 
+// Поиск ASCII-подстроки без создания копии String: ответы разбираются в elmTask
+// постоянно, а toUpperCase()/substring() в горячем пути давали alloc/free.
+bool containsIgnoreCase(const String& haystack, const char* needle) {
+  const size_t n = haystack.length();
+  const size_t m = needle ? strlen(needle) : 0;
+  if (m == 0) return true;
+  if (m > n) return false;
+  for (size_t i = 0; i + m <= n; ++i) {
+    size_t j = 0;
+    while (j < m) {
+      char a = haystack[i + j];
+      char b = needle[j];
+      if (a >= 'a' && a <= 'z') a = (char)(a - 'a' + 'A');
+      if (b >= 'a' && b <= 'z') b = (char)(b - 'a' + 'A');
+      if (a != b) break;
+      ++j;
+    }
+    if (j == m) return true;
+  }
+  return false;
+}
+
 bool respHasError(const String& s) {
-  String u = s;
-  u.toUpperCase();
-  return u.indexOf("ERROR") >= 0 || u.indexOf("STOPPED") >= 0 || u.indexOf("NO DATA") >= 0;
+  return containsIgnoreCase(s, "ERROR") || containsIgnoreCase(s, "STOPPED") ||
+         containsIgnoreCase(s, "NO DATA");
 }
 
 // 0100 считается удачным только если пришел ответ сервиса 41 — иначе ELM
@@ -888,11 +929,13 @@ bool respHasPid(const String& s) {
     int j = i;
     while (j < n && s[j] != ' ' && s[j] != '\n' && s[j] != '\t' && s[j] != '\r') ++j;
     if (j > i) {
-      String tok = s.substring(i, j);
-      tok.toUpperCase();
-      const int colon = tok.lastIndexOf(':');
-      if (colon >= 0) tok = tok.substring(colon + 1);
-      if (tok.startsWith("41") && tok.length() >= 2) return true;
+      int tokenStart = i;
+      for (int k = i; k < j; ++k) {
+        if (s[k] == ':') tokenStart = k + 1;
+      }
+      if (j - tokenStart >= 2 && s[tokenStart] == '4' && s[tokenStart + 1] == '1') {
+        return true;
+      }
     }
     i = j + 1;
   }
@@ -1115,13 +1158,14 @@ bool connectToSavedAddr() {
 // ATRV возвращает что-то вроде "12.6V\r>". Берём первое десятичное число и
 // отбрасываем неправдоподобные значения (глубокий разряд / всплески зарядки).
 bool parseVoltage(const String& resp, float& volt) {
-  String r = resp;
-  r.replace("V", ""); r.replace("v", ""); r.replace(" ", "");
+  // Разбираем исходную строку без копий и replace(): ATRV вызывается регулярно,
+  // а каждый String в этом пути — это alloc/free в куче.
   char buf[24] = {0};
   int j = 0;
-  for (size_t i = 0; i < r.length() && j < 23; i++) {
-    char c = r[i];
+  for (size_t i = 0; i < resp.length() && j < 23; i++) {
+    const char c = resp[i];
     if ((c >= '0' && c <= '9') || c == '.') buf[j++] = c;
+    else if (c == 'V' || c == 'v' || c == ' ') continue;  // как старый replace("V"/" ")
     else if (j > 0 && buf[j - 1] != '.') break;
   }
   const float v = atof(buf);
@@ -1138,64 +1182,79 @@ ElmDtcState parseDtcReply(const String& resp, ElmDtcInfo& out) {
   out = ElmDtcInfo();
   out.updatedAtMs = millis();
 
-  String u = resp;
-  u.toUpperCase();
-  u.replace('>', '\n');
-
-  const bool noData = u.indexOf("NO DATA") >= 0;
-  if (noData) {
+  if (containsIgnoreCase(resp, "NO DATA")) {
     out.state = ElmDtcState::NoData;
     return out.state;
   }
-  if (u.indexOf('?') >= 0 || u.indexOf("BUFFER FULL") >= 0 ||
-      u.indexOf("UNABLE TO CONNECT") >= 0 || respHasError(resp)) {
+  if (resp.indexOf('?') >= 0 || containsIgnoreCase(resp, "BUFFER FULL") ||
+      containsIgnoreCase(resp, "UNABLE TO CONNECT") || respHasError(resp)) {
     out.state = ElmDtcState::Error;
     return out.state;
   }
 
+  // Строку режем по '\n'/'\r'/'>' прямо в исходном буфере, а compact собираем
+  // в фиксированный массив. String/substring/remove здесь давали несколько
+  // alloc/free на каждый ответ Mode 03 (раз в 5 с на экране диагностики).
+  const char* text = resp.c_str();
+  const size_t n = resp.length();
+  char compact[RX_RING_SIZE + 1];
   bool sawReply = false;
-  int start = 0;
-  while (start <= (int)u.length()) {
-    int end = u.indexOf('\n', start);
-    if (end < 0) end = u.length();
-    String line = u.substring(start, end);
+  size_t start = 0;
+  while (start <= n) {
+    size_t end = start;
+    while (end < n && text[end] != '\n' && text[end] != '\r' && text[end] != '>') ++end;
+    size_t lineStart = start;
+    size_t lineEnd = end;
     start = end + 1;
-    line.trim();
-    if (line == "03") continue;  // эхо команды при включённом ATE
+
+    while (lineStart < lineEnd && isspace((unsigned char)text[lineStart])) ++lineStart;
+    while (lineEnd > lineStart && isspace((unsigned char)text[lineEnd - 1])) --lineEnd;
+    if (lineEnd - lineStart == 2 && text[lineStart] == '0' && text[lineStart + 1] == '3')
+      continue;  // эхо команды при включённом ATE
 
     // CAN multi-frame иногда приходит как "0: 43 ..."; у KWP его нет, но
     // такая нормализация строки не мешает.
-    const int colon = line.indexOf(':');
-    if (colon > 0 && colon < 4) {
-      line = line.substring(colon + 1);
-      line.trim();
+    size_t colon = lineStart;
+    while (colon < lineEnd && text[colon] != ':') ++colon;
+    if (colon > lineStart && colon - lineStart < 4) {
+      lineStart = colon + 1;
+      while (lineStart < lineEnd && isspace((unsigned char)text[lineStart])) ++lineStart;
     }
 
-    bool hexOnly = line.length() >= 2;
-    for (size_t i = 0; i < line.length() && hexOnly; ++i) {
-      const char c = line[i];
-      hexOnly = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || c == ' ';
+    bool hexOnly = lineEnd - lineStart >= 2;
+    for (size_t i = lineStart; i < lineEnd && hexOnly; ++i) {
+      const char c = text[i];
+      hexOnly = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') ||
+                (c >= 'a' && c <= 'f') || c == ' ';
     }
     if (!hexOnly) continue;
 
-    String compact;
-    compactHex(line, compact);
-    // Эхо, склеенное с ответом при ATL0: "0343 01 33 ...".
-    if (compact.startsWith("03") && compact.length() >= 6 &&
-        compact[2] == '4' && compact[3] == '3') {
-      compact.remove(0, 2);
+    size_t clen = 0;
+    for (size_t i = lineStart; i < lineEnd; ++i) {
+      const char c = text[i];
+      if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))
+        compact[clen++] = (char)toupper((unsigned char)c);
     }
-    if (compact.startsWith("7F03")) {  // 7F 03 11 / 7F 03 12
+    compact[clen] = '\0';
+
+    // Эхо, склеенное с ответом при ATL0: "0343 01 33 ...".
+    if (clen >= 6 && compact[0] == '0' && compact[1] == '3' &&
+        compact[2] == '4' && compact[3] == '3') {
+      memmove(compact, compact + 2, clen - 2);
+      clen -= 2;
+      compact[clen] = '\0';
+    }
+    if (clen >= 4 && memcmp(compact, "7F03", 4) == 0) {  // 7F 03 11 / 7F 03 12
       out.state = ElmDtcState::Error;
       return out.state;
     }
-    if (!compact.startsWith("43") || compact.length() < 4) continue;
+    if (clen < 4 || compact[0] != '4' || compact[1] != '3') continue;
 
     sawReply = true;
     // Шаг 4 hex-символа = 2 байта одного DTC. Не ищем "43" внутри строки.
-    for (int pos = 2; pos + 3 < (int)compact.length() && out.count < MAX_DTC; pos += 4) {
-      const int hi = hexByte(compact, pos);
-      const int lo = hexByte(compact, pos + 2);
+    for (int pos = 2; pos + 3 < (int)clen && out.count < MAX_DTC; pos += 4) {
+      const int hi = hexByteAt(compact, clen, pos);
+      const int lo = hexByteAt(compact, clen, pos + 2);
       if (hi < 0 || lo < 0) break;
       const uint16_t code = (uint16_t)((hi << 8) | lo);
       if (code == 0x0000 || code == 0xFFFF) continue;  // паддинг
