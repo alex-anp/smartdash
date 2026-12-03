@@ -248,11 +248,23 @@ bool phoneScreenDirty = true;
 bool phoneHoldsRadio = false; // elm_is_paused() в прошлом такте
 AncsStatus lastAncsStatus = AncsStatus::Off;
 size_t lastNotes = 0;
+uint32_t lastNotesVersion = 0;
 size_t lastFound = 0;
 // Выбранное сообщение на Nav: 0 — самое свежее, растёт к старым. Живёт только
-// в UI-задаче, поэтому мьютекс не нужен; при приходе нового сообщения сброс
-// не делаем — пользователь листает историю с фиксированной позиции.
+// в UI-задаче, поэтому мьютекс не нужен. Позиция привязана к UID: новые
+// уведомления и удаления из середины списка не сдвигают чтение, а если
+// выбранное сообщение закрыли — экран возвращается к самому свежему.
 size_t navNoteSel = 0;
+uint32_t navNoteUid = 0;
+bool navNoteUidValid = false;
+// Экран в режиме «следить за свежим»: пока пользователь не листал, всегда
+// показывается первое сообщение списка, и приход новых уведомлений сразу
+// выводит их на экран. Без этого флага навигация по UID держала экран на том
+// сообщении, что было свежим в момент открытия: подгрузка шторки (на живом
+// iPhone приходило до 67 событий) оставляла пользователя на случайной записи
+// из середины. Любое листание тапом выключает режим, двойной тап по правому
+// краю включает снова.
+bool navNoteFollow = true;
 
 // Конечный автомат тача. Свайп определяется, пока палец ещё на экране (маленькая
 // задержка); тап формируется только при отпускании и смещении менее 24 px.
@@ -265,7 +277,8 @@ struct TouchInput {
   int32_t startY = 0;
   uint32_t startedAt = 0;
   uint32_t lastClick = 0;   // защита от повторного свайпа/тапа/кнопки
-  uint32_t lastTapAt = 0;   // для двойного тапа на экране замера
+  uint32_t lastTapAt = 0;   // для двойного тапа (Drag — сброс, Nav — край списка)
+  bool lastTapLeft = false; // половина экрана предыдущего тапа (левая = true)
 };
 TouchInput touch;
 
@@ -1287,6 +1300,219 @@ void latinSafe(char *dst, size_t cap, const char *src)
         case 0x2192:
           rep = "->";
           break;
+        // Латиница с диакритикой: вьетнамский, немецкий, французский, польский
+        // и прочие. Без этого вьетнамское уведомление (а на живом iPhone
+        // 2026-12-03 таких пришло семь) выводилось пустым: каждая буква с
+        // диакритикой пропускалась как «эмодзи», и от текста оставались одни
+        // пробелы. Таблица — базовые формы через NFD-подобное упрощение.
+        case 0x00C0: case 0x00C1: case 0x00C2: case 0x00C3: case 0x00C5:
+        case 0x0100: case 0x0102: case 0x0104:
+          rep = "A";
+          break;
+        case 0x00E0: case 0x00E1: case 0x00E2: case 0x00E3: case 0x00E5:
+        case 0x0101: case 0x0103: case 0x0105:
+          rep = "a";
+          break;
+        case 0x00C6:
+          rep = "AE";
+          break;
+        case 0x00E6:
+          rep = "ae";
+          break;
+        case 0x00C7: case 0x0106: case 0x0108: case 0x010A: case 0x010C:
+          rep = "C";
+          break;
+        case 0x00E7: case 0x0107: case 0x0109: case 0x010B: case 0x010D:
+          rep = "c";
+          break;
+        case 0x00D0: case 0x010E: case 0x0110:
+          rep = "D";
+          break;
+        case 0x00F0: case 0x010F: case 0x0111:
+          rep = "d";
+          break;
+        case 0x00C8: case 0x00C9: case 0x00CA: case 0x00CB:
+        case 0x0112: case 0x0114: case 0x0116: case 0x0118: case 0x011A:
+          rep = "E";
+          break;
+        case 0x00E8: case 0x00E9: case 0x00EA: case 0x00EB:
+        case 0x0113: case 0x0115: case 0x0117: case 0x0119: case 0x011B:
+          rep = "e";
+          break;
+        case 0x011C: case 0x011E: case 0x0120: case 0x0122:
+          rep = "G";
+          break;
+        case 0x011D: case 0x011F: case 0x0121: case 0x0123:
+          rep = "g";
+          break;
+        case 0x0124: case 0x0126:
+          rep = "H";
+          break;
+        case 0x0125: case 0x0127:
+          rep = "h";
+          break;
+        case 0x00CC: case 0x00CD: case 0x00CE: case 0x00CF:
+        case 0x0128: case 0x012A: case 0x012C: case 0x012E: case 0x0130:
+          rep = "I";
+          break;
+        case 0x00EC: case 0x00ED: case 0x00EE: case 0x00EF:
+        case 0x0129: case 0x012B: case 0x012D: case 0x012F: case 0x0131:
+          rep = "i";
+          break;
+        case 0x0134:
+          rep = "J";
+          break;
+        case 0x0135:
+          rep = "j";
+          break;
+        case 0x0136:
+          rep = "K";
+          break;
+        case 0x0137: case 0x0138:
+          rep = "k";
+          break;
+        case 0x0139: case 0x013B: case 0x013D: case 0x013F: case 0x0141:
+          rep = "L";
+          break;
+        case 0x013A: case 0x013C: case 0x013E: case 0x0140: case 0x0142:
+          rep = "l";
+          break;
+        case 0x00D1: case 0x0143: case 0x0145: case 0x0147: case 0x014A:
+          rep = "N";
+          break;
+        case 0x00F1: case 0x0144: case 0x0146: case 0x0148: case 0x0149:
+        case 0x014B:
+          rep = "n";
+          break;
+        case 0x00D2: case 0x00D3: case 0x00D4: case 0x00D5: case 0x00D6:
+        case 0x00D8: case 0x014C: case 0x014E: case 0x0150: case 0x01A0:
+        case 0x01A2:
+          rep = "O";
+          break;
+        case 0x00F2: case 0x00F3: case 0x00F4: case 0x00F5: case 0x00F6:
+        case 0x00F8: case 0x014D: case 0x014F: case 0x0151: case 0x01A1:
+        case 0x01A3:
+          rep = "o";
+          break;
+        case 0x0152:
+          rep = "OE";
+          break;
+        case 0x0153:
+          rep = "oe";
+          break;
+        case 0x0154: case 0x0156: case 0x0158:
+          rep = "R";
+          break;
+        case 0x0155: case 0x0157: case 0x0159:
+          rep = "r";
+          break;
+        case 0x015A: case 0x015C: case 0x015E: case 0x0160:
+          rep = "S";
+          break;
+        case 0x015B: case 0x015D: case 0x015F: case 0x0161:
+          rep = "s";
+          break;
+        case 0x0162: case 0x0164: case 0x0166:
+          rep = "T";
+          break;
+        case 0x0163: case 0x0165: case 0x0167:
+          rep = "t";
+          break;
+        case 0x00D9: case 0x00DA: case 0x00DB: case 0x00DC:
+        case 0x0168: case 0x016A: case 0x016C: case 0x016E: case 0x0170:
+        case 0x0172: case 0x01AF:
+          rep = "U";
+          break;
+        case 0x00F9: case 0x00FA: case 0x00FB: case 0x00FC:
+        case 0x0169: case 0x016B: case 0x016D: case 0x016F: case 0x0171:
+        case 0x0173: case 0x01B0:
+          rep = "u";
+          break;
+        case 0x0174:
+          rep = "W";
+          break;
+        case 0x0175:
+          rep = "w";
+          break;
+        case 0x00DD: case 0x0176: case 0x0178:
+          rep = "Y";
+          break;
+        case 0x00FD: case 0x00FF: case 0x0177:
+          rep = "y";
+          break;
+        case 0x0179: case 0x017B: case 0x017D:
+          rep = "Z";
+          break;
+        case 0x017A: case 0x017C: case 0x017E:
+          rep = "z";
+          break;
+        case 0x00DE:
+          rep = "Th";
+          break;
+        case 0x00FE:
+          rep = "th";
+          break;
+        case 0x00DF:
+          rep = "ss";
+          break;
+        // Вьетнамский блок Latin Extended Additional (U+1EA0..U+1EF9) плюс
+        // отдельные U+0102/0103/0110/0111/0128/0129/0168..0171/01A0..01B0,
+        // которые уже покрыты выше. Без этого блока вьетнамское уведомление
+        // выводилось почти пустым: «Ổn Chế Giảm Sốc» превращалось в
+        // «n Ch Gim Sc» — каждая буква с двумя диакритиками пропускалась.
+        // Таблица построена по базовой букве, тон отбрасывается.
+        case 0x1EA0: case 0x1EA2: case 0x1EA4: case 0x1EA6: case 0x1EA8:
+        case 0x1EAA: case 0x1EAC: case 0x1EAE: case 0x1EB0: case 0x1EB2:
+        case 0x1EB4: case 0x1EB6:
+          rep = "A";
+          break;
+        case 0x1EA1: case 0x1EA3: case 0x1EA5: case 0x1EA7: case 0x1EA9:
+        case 0x1EAB: case 0x1EAD: case 0x1EAF: case 0x1EB1: case 0x1EB3:
+        case 0x1EB5: case 0x1EB7:
+          rep = "a";
+          break;
+        case 0x1EB8: case 0x1EBA: case 0x1EBC: case 0x1EBE: case 0x1EC0:
+        case 0x1EC2: case 0x1EC4: case 0x1EC6:
+          rep = "E";
+          break;
+        case 0x1EB9: case 0x1EBB: case 0x1EBD: case 0x1EBF: case 0x1EC1:
+        case 0x1EC3: case 0x1EC5: case 0x1EC7:
+          rep = "e";
+          break;
+        case 0x1EC8: case 0x1ECA:
+          rep = "I";
+          break;
+        case 0x1EC9: case 0x1ECB:
+          rep = "i";
+          break;
+        case 0x1ECC: case 0x1ECE: case 0x1ED0: case 0x1ED2: case 0x1ED4:
+        case 0x1ED6: case 0x1ED8:
+          rep = "O";
+          break;
+        case 0x1ECD: case 0x1ECF: case 0x1ED1: case 0x1ED3: case 0x1ED5:
+        case 0x1ED7: case 0x1ED9:
+          rep = "o";
+          break;
+        case 0x1EDA: case 0x1EDC: case 0x1EDE: case 0x1EE0: case 0x1EE2:
+          rep = "O";
+          break;
+        case 0x1EDB: case 0x1EDD: case 0x1EDF: case 0x1EE1: case 0x1EE3:
+          rep = "o";
+          break;
+        case 0x1EE4: case 0x1EE6: case 0x1EE8: case 0x1EEA: case 0x1EEC:
+        case 0x1EEE: case 0x1EF0:
+          rep = "U";
+          break;
+        case 0x1EE5: case 0x1EE7: case 0x1EE9: case 0x1EEB: case 0x1EED:
+        case 0x1EEF: case 0x1EF1:
+          rep = "u";
+          break;
+        case 0x1EF2: case 0x1EF4: case 0x1EF6: case 0x1EF8:
+          rep = "Y";
+          break;
+        case 0x1EF3: case 0x1EF5: case 0x1EF7: case 0x1EF9:
+          rep = "y";
+          break;
         default:
           break; // эмодзи и прочее — пропускаем
         }
@@ -1324,6 +1550,22 @@ const char *ancs_status_text(AncsStatus s)
   }
 }
 
+// Перенос строки по словам под ширину экрана. Возвращает, сколько байт
+// исходной строки ушло в эту строку. Длинное слово (URL без пробелов) рубится
+// посимвольно: иначе одна «строка» вылезает за край и обрезается панелью.
+// Один помощник на оба места (тема и текст): две копии этого цикла уже
+// расходились по константам.
+size_t wrapTake(const char *s, size_t from, size_t total, size_t maxChars)
+{
+  size_t take = total - from;
+  if (take <= maxChars)
+    return take;
+  take = maxChars;
+  while (take > 0 && s[from + take] != ' ')
+    take--;
+  return take ? take : maxChars;
+}
+
 // Экран навигации. Он пассивен: ни подключение, ни отключение телефона отсюда не
 // делаются — только показ последних уведомлений и статус радио внизу (тот же
 // приём, что индикатор ELM на Dash). Управление радио — в окне Phone Monitor.
@@ -1335,8 +1577,22 @@ void draw_nav_screen()
   const bool linked = ancs_get_connected(info);
   (void)info; // имя телефона в статусе больше не показываем: там PHONE ON
   const size_t n = ancs_note_count();
-  // Позиция просмотра ограничиваем здесь же: если сообщения уже вытеснены,
-  // тап не «повиснет» за пределами истории.
+  // Позиция просмотра восстанавливается по UID: в активном списке записи
+  // сдвигаются, когда срабатывает Removed или приходит новое уведомление.
+  // Если открытое сообщение закрыли, показываем самое свежее.
+  //
+  // В режиме слежения (navNoteFollow) UID не восстанавливается вовсе: список
+  // приходит целиком при подключении, и «самое свежее» — это позиция 0, а не
+  // та запись, что была первой в момент открытия экрана.
+  if (navNoteFollow)
+  {
+    navNoteSel = 0;
+  }
+  else if (n > 0 && navNoteUidValid)
+  {
+    size_t pos = 0;
+    navNoteSel = ancs_note_pos(navNoteUid, pos) ? pos : 0;
+  }
   if (navNoteSel >= n)
     navNoteSel = n ? n - 1 : 0;
 
@@ -1346,8 +1602,8 @@ void draw_nav_screen()
   d.drawString("NAV", SCREEN_CENTER_X, 38, 4);
 
   // Вторая строка — счётчик сообщений: первое число — позиция показанного
-  // (1 — самое свежее, нумерация от новых к старым), второе — всего в буфере.
-  // Буфер кольцевой до 99 записей, поэтому счётчик без ведущего нуля.
+  // (1 — самое свежее, нумерация от новых к старым), второе — сколько
+  // уведомлений сейчас активно в шторке телефона (закрытые с экрана уходят).
   char buf[48];
   char safe[48];
   snprintf(buf, sizeof(buf), "MESSAGE %u/%u", (unsigned)(n ? navNoteSel + 1 : 0),
@@ -1370,50 +1626,74 @@ void draw_nav_screen()
     const size_t sel = navNoteSel;
     if (!ancs_get_note(note, sel))
       return;
+    // UID запоминаем только для закреплённого просмотра: в режиме слежения
+    // экран и так показывает позицию 0, а записанный UID заставил бы его
+    // «прилипнуть» к записи, которая была свежей в момент отрисовки.
+    if (!navNoteFollow)
+    {
+      navNoteUid = note.uid;
+      navNoteUidValid = true;
+    }
 
     // Строка 1 — приложение (крупно, оранжевым), строка 2 — тема (крупно,
     // белым), дальше — блок текста сообщения с переносом по словам.
+    //
+    // Буфер должен вмещать самый длинный атрибут целиком: title/message
+    // приходят по 255 байт (ANCS_ATTR_LEN), и раньше `char safe[48]` резал их
+    // до 47 символов, а `%.16s` — ещё раз до 16. На экране это выглядело как
+    // «тема и текст обрезаны» (живой iPhone 2026-12-03). Транслитерация может
+    // удлинить строку (щ → shch), поэтому запас двойной.
+    char safe[512];
     latinSafe(safe, sizeof(safe), note.app);
     d.setTextColor(0xC618, TFT_BLACK);
-    snprintf(buf, sizeof(buf), "%.16s", safe);
+    snprintf(buf, sizeof(buf), "%.20s", safe);
     d.drawString(buf, SCREEN_CENTER_X, 112, 2);
 
+    // Тема: до двух строк. Ширина символа у Font2 при size 2 — 12 px, поэтому
+    // 26 символов дают 312 px и оставляют поля по 24 px; 30 уже упирались
+    // в край экрана. Длинное название переносится, а не обрезается. Если тема
+    // уложилась в одну строку, вторая остаётся под текст — раскладка ниже
+    // считается по фактическому числу строк темы.
     latinSafe(safe, sizeof(safe), note.title);
     d.setTextColor(TFT_WHITE, TFT_BLACK);
-    snprintf(buf, sizeof(buf), "%.16s", safe);
-    d.drawString(buf, SCREEN_CENTER_X, 134, 2);
-    d.drawFastHLine(40, 148, 280, 0x2104);
-    // Текст сообщения: до 6 строк по 24 символа (Font2, шаг 16 px) между
-    // разделителем y=148 и линией статуса y=268. Перенос по словам, длинное
-    // слово переносится посимвольно. Не влезшее и неполные атрибуты —
-    // строкой ниже (y=258, мелким шрифтом).
+    int titleRows = 0;
+    {
+      char line[32];
+      size_t from = 0;
+      const size_t total = strlen(safe);
+      for (int row = 0; row < 2 && from < total; row++)
+      {
+        const size_t take = wrapTake(safe, from, total, 26);
+        snprintf(line, sizeof(line), "%.*s", (int)take, safe + from);
+        d.drawString(line, SCREEN_CENTER_X, 134 + row * 18, 2);
+        from += take;
+        while (from < total && safe[from] == ' ')
+          from++;
+        titleRows++;
+      }
+    }
+    const int textTop = 134 + titleRows * 18 + 12;
+    d.drawFastHLine(40, textTop - 12, 280, 0x2104);
+    // Текст сообщения: сколько строк осталось до линии статуса, по 26 символов
+    // (Font2, шаг 16 px). Перенос по словам, длинное слово рубится
+    // посимвольно. Не влезшее и неполные атрибуты — строкой ниже (мелким
+    // шрифтом).
     if (note.message[0])
     {
       latinSafe(safe, sizeof(safe), note.message);
-      char line[26];
+      char line[32];
       size_t from = 0;
       const size_t total = strlen(safe);
       int row = 0;
-      while (from < total && row < 6)
+      // Сколько строк осталось до линии статуса (y=268): шаг 16 px. При одной
+      // строке темы их шесть, при двух — пять.
+      const int maxRows = (256 - textTop) / 16;
+      while (from < total && row < maxRows)
       {
-        size_t take;
-        if (total - from <= 24)
-        {
-          take = total - from;
-        }
-        else
-        {
-          // Ищем пробел от 24 символов назад: слово не должно начинаться
-          // со строки, если оно переносится.
-          take = 24;
-          while (take > 0 && safe[from + take] != ' ')
-            take--;
-          if (take == 0)
-            take = 24; // длинное слово — рубим посимвольно
-        }
+        const size_t take = wrapTake(safe, from, total, 26);
         snprintf(line, sizeof(line), "%.*s", (int)take, safe + from);
         d.setTextColor(TFT_WHITE, TFT_BLACK);
-        d.drawString(line, SCREEN_CENTER_X, 162 + row * 16, 2);
+        d.drawString(line, SCREEN_CENTER_X, textTop + row * 16, 2);
         row++;
         from += take;
         while (from < total && safe[from] == ' ')
@@ -1424,7 +1704,7 @@ void draw_nav_screen()
         snprintf(buf, sizeof(buf), "%s%s", from < total ? "..." : "",
                  !note.complete ? " partial" : "");
         d.setTextColor(0x8410, TFT_BLACK);
-        d.drawString(buf, SCREEN_CENTER_X, 256, 1);
+        d.drawString(buf, SCREEN_CENTER_X, 258, 1);
       }
     }
     else
@@ -1464,8 +1744,8 @@ void draw_nav_screen()
   }
 
   d.setTextColor(0x8410, TFT_BLACK);
-  d.drawString("SWIPE UP - PHONE", SCREEN_CENTER_X, 320, 1);
-  d.drawString("TAP LEFT/RIGHT - MESSAGES", SCREEN_CENTER_X, 338, 1);
+  d.drawString("TAP LEFT/RIGHT - MESSAGES", SCREEN_CENTER_X, 320, 1);
+  d.drawString("SWIPE UP - PHONE", SCREEN_CENTER_X, 338, 1);
 
   flush();
 }
@@ -1880,6 +2160,38 @@ void draw_about_screen() {
 // Тап-зоны: на ELM — Scan/список, на Phone — Start/Scan/Stop/список, на About —
 // только кнопка WEB. Дашборд, Drag, Diag и Nav тапы игнорируют: навигация свайпом,
 // а случайное касание не должно менять радио.
+// Двойной тап на Nav — прыжок к краю списка: справа самое свежее, слева самое
+// старое. После прыжка вправо экран снова следит за свежим (новые уведомления
+// сразу видны), после прыжка влево — стоит на старой записи.
+void handle_nav_double_tap(int32_t x)
+{
+  const size_t n = ancs_note_count();
+  if (n == 0)
+    return;
+  if (x < SCREEN_CENTER_X)
+  {
+    navNoteSel = n - 1;      // самое старое
+    navNoteFollow = false;
+  }
+  else
+  {
+    navNoteSel = 0;          // самое свежее
+    navNoteFollow = true;
+    navNoteUidValid = false;
+  }
+  navScreenDirty = true;
+  // Позиция выбрана пользователем — фиксируем UID, чтобы draw_nav_screen()
+  // не вернул прежнее сообщение, пока экран не в режиме слежения.
+  AncsNote picked;
+  if (!navNoteFollow && ancs_get_note(picked, navNoteSel))
+  {
+    navNoteUid = picked.uid;
+    navNoteUidValid = true;
+  }
+  SD_LOG("[UI] nav double tap -> pos %u/%u follow=%d\n", (unsigned)navNoteSel,
+         (unsigned)n, (int)navNoteFollow);
+}
+
 void handle_tap(int32_t x, int32_t y) {
   if (screen == Screen::About) {
     if (in_rect(x, y, WEB_BTN_X, WEB_BTN_Y,
@@ -1897,6 +2209,7 @@ void handle_tap(int32_t x, int32_t y) {
     const size_t n = ancs_note_count();
     if (n == 0)
       return; // листать нечего
+    // Одиночный тап — шаг на одно сообщение.
     if (x < SCREEN_CENTER_X)
     {
       if (navNoteSel + 1 < n)
@@ -1912,6 +2225,25 @@ void handle_tap(int32_t x, int32_t y) {
         navNoteSel--;
         navScreenDirty = true;
       }
+    }
+    // Слежение выключается, пока выбрано не самое свежее, и включается, когда
+    // пользователь дошёл до позиции 0: держать «закрепление» на первой записи
+    // незачем, иначе следующие уведомления снова окажутся за кадром.
+    navNoteFollow = (navNoteSel == 0);
+    if (!navNoteFollow)
+    {
+      // Пользователь сам выбрал соседнее — UID фиксируем по нему, иначе
+      // draw_nav_screen() вернёт позицию к прежнему сообщению.
+      AncsNote picked;
+      if (ancs_get_note(picked, navNoteSel))
+      {
+        navNoteUid = picked.uid;
+        navNoteUidValid = true;
+      }
+    }
+    else
+    {
+      navNoteUidValid = false;
     }
     return;
   }
@@ -2068,9 +2400,16 @@ void poll_touch() {
   int32_t ady = dy < 0 ? -dy : dy;
 
   const bool isTap = now - touch.startedAt < 800 && adx < 24 && ady < 24;
-  if (isTap && screen != Screen::Drag) touch.lastTapAt = 0;
-  if (isTap && screen == Screen::Drag &&
-      touch.lastTapAt && now - touch.lastTapAt <= 400) {
+  // Двойной тап распознаётся по паре подряд идущих тапов не дальше 400 мс и
+  // в той же половине экрана: два тапа «слева, справа» — это листание, а не
+  // прыжок к краю.
+  const bool secondTap = touch.lastTapAt && now - touch.lastTapAt <= 400;
+  const bool sameHalf = touch.lastTapLeft == (touch.startX < SCREEN_CENTER_X);
+  if (isTap && screen != Screen::Drag && screen != Screen::Nav) {
+    touch.lastTapAt = 0;
+    touch.lastTapLeft = false;
+  }
+  if (isTap && screen == Screen::Drag && secondTap) {
     // Второй тап за 400 мс — сброс замера. Третий не продолжает серию.
     touch.lastTapAt = 0;
     touch.lastClick = now;
@@ -2078,7 +2417,19 @@ void poll_touch() {
     resetDragRun();
     return;
   }
-  if (isTap) touch.lastTapAt = now;
+  if (isTap && screen == Screen::Nav && secondTap && sameHalf) {
+    // Nav: двойной тап — прыжок к краю списка. Одиночный тап листает по
+    // одному, поэтому без этой ветки серия просто сдвинула бы экран на две
+    // записи вместо перехода к самому свежему.
+    touch.lastTapAt = 0;
+    touch.lastClick = now;
+    handle_nav_double_tap(touch.startX);
+    return;
+  }
+  if (isTap) {
+    touch.lastTapAt = now;
+    touch.lastTapLeft = touch.startX < SCREEN_CENTER_X;
+  }
   if (isTap && now - touch.lastClick > 250) {
     touch.lastClick = now;
     SD_LOG("[UI] tap %d,%d\n", (int)touch.x, (int)touch.y);
@@ -2111,8 +2462,20 @@ void switchScreen(Screen next) {
   if (next == Screen::PhoneConnect && prev != Screen::PhoneConnect)
     phoneReturnScreen = prev;
   if (prev == Screen::Nav)
-    navNoteSel = 0; // при возврате — снова самое свежее
+  {
+    // При возврате на Nav — снова самое свежее и снова режим слежения:
+    // пользователь уходил с экрана, «закреплённое» старое сообщение терять
+    // смысла нет, а свежие за это время накопились.
+    navNoteSel = 0;
+    navNoteUidValid = false;
+    navNoteFollow = true;
+  }
   screen = next;
+  // Серия двойного тапа живёт внутри одного экрана: тап, которым ушли с Drag,
+  // не должен через 300 мс «доклеиться» к тапу на Nav или About (там та же
+  // пара означала бы сброс замера или кнопку WEB).
+  touch.lastTapAt = 0;
+  touch.lastTapLeft = false;
 
   if (prev == Screen::Drag) {
     // Уходим с экрана посреди заезда: закрываем CSV и сохраняем итог,
@@ -2450,14 +2813,22 @@ void ui_loop() {
     elm_screen_dirty = true;
   }
 
-  // Экраны телефона перерисовываются по событию, а не каждый такт.
+  // Экраны телефона перерисовываются по событию, а не каждый такт. Версия
+  // списка меняется и при обновлении текста на месте (Modified), когда число
+  // активных уведомлений остаётся прежним — по одному счётчику это не видно.
   const AncsStatus stNow = ancs_status();
   const size_t notesNow = ancs_note_count();
+  const uint32_t notesVerNow = ancs_notes_version();
   const size_t foundNow = ancs_found_count();
-  if (stNow != lastAncsStatus || notesNow != lastNotes || foundNow != lastFound)
+  if (stNow != lastAncsStatus || notesNow != lastNotes || notesVerNow != lastNotesVersion ||
+      foundNow != lastFound)
   {
+    // Список изменился. Если открытое сообщение ещё активно, оно не должно
+    // прыгать: draw_nav_screen() восстановит navNoteSel по сохранённому UID и
+    // сам вернётся к свежему, если запись закрыли.
     lastAncsStatus = stNow;
     lastNotes = notesNow;
+    lastNotesVersion = notesVerNow;
     lastFound = foundNow;
     navScreenDirty = true;
     phoneScreenDirty = true;

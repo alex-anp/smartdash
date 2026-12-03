@@ -58,7 +58,7 @@ ESP32-S3 прибор Honda Dunk AF78 на PlatformIO/Arduino. Один env: `jc
   `GET ?clear=1` ничего не делает.
 - ANCS-режим (`src/ancs.cpp`, этапы P0–P3) выключен по умолчанию и включается командой
   `nav on` в USB Serial:
-  `nav on|off|adv|scan|phone|connect <MAC> [r]|info|dump|dismiss|auto <0|1>|note app=<s> title=<s> msg=<s>|notelog [all]|noteclear`.
+  `nav on|off|adv|scan|phone|connect <MAC> [r]|info|dump|dismiss|auto <0|1>|note [uid=<n> ev=<0|1|2>] app=<s> title=<s> msg=<s>|notelog [all]|noteclear`.
   `nav info` и `nav dump` печатают из BLE-задачи, поэтому на время вывода обмен с
   телефоном встаёт (тач и UI не задеваются). Журнал ELM — строки `ANCS *` (adv, scan,
   таблица GATT телефона, CHARS, SUB, SUBSCRIBED, security, link lost, `ANCSSTAT`
@@ -68,8 +68,12 @@ ESP32-S3 прибор Honda Dunk AF78 на PlatformIO/Arduino. Один env: `jc
   order=as-sent|reversed`. Отдельный журнал уведомлений — `/nav.log` (ротация
   512 КБ, свой мьютекс): `NAVS` в момент события и `NAVD` с собранными текстами;
   выгрузка — `nav notelog [all]` по USB или веб-страница `/nav` + текст `/nav-log`;
-  симуляция без телефона — `nav note ...` (сценарий `tools/sim_nav.py`), публикует
-  уведомление тем же конвейером, что и живой ANCS. План и состояние — `docs/NAV_DEV.md`
+  симуляция без телефона — `nav note ...` (сценарии `tools/sim_nav.py` и
+  `tools/sim_nav_cache.py`), публикует уведомление тем же конвейером, что и живой ANCS;
+  `uid=/ev=` подают update/remove по известному UID. Список на экране — кэш активных
+  уведомлений: `Removed` гасит запись, `Added`/`Modified` по тому же UID обновляют текст
+  на месте, при новом линке кольцо активных очищается (iOS пришлёт pre-existing).
+  План и состояние — `docs/NAV_DEV.md`
   (раздел «Грабли, найденные живым iPhone» — обязательное чтение перед правками
   attr-конвейера).
 - Отладочный переход на экран без тапов: `view dash|drag|diag|nav|phone|elm|about`. Глагол
@@ -140,6 +144,21 @@ ESP32-S3 прибор Honda Dunk AF78 на PlatformIO/Arduino. Один env: `jc
   `NimBLEServer::getClient(connHandle)`: по входящему подключению iPhone прибор
   остаётся peripheral, а GATT-клиентом ANCS выступает он же. Событие connect
   приносит только `conn_handle`, адрес берётся из `ble_gap_conn_find()`.
+- Линк с телефоном: `supervision timeout` = `ANCS_CONN_SUPERVISION` (600 = 6 с,
+  а не 200 = 2 с) применяется в `finishConnect()` на **каждом** линке —
+  входящий от iPhone поднимается со своими умолчаниями, и параметры из
+  `createClient()` на него не действуют. Симптом старого кода: разрыв через
+  1.5–2.5 минуты с `reason=520` (HCI 0x08, supervision timeout). Фактические
+  параметры — строка `ANCSLINK itvl/lat/sup/enc/bonded/mtu` раз в 10 с.
+  Колбэки клиента ставятся в `connectTo()` на каждом подключении: объект
+  переиспользуется между ELM и ANCS, и чужие колбэки уводили обрыв в
+  `elm327.cpp` (`GATT onDisconnect`) мимо `ancs_loop()`.
+- `checkLinkAlive()` раз в 15 с сверяет линк с контроллером (`isConnected`,
+  `ble_gap_conn_find`, HCI `ble_gap_conn_rssi`) — лечит «PHONE ON на приборе,
+  «Не подключено» в телефоне». Чтение Device Name для этого не годится:
+  ATT-read требует шифрования, и отказ ATT рвал бы рабочий линк. `pumpGatt()`
+  рвёт линк по дедлайну `ANCS_GATT_DEADLINE_MS` (20 с), если ANCS-характеристик
+  так и не появилось.
 - Реклама для ANCS: в основной пакет идут флаги (0x06), 16-битный **HID**
   (0x1812), appearance `0x03C0` и имя `SmartDash` (22 байта из 31); в scan
   response — 128-битный **service solicitation (AD 0x15)** с UUID ANCS.
@@ -186,9 +205,17 @@ ESP32-S3 прибор Honda Dunk AF78 на PlatformIO/Arduino. Один env: `jc
 - Навигация по осям: с Dash свайп вверх — ELM Monitor, вниз — About (бывший экран
   настроек); с About вверх — Dash, с ELM вниз — назад, с Nav вверх — Phone Monitor,
   вниз игнорируется; на Nav тап по левой половине экрана — предыдущее (более старое)
-  уведомление, по правой — к свежим (листание живёт в `navNoteSel`, сбрасывается при
-  уходе с экрана; вторая строка — счётчик `MESSAGE N/M`, буфер до 99 записей —
-  `ANCS_MAX_NOTES`, читается по одной через `ancs_get_note()`). Горизонтальная карусель —
+  уведомление, по правой — к свежим, двойной тап — прыжок к краю списка (справа самое
+  свежее, слева самое старое). Пока пользователь не листал, экран в режиме слежения
+  (`navNoteFollow`): всегда показывает позицию 0, поэтому подгрузка шторки iPhone не
+  оставляет его на случайной записи из середины; одиночный тап снимает слежение,
+  возврат на позицию 0 или двойной тап справа включает снова (листание живёт в
+  `navNoteSel`, привязано к UID
+  `navNoteUid` и сбрасывается при уходе с экрана; вторая строка — счётчик `MESSAGE N/M`
+  по активным записям, кольцо до 99 записей — `ANCS_MAX_NOTES`, читается по одной через
+  `ancs_get_note()`). Экран показывает только активные уведомления: `Removed` гасит
+  запись, `Added`/`Modified` по тому же UID обновляют её на месте, перерисовка идёт по
+  `ancs_notes_version()`, а не по счётчику. Горизонтальная карусель —
   Dash → Drag → Diag → Nav → Dash: свайп влево крутит вперёд, вправо — назад.
   На Drag вертикальные свайпы игнорируются, двойной тап (два тапа за 400 мс)
   сбрасывает замер: незавершённый CSV удаляется, автомат возвращается в ожидание

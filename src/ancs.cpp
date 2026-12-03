@@ -60,6 +60,8 @@ constexpr uint8_t ATTR_APP = 0;
 constexpr uint8_t ATTR_TITLE = 1;
 constexpr uint8_t ATTR_SUBTITLE = 2;
 constexpr uint8_t ATTR_MESSAGE = 3;
+// «Предыдущего атрибута нет»: хвост без заголовка дописывать некуда.
+constexpr uint8_t ATTR_NONE = 0xFF;
 
 constexpr uint8_t GOT_APP = 1;
 constexpr uint8_t GOT_TITLE = 2;
@@ -67,8 +69,26 @@ constexpr uint8_t GOT_SUB = 4;
 constexpr uint8_t GOT_MSG = 8;
 constexpr uint8_t GOT_ALL = GOT_APP | GOT_TITLE | GOT_SUB | GOT_MSG;
 
+constexpr uint8_t EVENT_ADDED = 0;
+constexpr uint8_t EVENT_MODIFIED = 1;
 constexpr uint8_t EVENT_REMOVED = 2;
 constexpr uint8_t ACTION_HIDE = 0;
+
+// Байты события Notification Source по ANCS spec:
+//   [0] eventID (0 added, 1 modified, 2 removed)
+//   [1] eventFlags (bit0 silent, bit1 important, bit2 pre-existing, bit3/4 labels)
+//   [2] categoryID
+//   [3] categoryCount
+//   [4..7] notificationUID, little-endian
+// Порядок [0]/[1] перепутать легко: на живом iPhone (2026-12-03) все события
+// приходили как 00 15 04 … — это eventID=0 (Added) и flags=0x15, а не наоборот.
+// При перепутанных полях flags всегда 00, а EVENT_REMOVED не встречается ни
+// разу: удаления не обрабатываются вовсе.
+constexpr size_t NS_EVENT_ID = 0;
+constexpr size_t NS_EVENT_FLAGS = 1;
+constexpr size_t NS_CATEGORY = 2;
+constexpr size_t NS_COUNT = 3;
+constexpr size_t NS_UID = 4;
 
 // ---------- Тайминги и размеры ----------
 constexpr uint32_t ANCS_SCAN_MS = 5000;
@@ -77,16 +97,55 @@ constexpr uint32_t ANCS_ATTR_TIMEOUT_MS = 1500;  // ждём атрибуты п
 constexpr uint32_t ANCS_SCAN_GAP_MS = 7000;      // пауза между неудачными сканами
 constexpr uint32_t ANCS_STAT_MS = 10000;
 constexpr size_t ANCS_MAX_FOUND = 6;
+// Параметры связи. Таймаут надзора (supervision timeout) раньше стоял 200 —
+// это 2 с, минимально допустимые спецификацией. На живом iPhone 2026-12-03
+// линк рвался с HCI 0x08 (reason=520, supervision timeout) после 1.5–2.5 минут
+// работы: двух секунд тишины хватало, чтобы контроллер объявил телефон
+// потерянным. 600 (6 с) — такой запас переживает пропущенные соединения и
+// переключение задач, не мешая обнаружить реальный уход телефона.
+constexpr uint16_t ANCS_CONN_INTERVAL_MIN = 24;   // 30 мс
+constexpr uint16_t ANCS_CONN_INTERVAL_MAX = 40;   // 50 мс
+constexpr uint16_t ANCS_CONN_LATENCY = 0;         // без пропуска соединений
+constexpr uint16_t ANCS_CONN_SUPERVISION = 600;   // 6 с
+// Сколько ждём discovery+подписку на уже поднятом линке. На живом iPhone был
+// случай (2026-12-03, b244): линк есть, а ANCS-характеристик нет и security не
+// поднимается — прибор 60 с крутил `CHARS ns=0 cp=0 ds=0`, считая себя
+// подключённым, телефон в это время показывал «Не подключено». Дольше ждать
+// бессмысленно: либо спаривание так и не разрешили, либо это чужой/битый линк.
+constexpr uint32_t ANCS_GATT_DEADLINE_MS = 20000;
+// Проверка живости линка, когда данных нет. BLE не требует трафика для
+// поддержания соединения — его держит контроллер пустыми пакетами, — но наш
+// стек может продолжать считать линк живым после того, как iOS его уже
+// закрыл (ровно то, что видит пользователь: на приборе PHONE ON, в телефоне
+// «Не подключено»). Раз в 15 с сверяем состояние с контроллером.
+constexpr uint32_t ANCS_ALIVE_CHECK_MS = 15000;
 // При подключении iPhone присылает всплеск: pre-existing уведомления, счётчики
 // категорий, иногда десяток событий за секунду. 8 слотов вместо 4: на 4 живой
 // телефон (2026-12-02) вытеснял слоты до того, как приходили ответы NAVD, —
-// «NAVD no-slot» и потерянные тексты.
-constexpr size_t ANCS_MAX_PENDING = 8;
+// «NAVD no-slot» и потерянные тексты. 2026-12-03: живой iPhone прислал за один
+// линк 16 событий, 8 слотов снова дали 51 строку `no-slot` — потерялась ровно
+// первая половина pre-existing (те, чьи ответы пришли позже вытеснения).
+// Слотов теперь 16, как событий в кольце: +8 × ~600 байт статической RAM.
+constexpr size_t ANCS_MAX_PENDING = 16;
 constexpr size_t ANCS_MAX_NOTES = 99;
-constexpr size_t ANCS_NS_RING = 16;   // событий Notification Source
+// 128, а не 16: при подключении iOS вываливает всю шторку одним залпом
+// (~40 событий в секунду, на живом iPhone 2026-12-03 — 16 событий за 0.4 с),
+// а пока задача занята записями в Control Point, кольцо из 16 переполнялось:
+// `drop=48/0` — 48 уведомлений не дошли до разбора вовсе. 8 байт на запись,
+// 128 слотов = 1 КБ статической RAM; столько же, сколько записей в кольце
+// заметок (ANCS_MAX_NOTES = 99), плюс запас.
+constexpr size_t ANCS_NS_RING = 128;  // событий Notification Source
 constexpr size_t ANCS_DS_RING = 16;   // чанков Data Source
-constexpr size_t ANCS_DS_MAX = 180;   // MTU у iPhone 185..247, плюс служебные байты
+constexpr size_t ANCS_DS_MAX = 256;   // один notify при MTU 247 + служебные 8 байт
 constexpr uint16_t ANCS_ATTR_LEN = 255;  // сколько просим у title/subtitle/message
+// Хвост короче одного UTF-8 символа не придёт никогда: iPhone объявляет длину
+// ровно запрошенную (255), но отдаёт значение, обрезанное по границе символа.
+// На живом iPhone 2026-12-03 у двух русских сообщений было `real=210` и
+// `cont n=44`, после чего оставался `left=1` — байт, которого не будет, потому
+// что 255-й байт попал в середину двухбайтовой буквы. Запись висела в
+// `attrLeft=1`, три раза уходила в retry и публиковалась как `partial`.
+// Остаток не длиннее одного многобайтового символа считаем завершением.
+constexpr uint16_t ANCS_ATTR_TAIL_SLACK = 3;
 constexpr uint8_t ANCS_CMD_LOG_MAX = 10;  // сколько команд Control Point пишем в журнал
 
 // ---------- Состояние ----------
@@ -107,9 +166,11 @@ volatile bool scanRunning = false;
 volatile bool scanDone = false;
 
 // Симуляция уведомления: UI кладёт тексты, ancs_loop() публикует его тем же
-// путём, что и живое (publish() с записью в /nav.log).
+// путём, что и живое (applyNote() с записью в /nav.log).
 volatile bool simNoteReq = false;
 struct {
+  uint32_t uid;     // 0 — новое уведомление, иначе событие по известному UID
+  uint8_t event;    // 0 added (по умолчанию), 1 modified, 2 removed
   char app[64];
   char title[128];
   char subtitle[128];
@@ -141,9 +202,20 @@ size_t foundCount = 0;
 size_t ancsFound = 0;
 AncsPhoneInfo linked = {};
 bool linkedValid = false;
+// Кольцо записей шторки: запись живёт до вытеснения новой. Активные и
+// погашенные лежат вместе, наружу отдаются только активные (см. AncsNote).
 AncsNote notes[ANCS_MAX_NOTES];
 size_t noteHead = 0;     // следующая позиция записи
-size_t noteCount = 0;    // сколько слотов занято
+size_t noteCount = 0;    // сколько слотов занято (включая погашенные)
+size_t noteActive = 0;   // сколько из них висит в шторке
+volatile uint32_t notesVersion = 0;  // для перерисовки UI без опроса текстов
+// Индекс активных записей, отсортированный по номеру прихода события (seq).
+// Кольцо пополняется в порядке готовности атрибутов, а шторка телефона
+// упорядочена по времени появления уведомления — на живом iPhone 2026-12-03
+// 61 запись из 64 встала не на своё место. Индекс пересобирается лениво, по
+// изменению notesVersion, и нужен ещё ancs_note_pos().
+size_t noteOrder[ANCS_MAX_NOTES];
+uint32_t noteOrderVersion = 0xFFFFFFFF;
 
 volatile uint32_t nsTotal = 0;
 volatile uint32_t dsTotal = 0;
@@ -151,6 +223,10 @@ uint32_t nsDropped = 0;
 uint32_t dsDropped = 0;
 uint32_t cmdSent = 0;
 uint32_t noteTotal = 0;
+// Сквозной номер события Notification Source: порядок в шторке телефона.
+// Отдельно от noteTotal (счётчик опубликованных), потому что слот может
+// обновиться повторным Added по тому же UID — порядок при этом не меняется.
+uint32_t noteSeq = 0;
 uint32_t simNoteSeq = 1;  // UID для симулированных уведомлений
 uint8_t cmdLogged = 0;
 uint32_t lastStatMs = 0;
@@ -158,6 +234,7 @@ uint32_t lastScanMs = 0;
 uint32_t lastAdvMs = 0;
 uint32_t lastServerTryMs = 0;
 uint32_t lastSecurityMs = 0;
+uint32_t lastAliveCheckMs = 0;
 bool radioWaitLogged = false;
 
 // Порядок байт UID. Спецификация ANCS говорит little-endian, референс читает
@@ -178,6 +255,8 @@ bool connecting = false;
 bool gattSubscribed = false;  // подписки ANCS подняты, можно читать уведомления
 uint32_t gattRetryAt = 0;     // когда снова пробовать discovery/subscribe
 uint32_t connectStartedAt = 0;
+uint32_t linkUpAt = 0;         // когда линк поднялся: дедлайн discovery считается от него
+uint32_t lastAliveOkMs = 0;    // последний осмысленный признак живого линка
 bool nameRead = false;  // Device Name (0x2A00) с телефона уже прочитан
 
 // GATT-сервер нужен только ради NimBLEServer::getClient(): он отдаёт клиента
@@ -206,6 +285,10 @@ bool gapHooked = false;
 
 struct Pending {
   bool used = false;
+  // Порядковый номер события Notification Source: по нему сортируется экран.
+  // Считать порядком публикации нельзя — атрибуты собираются с разной
+  // задержкой, и запись с коротким текстом обгоняла соседнюю с длинным.
+  uint32_t seq = 0;
   uint8_t uidRaw[4] = {};  // байты UID ровно как пришли в Notification Source
   uint32_t uidKey = 0;     // то же число для журнала (старший байт первым)
   uint32_t atMs = 0;
@@ -214,7 +297,23 @@ struct Pending {
   uint8_t count = 0;
   uint8_t flags = 0;
   uint8_t got = 0;
+  // Атрибут, который собирался последним: продолжение длинного значения
+  // приходит отдельной нотификацией без заголовка, и дописывать его нужно
+  // именно сюда. ATTR_NONE — предыдущий атрибут не сохраняем (например
+  // MessageSize), тогда хвост просто пропускается.
+  uint8_t lastAttr = ATTR_NONE;
+  // Сколько байт объявленной длины ещё не пришло. Значение усекается по MTU,
+  // и остаток приходит следующим notify без заголовка — без этого счётчика
+  // его байты были бы прочитаны как новый блок (на живом iPhone 2026-12-03
+  // отсюда брались `uid=3514880190 attr=209 len=53378 no-slot`).
+  uint16_t attrLeft = 0;
+  // Сколько раз таймаут продлевался в ожидании продолжения. Без счётчика слот
+  // с потерянным продолжением висел бы вечно и держал место в пуле.
+  uint8_t attrWaits = 0;
   bool requested = false;
+  // Хотя бы одна запись в Control Point прошла. Если нет — таймаут вызван
+  // окном спаривания, а не порядком байт UID: переворачивать его нельзя.
+  bool wroteOk = false;
   uint32_t requestedAt = 0;
   uint8_t attempts = 0;
   size_t appLen = 0;
@@ -229,6 +328,11 @@ struct Pending {
   char message[256] = "";
 };
 Pending pend[ANCS_MAX_PENDING];
+
+// Слот, который прямо сейчас ждёт продолжения значения (attrLeft > 0). Data
+// Source присылает продолжение без UID, и привязать его можно только к
+// последнему запрошенному слоту: iOS отвечает по одному уведомлению за раз.
+Pending* dsContSlot = nullptr;
 
 // enum class требует квалификации, а в setStatus() короче читается имя состояния.
 using AncsStatus::Advertising;
@@ -282,17 +386,45 @@ void putUid(uint8_t* dst, const Pending& p) {
   }
 }
 
+// Освобождение транспортного слота (определение ниже): обнуляет его целиком, а
+// не только `used`, иначе в слоте остаётся готовый ответ прошлого уведомления.
+void releasePending(Pending& p);
+
 Pending* allocPending() {
   for (size_t i = 0; i < ANCS_MAX_PENDING; i++) {
-    if (!pend[i].used) return &pend[i];
+    if (pend[i].used) continue;
+    // Слот обнуляется при выдаче, а не только при вытеснении. Публикация
+    // освобождает слот через `used = false`, оставляя в нём got=GOT_ALL,
+    // requested=true и текст прежнего уведомления. Новое событие получало такой
+    // слот, видело `requested == true` (запрос атрибутов пропускался) и
+    // `got == GOT_ALL` (checkPendingTimeouts() считал текст собранным) — на
+    // экран уходило СТАРОЕ сообщение под новым UID. Живой iPhone 2026-12-03:
+    // b245 t1088 uid=50331648 показал «585ZOLOTOY» с текстом от uid=0, между
+    // NAVS и ANCS NOTE не было ни одной строки NAVD (атрибуты не запрашивались).
+    if (dsContSlot == &pend[i]) dsContSlot = nullptr;
+    pend[i] = Pending();
+    return &pend[i];
   }
   // Места нет: вытесняем самый старый слот.
   Pending* oldest = &pend[0];
   for (size_t i = 1; i < ANCS_MAX_PENDING; i++) {
     if ((int32_t)(pend[i].atMs - oldest->atMs) < 0) oldest = &pend[i];
   }
+  if (dsContSlot == oldest) dsContSlot = nullptr;
   *oldest = Pending();
   return oldest;
+}
+
+// Полное освобождение: слот должен стать таким же, как при загрузке. Раньше
+// здесь стояло только `used = false`, и опубликованный слот сохранял
+// `got=GOT_ALL`, `requested=true` и весь текст. Новое событие брало такой слот
+// в allocPending(), пропускало запрос атрибутов (`requested == true`) и
+// публиковалось как complete — на экране оказывалось ПРЕДЫДУЩЕЕ сообщение.
+// Живой iPhone 2026-12-03: uid=50331648 в b245 t1088 показал текст uid=0,
+// причём между NAVS и ANCS NOTE не было ни одной строки NAVD.
+void releasePending(Pending& p) {
+  if (dsContSlot == &p) dsContSlot = nullptr;
+  p = Pending();
 }
 
 // Слот по байтам UID из Data Source. *order: 0 — как прислали, 1 — реверсом.
@@ -391,14 +523,35 @@ void navLogNote(const Pending& p) {
   storage_nav_log("%s", line);
 }
 
-void publish(const Pending& p) {
+// Слот активной записи с этим UID или nullptr. Поиск идёт от свежих к старым:
+// уведомление, обновлённое приложением, находится за один шаг.
+AncsNote* findNoteLocked(uint32_t uid) {
+  for (size_t k = 0; k < noteCount; k++) {
+    const size_t idx = (noteHead + ANCS_MAX_NOTES - 1 - k) % ANCS_MAX_NOTES;
+    if (notes[idx].active && notes[idx].uid == uid) return &notes[idx];
+  }
+  return nullptr;
+}
+
+// Точка входа всего конвейера: новое уведомление, его обновление или удаление.
+// Кольцо хранит состояние шторки, а не историю, поэтому:
+//  - Added с известным UID — это обновление текста на месте (Яндекс Карты так
+//    повторяют подсказку с уменьшившимся расстоянием), а не новая запись;
+//  - Modified без записи добавляет её: после реконнекта iOS мог прислать
+//    изменение раньше, чем pre-existing Added;
+//  - Removed гасит запись по UID и не пишет дубль в кольцо.
+// В /nav.log при этом уходит строка на каждое событие — датасет для парсера
+// не теряет историю, даже если на экране запись уже погашена.
+void applyNote(const Pending& p) {
   AncsNote n = {};
   n.uid = p.uidKey;
   n.atMs = p.atMs;
+  n.seq = p.seq;
   n.event = p.event;
   n.category = p.category;
   n.count = p.count;
   n.flags = p.flags;
+  n.active = p.event != EVENT_REMOVED;
   n.complete = (p.got & GOT_ALL) == GOT_ALL;
   copyText(n.app, sizeof(n.app), p.app);
   copyText(n.title, sizeof(n.title), p.title);
@@ -406,11 +559,74 @@ void publish(const Pending& p) {
   copyText(n.message, sizeof(n.message), p.message);
   logNote(p);
   navLogNote(p);
+
   portENTER_CRITICAL(&stateMux);
-  notes[noteHead] = n;
-  noteHead = (noteHead + 1) % ANCS_MAX_NOTES;
-  if (noteCount < ANCS_MAX_NOTES) noteCount++;
+  AncsNote* slot = findNoteLocked(p.uidKey);
+  if (slot) {
+    // Свежие атрибуты могли не дойти (таймаут Control Point) — не затираем
+    // уже собранный текст пустыми строками. Для Removed это тоже верно: у
+    // события удаления атрибутов нет, а текст записи нужен в /nav.log.
+    const bool keep = !n.complete && slot->event != EVENT_REMOVED;
+    const uint32_t firstAt = slot->atMs;
+    if (keep) {
+      if (!n.app[0]) copyText(n.app, sizeof(n.app), slot->app);
+      if (!n.title[0]) copyText(n.title, sizeof(n.title), slot->title);
+      if (!n.subtitle[0]) copyText(n.subtitle, sizeof(n.subtitle), slot->subtitle);
+      if (!n.message[0]) copyText(n.message, sizeof(n.message), slot->message);
+      if (n.count == 0) n.count = slot->count;
+    }
+    const bool wasActive = slot->active;
+    n.atMs = firstAt;  // позиция в списке не прыгает от обновления текста
+    // Порядок тоже не должен меняться: повторный Added по тому же UID — это
+    // обновление текста на месте, а не новое уведомление в шторке.
+    n.seq = slot->seq;
+    n.complete = slot->complete || n.complete;
+    *slot = n;
+    if (wasActive && !n.active) {
+      noteActive--;
+    } else if (!wasActive && n.active) {
+      noteActive++;
+    }
+  } else if (n.active) {
+    // Кольцо заполнено до предела: сначала переиспользуем погашенный слот,
+    // чтобы череда Added→Removed по одним и тем же UID не вытесняла живые
+    // записи. Если погашенных нет — освобождаем самый старый активный.
+    AncsNote* reuse = nullptr;
+    if (noteCount == ANCS_MAX_NOTES) {
+      for (size_t k = noteCount; k > 0; k--) {
+        const size_t idx = (noteHead + ANCS_MAX_NOTES - k) % ANCS_MAX_NOTES;
+        if (!notes[idx].active) {
+          reuse = &notes[idx];
+          break;
+        }
+      }
+    }
+    if (reuse) {
+      *reuse = n;
+    } else {
+      if (noteCount == ANCS_MAX_NOTES && notes[noteHead].active) noteActive--;
+      notes[noteHead] = n;
+      noteHead = (noteHead + 1) % ANCS_MAX_NOTES;
+      if (noteCount < ANCS_MAX_NOTES) noteCount++;
+    }
+    noteActive++;
+  }
+  // Removed по UID, которого мы не знаем, сюда не попадает в кольцо: на экране
+  // его и не было, остаётся только строка NAVS в журнале (записана выше).
   noteTotal++;
+  notesVersion++;
+  portEXIT_CRITICAL(&stateMux);
+}
+
+// Новый линк: iOS заново присылает pre-existing, то есть актуальный состав
+// шторки. Старые записи гасим, чтобы на экране не оставались фантомы
+// уведомлений, закрытых в телефоне за время, пока прибор был отключён.
+void resetNotesForLink() {
+  portENTER_CRITICAL(&stateMux);
+  noteHead = 0;
+  noteCount = 0;
+  noteActive = 0;
+  notesVersion++;
   portEXIT_CRITICAL(&stateMux);
 }
 
@@ -425,29 +641,43 @@ void appendText(char* dst, size_t cap, size_t& len, const uint8_t* src, size_t n
   dst[len] = '\0';
 }
 
-void appendAttr(Pending& p, uint8_t attr, const uint8_t* data, size_t len) {
+// final=false — пришла только часть значения (блок урезан MTU, продолжение
+// будет следующим notify). Флаг GOT_* в этом случае НЕ ставится: иначе
+// applyNote() решит, что все атрибуты собраны, освободит слот, а продолжение
+// придёт «в никуда» (`NAVD ... no-slot`) и текст останется обрезанным.
+void appendAttr(Pending& p, uint8_t attr, const uint8_t* data, size_t len, bool final = true) {
   switch (attr) {
     case ATTR_APP:
       appendText(p.app, sizeof(p.app), p.appLen, data, len);
-      p.got |= GOT_APP;
+      if (final) p.got |= GOT_APP;
       break;
     case ATTR_TITLE:
       appendText(p.title, sizeof(p.title), p.titleLen, data, len);
-      p.got |= GOT_TITLE;
+      if (final) p.got |= GOT_TITLE;
       break;
     case ATTR_SUBTITLE:
       appendText(p.subtitle, sizeof(p.subtitle), p.subLen, data, len);
-      p.got |= GOT_SUB;
+      if (final) p.got |= GOT_SUB;
       break;
     case ATTR_MESSAGE:
       appendText(p.message, sizeof(p.message), p.msgLen, data, len);
-      p.got |= GOT_MSG;
+      if (final) p.got |= GOT_MSG;
       break;
     default:
       // MessageSize/Date/метки действий в слот не пишутся — для спайка важны
-      // первые четыре атрибута.
-      break;
+      // первые четыре атрибута. lastAttr в этом случае сбрасывается: хвост
+      // такого атрибута дописывать некуда, и приклеивать его к предыдущему
+      // тексту нельзя.
+      p.lastAttr = ATTR_NONE;
+      return;
   }
+  // Ставится и для final=false: именно этот атрибут будет продолжен следующей
+  // нотификацией. Раньше здесь стояло `if (final)`, и у усечённого по MTU
+  // message (attr=3) lastAttr оставался от предыдущего subtitle (attr=2) —
+  // остаток текста дописывался в subtitle. На живом iPhone 2026-12-03 это
+  // выглядело как `sub=роткому номеру 061306.` — конец сообщения в поле
+  // подзаголовка.
+  p.lastAttr = attr;
 }
 
 // ---------- Колбэки NimBLE (выполняются в задаче хоста) ----------
@@ -581,6 +811,7 @@ AncsClientCB ancsClientCB;
 // придёт заново уже в другой сессии, а старый UID только займёт место.
 void clearPending() {
   for (size_t i = 0; i < ANCS_MAX_PENDING; i++) pend[i] = Pending();
+  dsContSlot = nullptr;
 }
 
 void clearGatt() {
@@ -606,6 +837,7 @@ void teardownLink(const char* why) {
   connecting = false;
   gattSubscribed = false;
   nameRead = false;
+  lastAliveCheckMs = 0;
   peerConn = 0xFFFF;
   clearGatt();
   clearPending();
@@ -669,31 +901,67 @@ bool writeCp(const uint8_t* bytes, size_t len, const char* what, uint8_t tag) {
     const uint32_t now = millis();
     if (peerConn != 0xFFFF && (int32_t)(now - lastSecurityMs) >= 5000) {
       lastSecurityMs = now;
-      const bool sec = NimBLEDevice::startSecurity(peerConn);
-      storage_log("ANCS security=%d handle=%u (write fail)", sec ? 1 : 0,
-                  (unsigned)peerConn);
+      int rc = 0;
+      const bool sec = NimBLEDevice::startSecurity(peerConn, &rc);
+      storage_log("ANCS security=%d handle=%u rc=%d (write fail)", sec ? 1 : 0,
+                  (unsigned)peerConn, rc);
     }
   }
   cmdSent++;
   return ok;
 }
 
-// Запрашиваем четыре атрибута уведомления. Для title/subtitle/message
-// спецификация требует двухбайтовую максимальную длину после id атрибута.
+// Запрашиваем четыре атрибута уведомления ОДНОЙ командой Control Point.
+// ANCS разрешает перечислить несколько attributeID в одном
+// GetNotificationAttributes, и это важно не для красоты: каждая запись в CP
+// блокирует задачу на ~100-150 мс (видно по интервалам `ANCS CMD` в журнале).
+// На четыре отдельные записи уходило ~0.5 с на уведомление, за это время
+// кольцо Notification Source переполнялось — на живом iPhone 2026-12-03
+// `drop=50/54`: половина pre-existing не дошла до разбора вовсе.
+//
+// Повтор (retry) не просит уже полученное: appendAttr() дописывает чанки в тот
+// же буфер, и повторный ответ давал склейку
+// «com.LazadaSEA.Lazadacom.LazadaSEA.Lazada» (2026-12-03).
 void requestAttrs(Pending& p) {
-  const uint8_t attrs[] = {ATTR_APP, ATTR_TITLE, ATTR_SUBTITLE, ATTR_MESSAGE};
-  for (uint8_t a : attrs) {
-    uint8_t buf[8];
-    size_t n = 0;
-    buf[n++] = CMD_GET_NOTE_ATTRS;
-    putUid(buf + n, p);
-    n += 4;
-    buf[n++] = a;
-    if (a != ATTR_APP) {
+  // Новый цикл запросов: факт успешной записи нужен для решения о перевороте
+  // UID, накопленное значение предыдущего цикла не подходит.
+  p.wroteOk = false;
+  // Продолжение, пришедшее от предыдущего цикла, не должно попасть в новый:
+  // буферы ниже обнуляются, значит и «последний атрибут» теряет смысл.
+  p.lastAttr = ATTR_NONE;
+  p.attrLeft = 0;
+  uint8_t buf[24];
+  size_t n = 0;
+  buf[n++] = CMD_GET_NOTE_ATTRS;
+  putUid(buf + n, p);
+  n += 4;
+
+  struct Req {
+    uint8_t attr;
+    uint8_t flag;
+    char* dst;
+    size_t* len;
+  };
+  Req reqs[] = {
+      {ATTR_APP, GOT_APP, p.app, &p.appLen},
+      {ATTR_TITLE, GOT_TITLE, p.title, &p.titleLen},
+      {ATTR_SUBTITLE, GOT_SUB, p.subtitle, &p.subLen},
+      {ATTR_MESSAGE, GOT_MSG, p.message, &p.msgLen},
+  };
+  uint8_t attrCount = 0;
+  for (const Req& r : reqs) {
+    if (p.got & r.flag) continue;  // уже собрано — второй раз не просим
+    r.dst[0] = '\0';               // оборванный ответ не должен склеиться
+    *r.len = 0;
+    buf[n++] = r.attr;
+    if (r.attr != ATTR_APP) {
       buf[n++] = (uint8_t)(ANCS_ATTR_LEN & 0xFF);
       buf[n++] = (uint8_t)((ANCS_ATTR_LEN >> 8) & 0xFF);
     }
-    writeCp(buf, n, "getattr", a);
+    attrCount++;
+  }
+  if (attrCount) {
+    if (writeCp(buf, n, "getattr", attrCount)) p.wroteOk = true;
   }
   p.requested = true;
   p.requestedAt = millis();
@@ -720,6 +988,8 @@ void resetCaptures() {
   portENTER_CRITICAL(&stateMux);
   noteHead = 0;
   noteCount = 0;
+  noteActive = 0;
+  notesVersion++;
   foundCount = 0;
   ancsFound = 0;
   portEXIT_CRITICAL(&stateMux);
@@ -932,7 +1202,8 @@ bool connectTo(const char* addr, bool random, const char* why) {
     }
     cli = NimBLEDevice::createClient();
     cli->setClientCallbacks(&ancsClientCB, false);
-    cli->setConnectionParams(24, 40, 0, 200);
+    cli->setConnectionParams(ANCS_CONN_INTERVAL_MIN, ANCS_CONN_INTERVAL_MAX, ANCS_CONN_LATENCY,
+                             ANCS_CONN_SUPERVISION);
     cli->setConnectTimeout(ANCS_CONNECT_TIMEOUT_MS);
   }
   cliFromServer = false;
@@ -940,6 +1211,13 @@ bool connectTo(const char* addr, bool random, const char* why) {
   gattSubscribed = false;
   nameRead = false;
   clearGatt();
+  // Колбэки принадлежат тому, кто создал объект клиента. Объект переиспользуется
+  // между ANCS и ELM (getDisconnectedClient()), поэтому если он достался нам от
+  // ELM, его onDisconnect указывает в elm327.cpp — в журнале это выглядело как
+  // `GATT onDisconnect reason=520` вместо разбора ANCS, а `linkLost` не
+  // поднимался вовсе. Ставим свои колбэки на КАЖДОМ подключении и тем самым
+  // гарантируем, что обрыв разберёт ancs_loop(), а не чужая задача.
+  cli->setClientCallbacks(&ancsClientCB, false);
   connectStartedAt = millis();
   setStatus(Connecting);
   storage_log("ANCS connect addr=%s type=%d (%s)", addr, (int)(random ? 1 : 0), why);
@@ -962,7 +1240,20 @@ void finishConnect() {
   connected = true;
   gattSubscribed = false;
   gattRetryAt = 0;
+  linkUpAt = millis();
+  lastAliveOkMs = linkUpAt;
   peerConn = cli->getConnHandle();
+  // Параметры связи просим на КАЖДОМ линке, а не только при createClient():
+  // входящее соединение от iPhone поднимает стек со своими умолчаниями, и
+  // 2-секундный таймаут надзора был ровно причиной разрывов `reason=520`.
+  // Для линка, где мы central, это то же самое обновление параметров.
+  cli->updateConnParams(ANCS_CONN_INTERVAL_MIN, ANCS_CONN_INTERVAL_MAX, ANCS_CONN_LATENCY,
+                        ANCS_CONN_SUPERVISION);
+  // MTU: getMTU() сразу после link up возвращает 23, потому что обмен MTU ещё
+  // идёт; через секунду в журнале уже видны ответы по 245 байт. Поэтому здесь
+  // не зовём exchangeMTU() (стек делает это сам, а повторный вызов только
+  // добавляет блокировку), и не считаем 23 проблемой — значение в строке
+  // «link up» означает «на момент подписки», а не предел.
   const uint16_t mtu = cli->getMTU();
   storage_log("ANCS link up addr=%s mtu=%u via=%s", addr, (unsigned)mtu,
               cliFromServer ? "iphone" : "scan");
@@ -1039,13 +1330,31 @@ void requestSecurity(uint32_t now) {
   if (peerConn == 0xFFFF) return;
   if ((int32_t)(now - lastSecurityMs) < 5000) return;  // не спамить pairing
   lastSecurityMs = now;
-  const bool ok = NimBLEDevice::startSecurity(peerConn);
-  storage_log("ANCS security=%d handle=%u", ok ? 1 : 0, (unsigned)peerConn);
+  // Код возврата нужен: `security=0` сам по себе не говорит, почему отказ.
+  // Частые значения: 2 (BLE_HS_ENOENT — неизвестный handle), 6 (EAGAIN —
+  // процедура уже идёт), 12 (ENOTCONN — линк уже мёртв, а мы этого не знали).
+  // Именно ENOTCONN в журнале означает «залипшее» состояние: прибор считает
+  // себя подключённым, телефон — нет.
+  int rc = 0;
+  const bool ok = NimBLEDevice::startSecurity(peerConn, &rc);
+  storage_log("ANCS security=%d handle=%u rc=%d", ok ? 1 : 0, (unsigned)peerConn, rc);
 }
 
 void pumpGatt() {
   if (gattSubscribed || !cli || !connected) return;
   const uint32_t now = millis();
+  // Линк поднялся, но ANCS-характеристик нет дольше дедлайна: это не «подождать
+  // ещё», а мёртвый линк. На живом iPhone 2026-12-03 прибор минуту крутил
+  // `CHARS ns=0 cp=0 ds=0` и `security=0`, показывая PHONE ON, тогда как телефон
+  // уже считал устройство отключённым. Рвём сами и уходим на переподключение —
+  // иначе это состояние не лечится ничем, кроме перезагрузки.
+  if ((int32_t)(now - linkUpAt) > (int32_t)ANCS_GATT_DEADLINE_MS) {
+    storage_log("ANCS gatt deadline: no ANCS chars in %lu ms, dropping link",
+                (unsigned long)(now - linkUpAt));
+    teardownLink("gatt deadline");
+    setStatus(Advertising);
+    return;
+  }
   if ((int32_t)(now - gattRetryAt) < 0) return;
   gattRetryAt = now + 2000;
 
@@ -1058,6 +1367,7 @@ void pumpGatt() {
   }
   if (subscribeAll()) {
     gattSubscribed = true;
+    lastAliveOkMs = now;
     char addr[24];
     bool rnd = false;
     portENTER_CRITICAL(&stateMux);
@@ -1071,6 +1381,58 @@ void pumpGatt() {
   requestSecurity(now);
 }
 
+// «Пинг» соединения. BLE не требует трафика для поддержания линка: его держит
+// контроллер пустыми пакетами, и отдельный heartbeat по ANCS не нужен. Проблема
+// в другом — наш стек может продолжать считать линк живым после того, как iOS
+// его закрыл (пользователь видит PHONE ON на приборе и «Не подключено» в
+// телефоне). Поэтому раз в ANCS_ALIVE_CHECK_MS сверяем наше представление с
+// контроллером: есть ли соединение по этому handle и отвечает ли телефон на
+// запрос. Стоит это одного HCI-запроса, зато «залипшее» состояние видно сразу,
+// а не через supervision timeout.
+void checkLinkAlive() {
+  const uint32_t now = millis();
+  if ((int32_t)(now - lastAliveCheckMs) < (int32_t)ANCS_ALIVE_CHECK_MS) return;
+  lastAliveCheckMs = now;
+  // Проверяем только полностью рабочий линк. До подписки discovery ещё идёт, и
+  // отсутствие сервиса GAP — норма (getService() вернёт nullptr на первом такте
+  // после connect), а не признак обрыва. За это время за состоянием следит
+  // дедлайн в pumpGatt().
+  if (!cli || !connected || !gattSubscribed) return;
+
+  const uint16_t handle = cli->getConnHandle();
+  // Наш объект клиента мог разойтись с реальным состоянием стека: сверяемся с
+  // NimBLE, а не только со своим флагом.
+  if (!cli->isConnected()) {
+    storage_log("ANCS alive: client not connected, dropping link");
+    teardownLink("alive");
+    setStatus(Advertising);
+    return;
+  }
+  // Соединение есть по флагу клиента, но контроллер мог его уже не знать.
+  ble_gap_conn_desc desc = {};
+  if (ble_gap_conn_find(handle, &desc) != 0) {
+    storage_log("ANCS alive: conn handle %u unknown to stack, dropping link", (unsigned)handle);
+    teardownLink("alive");
+    setStatus(Advertising);
+    return;
+  }
+  // Флаги не заменяют запрос в эфир. ble_gap_conn_rssi() — HCI-команда
+  // контроллеру по конкретному handle: если линк мёртв, она вернёт ненулевой
+  // код, причём сразу, а не через supervision timeout. В отличие от чтения
+  // Device Name (0x2A00), она не требует шифрования и потому не может сама
+  // стать причиной ложного обрыва: отказ ATT из-за security выглядел бы как
+  // «линк мёртв», и мы рвали бы рабочий линк каждые 15 с.
+  int8_t rssi = 0;
+  const int rc = ble_gap_conn_rssi(handle, &rssi);
+  if (rc != 0) {
+    storage_log("ANCS alive: rssi query failed rc=%d, dropping link", rc);
+    teardownLink("alive rssi");
+    setStatus(Advertising);
+    return;
+  }
+  lastAliveOkMs = now;
+}
+
 void handleLinkLost() {
   linkLost = false;
   storage_log("ANCS link lost reason=%d", linkLostReason);
@@ -1078,6 +1440,7 @@ void handleLinkLost() {
   connecting = false;
   gattSubscribed = false;
   nameRead = false;
+  lastAliveCheckMs = 0;
   clearGatt();
   clearPending();
   // Ни srv->deleteClient(), ни delete cli: объект клиента сервера живёт до
@@ -1088,6 +1451,10 @@ void handleLinkLost() {
   portENTER_CRITICAL(&stateMux);
   linkedValid = false;
   portEXIT_CRITICAL(&stateMux);
+  // Новый линк начнёт с pre-existing, то есть с актуальной шторки: старое
+  // состояние гасим сразу, ещё до подписки, чтобы на экране не висели
+  // уведомления, закрытые в телефоне за время офлайна.
+  resetNotesForLink();
   lastAdvMs = 0;  // рекламу для повторного подключения поднимаем сразу
   setStatus(Advertising);
 }
@@ -1117,6 +1484,10 @@ void handlePeerUp() {
   cliFromServer = true;
   connecting = true;
   connectStartedAt = millis();
+  // Дедлайн discovery считается от подъёма линка, а не от connect(): у
+  // входящего соединения (iPhone подключился сам) никакого connect() не было, и
+  // без этого поле осталось бы от прошлой сессии.
+  linkUpAt = connectStartedAt;
   gattSubscribed = false;
   gattRetryAt = 0;
   nameRead = false;  // у каждого нового линка имя читается заново
@@ -1129,19 +1500,52 @@ void handlePeerUp() {
   storage_log("ANCS using incoming link handle=%u", (unsigned)handle);
 }
 
+// Сколько новых слотов за один вызов drainNs() запрашиваем у Control Point.
+// Каждая запись блокирует задачу на ~100-150 мс, а ответы Data Source в это
+// время копятся в своём кольце. Два запроса за такт дают drainDs() шанс
+// выгрести ответы между ними; удаления при этом обрабатываются все — они
+// ничего не пишут в Control Point.
+constexpr size_t ANCS_NS_REQ_PER_DRAIN = 2;
+
+// Есть ли свободный слот под новое уведомление. При всплеске pre-existing
+// (живой iPhone 2026-12-03 прислал 16 событий за 0.4 с) слотов может не
+// хватить на всех: тогда событие остаётся в кольце до следующего такта, а не
+// вытесняет чужой недособранный слот через allocPending().
+bool hasFreePending() {
+  for (size_t i = 0; i < ANCS_MAX_PENDING; i++) {
+    if (!pend[i].used) return true;
+  }
+  return false;
+}
+
 void drainNs() {
   uint8_t ev[8];
+  size_t requests = 0;
   for (;;) {
     portENTER_CRITICAL(&nsMux);
     if (nsRead == nsWrite) {
       portEXIT_CRITICAL(&nsMux);
       break;
     }
+    // Только заглядываем: вынимаем событие из кольца ниже, когда точно
+    // известно, что его есть куда положить.
     memcpy(ev, nsRing[nsRead], 8);
+    portEXIT_CRITICAL(&nsMux);
+
+    const uint8_t* uid4 = ev + NS_UID;
+    const uint8_t eventId = ev[NS_EVENT_ID];
+    const uint8_t eventFlags = ev[NS_EVENT_FLAGS];
+    const uint8_t category = ev[NS_CATEGORY];
+    const uint8_t categoryCount = ev[NS_COUNT];
+    // Новому уведомлению нужен свободный слот: без него allocPending() вытеснит
+    // самый старый недочитанный. Лучше подождать такт — drainDs() к тому
+    // времени опубликует готовые записи и освободит место.
+    if (eventId != EVENT_REMOVED && !findPending(uid4, nullptr) && !hasFreePending()) break;
+
+    portENTER_CRITICAL(&nsMux);
     nsRead = (nsRead + 1) % ANCS_NS_RING;
     portEXIT_CRITICAL(&nsMux);
 
-    const uint8_t* uid4 = ev + 4;
     storage_log("NAVS raw=%02X %02X %02X %02X %02X %02X %02X %02X", (unsigned)ev[0],
                 (unsigned)ev[1], (unsigned)ev[2], (unsigned)ev[3], (unsigned)ev[4], (unsigned)ev[5],
                 (unsigned)ev[6], (unsigned)ev[7]);
@@ -1150,16 +1554,31 @@ void drainNs() {
     // приложение обновляет расстояние до манёвра). UID — тот же ключ, что в
     // NAVD-строке (старший байт первым).
     storage_nav_log("NAVS uid=%lu ev=%u cat=%u cnt=%u flags=%02X",
-                    (unsigned long)uidOf(uid4), (unsigned)ev[1], (unsigned)ev[2],
-                    (unsigned)ev[3], (unsigned)ev[0]);
+                    (unsigned long)uidOf(uid4), (unsigned)eventId, (unsigned)category,
+                    (unsigned)categoryCount, (unsigned)eventFlags);
 
     int order = 0;
     Pending* p = findPending(uid4, &order);
-    if (ev[1] == EVENT_REMOVED) {
+    if (eventId == EVENT_REMOVED) {
+      // Удаление разбирается по UID: запись гасится, а не дописывается в
+      // кольцо. Транспортного слота к этому моменту обычно уже нет — он
+      // освобождается сразу после сборки атрибутов.
       if (p) {
         storage_log("NAVS removed uid=%lu", (unsigned long)p->uidKey);
-        publish(*p);
-        p->used = false;
+        p->event = EVENT_REMOVED;
+        p->flags = eventFlags;
+        applyNote(*p);
+        releasePending(*p);
+      } else {
+        Pending gone = {};
+        gone.uidKey = uidOf(uid4);
+        gone.event = EVENT_REMOVED;
+        gone.category = category;
+        gone.count = categoryCount;
+        gone.flags = eventFlags;
+        gone.atMs = millis();
+        gone.seq = ++noteSeq;
+        applyNote(gone);
       }
       continue;
     }
@@ -1169,15 +1588,39 @@ void drainNs() {
       memcpy(p->uidRaw, uid4, 4);
       p->uidKey = uidOf(uid4);
       p->atMs = millis();
+      p->seq = ++noteSeq;
     }
-    p->event = ev[1];
-    p->category = ev[2];
-    p->count = ev[3];
-    p->flags = ev[0];
-    if (!p->requested) requestAttrs(*p);
+    p->event = eventId;
+    p->category = category;
+    p->count = categoryCount;
+    p->flags = eventFlags;
+    // Атрибуты запрашиваем один раз на слот: повторный Added по тому же UID
+    // (так iOS обновляет подсказку) не должен заново дёргать Control Point.
+    // Если лимит запросов на такт исчерпан, слот остаётся с requested=false —
+    // его досылает requestMissingAttrs(), поэтому continue здесь безопасен.
+    if (!p->requested && requests < ANCS_NS_REQ_PER_DRAIN) {
+      requestAttrs(*p);
+      requests++;
+    }
   }
 }
 
+// Data Source присылает не «один атрибут на нотификацию», а поток блоков
+//
+//   [attrID][len16 LE][данные ровно len байт]
+//
+// и в одном notify их обычно несколько: на всё уведомление приходит один
+// ответ, где подряд лежат app, title, subtitle и message. Живой iPhone
+// 2026-12-03, uid=0: `real=90` = app(21) + заголовок(3)+title(38) +
+// заголовок(3)+sub(0) + заголовок(3)+msg(22). Старый разбор брал attrID из
+// байта [5] и сваливал в этот буфер весь payload — в дампе было
+// `app=com.apple.mobilephone\x01&`, а title/sub/message оставались пустыми
+// (на экране только имя приложения и тема). Поэтому здесь цикл по блокам.
+//
+// Продолжение длинного значения приходит отдельной нотификацией БЕЗ заголовка
+// и без номера атрибута: его нужно дописать в буфер того атрибута, который
+// собирался последним. Раньше такие байты читались как новый заголовок —
+// отсюда `NAVD uid=3514880190 attr=209 len=53378 no-slot` в журнале.
 void drainDs() {
   DsChunk c;
   for (;;) {
@@ -1190,30 +1633,153 @@ void drainDs() {
     dsRead = (dsRead + 1) % ANCS_DS_RING;
     portEXIT_CRITICAL(&dsMux);
 
-    if (c.len < 8) {
+    // Data Source: [0] commandID, [1..4] UID, дальше — блоки атрибутов.
+    constexpr size_t DS_HDR = 5;
+    if (c.len < 2) {
       storage_log("ANCS DS short len=%u", (unsigned)c.len);
       continue;
     }
-    const uint16_t declared = (uint16_t)c.data[6] | ((uint16_t)c.data[7] << 8);
+
+    // Продолжение длинного значения iOS присылает отдельным notify БЕЗ UID:
+    // в нём лишь commandID и данные (ни UID, ни attrID). В старом журнале
+    // байты 1..4 такого пакета читались как UID и превращались в
+    // `uid=3514880190 attr=209 len=53378 no-slot` — это были буквы 'ро',
+    // 'http', '06. '.
+    //
+    // Порядок разбора: сначала точное совпадение UID со слотом, который НЕ
+    // ждёт продолжения (это обычный ответ). Так реальный ответ не может быть
+    // съеден ожидающим слотом. Только если UID ни с чем не совпал — считаем
+    // пакет продолжением.
+    Pending* p = nullptr;
     int order = 0;
-    Pending* p = findPending(c.data + 1, &order);
+    if (c.len >= DS_HDR) {
+      Pending* hit = findPending(c.data + 1, &order);
+      if (hit && hit->attrLeft == 0) p = hit;
+    }
+    Pending* cont = nullptr;
     if (!p) {
-      storage_log("NAVD uid=%lu attr=%u len=%u no-slot", (unsigned long)uidOf(c.data + 1),
-                  (unsigned)c.data[5], (unsigned)declared);
+      cont = dsContSlot;
+      if (!cont || !cont->used || cont->attrLeft == 0) {
+        cont = nullptr;
+        for (size_t i = 0; i < ANCS_MAX_PENDING; i++) {
+          if (pend[i].used && pend[i].attrLeft > 0) {
+            cont = &pend[i];
+            break;
+          }
+        }
+      }
+    }
+    if (cont) {
+      // Продолжение — это ЧИСТЫЕ данные: ни commandID, ни UID, ни attrID.
+      // Проверено арифметикой по журналу: остаток 45 байт приходил пакетом
+      // ровно в 45 байт, а `c.len - 1` съедал первый из них — в тексте
+      // пропадала буква (`по к<0xbe>роткому` → `по кроткому`), а недобор
+      // `left=1` не закрывался никогда.
+      const size_t take = c.len;
+      const size_t used = take < cont->attrLeft ? take : cont->attrLeft;
+      cont->attrLeft -= (uint16_t)used;
+      // Хвост 1–3 байта не придёт никогда (граница UTF-8): считаем значение
+      // завершённым, иначе слот уходит в retry и публикуется как partial.
+      if (cont->attrLeft <= ANCS_ATTR_TAIL_SLACK && cont->attrLeft > 0) cont->attrLeft = 0;
+      if (cont->lastAttr != ATTR_NONE) {
+        appendAttr(*cont, cont->lastAttr, c.data, used, cont->attrLeft == 0);
+      }
+      storage_log("NAVD cont uid=%lu n=%u left=%u", (unsigned long)cont->uidKey, (unsigned)used,
+                  (unsigned)cont->attrLeft);
+      if ((cont->got & GOT_ALL) == GOT_ALL) {
+        applyNote(*cont);
+        releasePending(*cont);
+      }
       continue;
     }
+
+    if (!p) {
+      storage_log("ANCS DS skip len=%u (no slot)", (unsigned)c.len);
+      continue;
+    }
+
+    // Порядок байт UID выясняется по первому же совпадению со слотом, и это
+    // надёжный признак: такой слот завели по байтам из Notification Source.
+    // Таймаут без единой успешной записи в Control Point о порядке ничего не
+    // говорит — переворот по нему давал ложный `order=reversed` и публикацию
+    // пустых заметок (живой iPhone 2026-12-03), см. checkPendingTimeouts().
     if (!uidOrderKnown) {
       uidOrderKnown = true;
       uidFlip = order == 1;
       storage_log("ANCS UID order=%s", order == 1 ? "reversed" : "as-sent");
     }
-    storage_log("NAVD uid=%lu attr=%u len=%u real=%u", (unsigned long)p->uidKey,
-                (unsigned)c.data[5], (unsigned)declared, (unsigned)(c.len - 8));
-    appendAttr(*p, c.data[5], c.data + 8, c.len - 8);
-    if ((p->got & GOT_ALL) == GOT_ALL) {
-      publish(*p);
-      p->used = false;
+
+    size_t pos = DS_HDR;
+    // Хвост предыдущего notify, если он оборвался на середине значения.
+    if (p->attrLeft > 0) {
+      size_t take = c.len - pos;
+      if (take > p->attrLeft) take = p->attrLeft;
+      p->attrLeft -= (uint16_t)take;
+      if (p->attrLeft <= ANCS_ATTR_TAIL_SLACK && p->attrLeft > 0) p->attrLeft = 0;
+      if (p->lastAttr != ATTR_NONE) {
+        appendAttr(*p, p->lastAttr, c.data + pos, take, p->attrLeft == 0);
+      }
+      pos += take;
+      storage_log("NAVD cont uid=%lu n=%u left=%u", (unsigned long)p->uidKey, (unsigned)take,
+                  (unsigned)p->attrLeft);
     }
+    while (pos < c.len) {
+      // Меньше трёх байт — заголовок блока не помещается, это хвост значения.
+      if (pos + 3 > c.len) {
+        if (p->lastAttr != ATTR_NONE) {
+          appendAttr(*p, p->lastAttr, c.data + pos, c.len - pos, false);
+        }
+        break;
+      }
+      const uint8_t attrId = c.data[pos];
+      const uint16_t declared = (uint16_t)c.data[pos + 1] | ((uint16_t)c.data[pos + 2] << 8);
+      pos += 3;
+      // Защита от мусорного заголовка: больше запрошенного вернуться не может.
+      if (declared > ANCS_ATTR_LEN + 64) {
+        storage_log("ANCS DS badlen uid=%lu attr=%u len=%u", (unsigned long)p->uidKey,
+                    (unsigned)attrId, (unsigned)declared);
+        break;
+      }
+      // Блок может быть урезан MTU: берём сколько есть, остальное придёт
+      // отдельной нотификацией-продолжением без UID.
+      size_t avail = declared;
+      bool truncated = false;
+      if (pos + avail > c.len) {
+        avail = c.len - pos;
+        truncated = true;
+      }
+      storage_log("NAVD uid=%lu attr=%u len=%u real=%u", (unsigned long)p->uidKey,
+                  (unsigned)attrId, (unsigned)declared, (unsigned)avail);
+      // Остаток в 1–3 байта не придёт: iOS объявляет длину запроса, но текст
+      // обрезает по границе UTF-8 (см. ANCS_ATTR_TAIL_SLACK). Такие байты уже
+      // не значимы, а ожидание их держало запись в partial.
+      if (truncated && declared - avail <= ANCS_ATTR_TAIL_SLACK) truncated = false;
+      appendAttr(*p, attrId, c.data + pos, avail, !truncated);
+      pos += avail;
+      p->attrLeft = truncated ? (uint16_t)(declared - avail) : 0;
+      if (truncated) {
+        // Продолжение придёт без UID: запоминаем, кому оно адресовано.
+        dsContSlot = p;
+        break;
+      }
+    }
+    if ((p->got & GOT_ALL) == GOT_ALL) {
+      applyNote(*p);
+      releasePending(*p);
+    }
+  }
+}
+
+// Досылает запросы для слотов, которые drainNs() не успел обработать из-за
+// лимита ANCS_NS_REQ_PER_DRAIN. Без этого событие вынуто из кольца, но
+// атрибуты у него никто не запросил — заметка теряется насовсем.
+void requestMissingAttrs() {
+  size_t sent = 0;
+  for (size_t i = 0; i < ANCS_MAX_PENDING && sent < ANCS_NS_REQ_PER_DRAIN; i++) {
+    Pending& p = pend[i];
+    if (!p.used || p.requested) continue;
+    requestAttrs(p);
+    sent++;
   }
 }
 
@@ -1227,11 +1793,29 @@ void checkPendingTimeouts() {
     if (!p.used || !p.requested) continue;
     if ((int32_t)(now - p.requestedAt) < (int32_t)ANCS_ATTR_TIMEOUT_MS) continue;
     if ((p.got & GOT_ALL) == GOT_ALL) {
-      publish(p);
-      p.used = false;
+      applyNote(p);
+      releasePending(p);
       continue;
     }
-    if (!uidOrderKnown && !uidFlip && p.attempts == 1) {
+    // Значение ещё дособирается по частям (attrLeft > 0): таймаут тут не
+    // означает потерю, продолжение просто идёт следующим notify. Ждём его
+    // один лишний интервал, но не бесконечно: слот с потерянным продолжением
+    // иначе держал бы место в пуле и блокировал всплеск pre-existing.
+    if (p.attrLeft > 0 && p.attrWaits == 0) {
+      p.attrWaits = 1;
+      p.requestedAt = now;
+      continue;
+    }
+    if (p.attrLeft > 0) {
+      storage_log("ANCS ATTR partial uid=%lu left=%u", (unsigned long)p.uidKey,
+                  (unsigned)p.attrLeft);
+      p.attrLeft = 0;
+    }
+    // Переворот порядка байт UID — только если Control Point принял запись.
+    // Если все записи упали (окно спаривания, `write fail`), таймаут говорит
+    // о security, а не о порядке: перевернув UID здесь, прибор навсегда уходил
+    // в ложный `order=reversed` и публиковал пустые заметки (2026-12-03).
+    if (!uidOrderKnown && !uidFlip && p.attempts == 1 && p.wroteOk) {
       uidFlip = true;
       p.requested = false;
       storage_log("ANCS UID order flipped (try reversed bytes)");
@@ -1252,8 +1836,8 @@ void checkPendingTimeouts() {
     }
     storage_log("ANCS ATTR timeout uid=%lu got=%02X attempts=%u", (unsigned long)p.uidKey,
                 (unsigned)p.got, (unsigned)p.attempts);
-    publish(p);
-    p.used = false;
+    applyNote(p);
+    releasePending(p);
   }
 }
 
@@ -1291,29 +1875,70 @@ void printInfo() {
   }
 }
 
+// Пересобрать индекс активных записей по порядку прихода событий.
+// Вызывается под stateMux. Сортировка вставками: активных записей не больше
+// 99, а изменения приходят пачками, так что O(n²) на 99 элементах дешевле
+// отдельного qsort с компаратором.
+void rebuildOrderLocked() {
+  if (noteOrderVersion == notesVersion) return;
+  noteOrderVersion = notesVersion;
+  size_t n = 0;
+  for (size_t k = 0; k < noteCount; k++) {
+    const size_t idx = (noteHead + ANCS_MAX_NOTES - noteCount + k) % ANCS_MAX_NOTES;
+    if (!notes[idx].active) continue;
+    const uint32_t seq = notes[idx].seq;
+    size_t j = n;
+    while (j > 0 && notes[noteOrder[j - 1]].seq > seq) {
+      noteOrder[j] = noteOrder[j - 1];
+      j--;
+    }
+    noteOrder[j] = idx;
+    n++;
+  }
+  // noteActive мог разойтись с индексом только при ошибке в учёте погашенных;
+  // приравниваем, чтобы выдача не читала мусор за концом массива.
+  noteActive = n;
+}
+
 // Выгрузка собирается в локальную копию по одному уведомлению: Serial.printf
 // через USB CDC блокируется на сотни миллисекунд, и держать под мьютексом
 // прерывания столько нельзя.
 void printNotes() {
   size_t total = 0;
-  size_t head = 0;
+  size_t active = 0;
   portENTER_CRITICAL(&stateMux);
   total = noteCount;
-  head = noteHead;
+  active = noteActive;
   portEXIT_CRITICAL(&stateMux);
-  Serial.printf("ANCS notes: %u\r\n", (unsigned)total);
-  for (size_t i = 0; i < total; i++) {
+  // В кольце лежат все разобранные записи, а на экране — только активные:
+  // погашенные печатаются отдельной строкой-счётчиком, чтобы дамп объяснял
+  // разницу.
+  Serial.printf("ANCS notes: %u (%u active)\r\n", (unsigned)total, (unsigned)active);
+  // Порядок печати — как на экране: по номеру прихода события. Кольцо хранит
+  // записи в порядке готовности атрибутов, и дамп в этом порядке не совпадал
+  // с тем, что видит пользователь (живой iPhone 2026-12-03).
+  //
+  // Копия — одна запись за шаг и под критической секцией: AncsNote весит
+  // ~600 байт, и массив из 99 штук (60 КБ) не влез бы в стек ancsTask (6 КБ).
+  const size_t ordered = [&] {
+    portENTER_CRITICAL(&stateMux);
+    rebuildOrderLocked();
+    const size_t n = noteActive;
+    portEXIT_CRITICAL(&stateMux);
+    return n;
+  }();
+  for (size_t i = 0; i < ordered; i++) {
     AncsNote n = {};
     portENTER_CRITICAL(&stateMux);
-    const size_t idx = (head - total + i + ANCS_MAX_NOTES * 2) % ANCS_MAX_NOTES;
-    memcpy(&n, &notes[idx], sizeof(AncsNote));
+    if (i < noteActive) memcpy(&n, &notes[noteOrder[i]], sizeof(AncsNote));
     portEXIT_CRITICAL(&stateMux);
-    Serial.printf("  uid=%lu ev=%u cat=%u cnt=%u flags=%02X %s\r\n", (unsigned long)n.uid,
+    Serial.printf("  uid=%lu ev=%u cat=%u cnt=%u flags=%02X %s%s\r\n", (unsigned long)n.uid,
                   (unsigned)n.event, (unsigned)n.category, (unsigned)n.count, (unsigned)n.flags,
-                  n.complete ? "" : "(partial)");
+                  n.complete ? "" : "(partial) ", n.active ? "" : "(closed)");
     Serial.printf("    app=%s\r\n    title=%s\r\n    sub=%s\r\n    msg=%s\r\n", n.app, n.title,
                   n.subtitle, n.message);
   }
+  if (total > active) Serial.printf("  + %u closed (not on screen)\r\n", (unsigned)(total - active));
 }
 
 // Итоги скана пишутся в журнал из ancs_loop(): колбэк хост-задачи не имеет права
@@ -1390,7 +2015,7 @@ void ancs_loop_once() {
   }
 
   // Симуляция уведомления (нужно для проверки экрана Nav и /nav.log без
-  // телефона, этап P3). Идёт тем же конвейером, что и живой ANCS: publish()
+  // телефона, этап P3). Идёт тем же конвейером, что и живой ANCS: applyNote()
   // пишет /elm.log, /nav.log и буфер экрана Nav, поэтому симуляция проверяет
   // всё сразу. Работает при включённом режиме — как живой путь.
   if (simNoteReq) {
@@ -1398,19 +2023,22 @@ void ancs_loop_once() {
     Pending p = {};
     p.used = true;
     p.atMs = millis();
-    p.uidKey = simNoteSeq++;
-    p.event = 0;    // added
+    portENTER_CRITICAL(&stateMux);
+    // simNote.uid != 0 — повторное событие по известному UID (так проверяются
+    // update и remove); иначе новый UID, как у живого Added.
+    p.uidKey = simNote.uid ? simNote.uid : simNoteSeq++;
+    p.seq = ++noteSeq;
+    p.event = simNote.event;
     p.category = 0; // Other
     p.got = GOT_ALL;
-    portENTER_CRITICAL(&stateMux);
     copyText(p.app, sizeof(p.app), simNote.app);
     copyText(p.title, sizeof(p.title), simNote.title);
     copyText(p.subtitle, sizeof(p.subtitle), simNote.subtitle);
     copyText(p.message, sizeof(p.message), simNote.message);
     portEXIT_CRITICAL(&stateMux);
     storage_nav_log("NAVS uid=%lu ev=%u cat=%u cnt=%u flags=%02X sim=1",
-                    (unsigned long)p.uidKey, 0u, 0u, 0u, 0u);
-    publish(p);
+                    (unsigned long)p.uidKey, (unsigned)p.event, 0u, 0u, 0u);
+    applyNote(p);
   }
 
   if (!enabled) return;
@@ -1481,6 +2109,11 @@ void ancs_loop_once() {
   if (reqDisconnect) {
     reqDisconnect = false;
     teardownLink("user request");
+    // Отключение пользователем — это и есть «при следующем подключении iOS
+    // пришлёт актуальную шторку»: старое состояние на экране гасим, иначе оно
+    // висело бы до следующего обрыва, которого может не быть (Disconnect сам
+    // линк уже закрыл, handleLinkLost() для него не сработает).
+    resetNotesForLink();
     setStatus(Advertising);
   }
 
@@ -1516,11 +2149,15 @@ void ancs_loop_once() {
   }
 
   if (connected) {
+    checkLinkAlive();
     readPeerName();
     pumpGatt();
     if (gattSubscribed) {
       drainNs();
       drainDs();
+      // Сначала разбираем ответы (drainDs выше), потом досылаем запросы по
+      // событиям, которые drainNs() не успел обработать из-за лимита.
+      requestMissingAttrs();
       checkPendingTimeouts();
     }
   }
@@ -1531,6 +2168,20 @@ void ancs_loop_once() {
                 (int)status, (unsigned long)nsTotal, (unsigned long)dsTotal,
                 (unsigned long)nsDropped, (unsigned long)dsDropped, (unsigned long)cmdSent,
                 (unsigned long)noteTotal, uidFlip ? "reversed" : "as-sent");
+    // Фактические параметры линка, а не запрошенные. После жалобы «связь рвётся
+    // через пару минут» (2026-12-03) без этой строки нельзя было отличить
+    // «insecurity не дал обновить параметры» от «обновил, но телефон вернул
+    // свои»: reason=520 означает именно истёкший supervision timeout, и важно
+    // видеть, какой он в эфире на самом деле.
+    if (connected && cli) {
+      ble_gap_conn_desc d = {};
+      if (ble_gap_conn_find(cli->getConnHandle(), &d) == 0) {
+        storage_log("ANCSLINK itvl=%u lat=%u sup=%u enc=%d bonded=%d mtu=%u", (unsigned)d.conn_itvl,
+                    (unsigned)d.conn_latency, (unsigned)d.supervision_timeout,
+                    (int)d.sec_state.encrypted, (int)d.sec_state.bonded,
+                    (unsigned)cli->getMTU());
+      }
+    }
   }
 }
 
@@ -1610,10 +2261,14 @@ bool ancs_get_connected(AncsPhoneInfo& out) {
 size_t ancs_get_notes(AncsNote* out, size_t max) {
   if (!out || max == 0) return 0;
   portENTER_CRITICAL(&stateMux);
-  size_t n = noteCount < max ? noteCount : max;
-  for (size_t i = 0; i < n; i++) {
-    const size_t idx = (noteHead - n + i + ANCS_MAX_NOTES * 2) % ANCS_MAX_NOTES;
-    memcpy(&out[i], &notes[idx], sizeof(AncsNote));
+  // Порядок: от старых к новым по номеру прихода события (seq), а не по
+  // порядку публикации в кольце. Погашенные записи не отдаются.
+  rebuildOrderLocked();
+  const size_t total = noteActive;
+  const size_t first = total > max ? total - max : 0;
+  size_t n = 0;
+  for (size_t k = first; k < total && n < max; k++) {
+    memcpy(&out[n++], &notes[noteOrder[k]], sizeof(AncsNote));
   }
   portEXIT_CRITICAL(&stateMux);
   return n;
@@ -1621,16 +2276,18 @@ size_t ancs_get_notes(AncsNote* out, size_t max) {
 
 // Одно сообщение по позиции от конца: 0 — самое свежее. Нужна потому, что
 // буфер вырос до 99 записей и целиком в стек UI-задачи уже не помещается.
+// Позиция считается только по активным записям, чтобы экран не «проваливался»
+// в удалённые уведомления.
 bool ancs_get_note(AncsNote& out, size_t posFromEnd) {
   portENTER_CRITICAL(&stateMux);
-  if (posFromEnd >= noteCount) {
-    portEXIT_CRITICAL(&stateMux);
-    return false;
+  rebuildOrderLocked();
+  bool foundNote = false;
+  if (posFromEnd < noteActive) {
+    memcpy(&out, &notes[noteOrder[noteActive - 1 - posFromEnd]], sizeof(AncsNote));
+    foundNote = true;
   }
-  const size_t idx = (noteHead + ANCS_MAX_NOTES - 1 - posFromEnd) % ANCS_MAX_NOTES;
-  memcpy(&out, &notes[idx], sizeof(AncsNote));
   portEXIT_CRITICAL(&stateMux);
-  return true;
+  return foundNote;
 }
 
 // Симуляция одного уведомления без телефона: 'nav note app=... title=... msg=...'
@@ -1640,11 +2297,20 @@ bool ancs_get_note(AncsNote& out, size_t posFromEnd) {
 // записанными. Очередь однолитровая: пока ancs_loop() не разобрал предыдущее,
 // новое отвергается.
 bool ancs_sim_note(const char* app, const char* title, const char* msg) {
+  return ancs_sim_event(0, 0, app, title, msg);
+}
+
+// Событие по известному UID: ev 1 — modified (текст обновился на месте),
+// ev 2 — removed (уведомление убрали из шторки). uid 0 с ev 0 — новый note.
+bool ancs_sim_event(uint32_t uid, uint8_t ev, const char* app, const char* title,
+                    const char* msg) {
   portENTER_CRITICAL(&stateMux);
   if (simNoteReq) {
     portEXIT_CRITICAL(&stateMux);
     return false;  // предыдущее ещё не разобрано
   }
+  simNote.uid = uid;
+  simNote.event = ev;
   copyText(simNote.app, sizeof(simNote.app), app ? app : "");
   copyText(simNote.title, sizeof(simNote.title), title ? title : "");
   copyText(simNote.message, sizeof(simNote.message), msg ? msg : "");
@@ -1652,6 +2318,22 @@ bool ancs_sim_note(const char* app, const char* title, const char* msg) {
   simNoteReq = true;
   portEXIT_CRITICAL(&stateMux);
   return true;
+}
+
+// Позиция записи в списке активных по UID. Обход кольца под критической
+// секцией: экран Nav зовёт это один раз на кадр, а не копирует 99 записей.
+bool ancs_note_pos(uint32_t uid, size_t& posFromEnd) {
+  bool found = false;
+  portENTER_CRITICAL(&stateMux);
+  rebuildOrderLocked();
+  for (size_t k = 0; k < noteActive; k++) {
+    if (notes[noteOrder[k]].uid != uid) continue;
+    posFromEnd = noteActive - 1 - k;  // 0 — самое свежее
+    found = true;
+    break;
+  }
+  portEXIT_CRITICAL(&stateMux);
+  return found;
 }
 
 size_t ancs_found_count() {
@@ -1663,9 +2345,16 @@ size_t ancs_found_count() {
 
 size_t ancs_note_count() {
   portENTER_CRITICAL(&stateMux);
-  const size_t n = noteCount;
+  const size_t n = noteActive;
   portEXIT_CRITICAL(&stateMux);
   return n;
+}
+
+uint32_t ancs_notes_version() {
+  portENTER_CRITICAL(&stateMux);
+  const uint32_t v = notesVersion;
+  portEXIT_CRITICAL(&stateMux);
+  return v;
 }
 
 // 'nav <команда>' из потока USB Serial. Разбирается в UI-задаче, поэтому только
@@ -1679,7 +2368,8 @@ bool ancs_handle_line(const char* line) {
 
   if (*arg == '\0' || strcmp(arg, "help") == 0) {
     Serial.println("nav on|off | adv | scan | phone | connect <MAC> [r] | info | dump | dismiss | "
-                   "note app=<s> title=<s> msg=<s> | notelog [all] | noteclear | auto <0|1>");
+                   "note [uid=<n> ev=<0|1|2>] app=<s> title=<s> msg=<s> | notelog [all] | "
+                   "noteclear | auto <0|1>");
     return true;
   }
   if (strcmp(arg, "on") == 0) {
@@ -1758,13 +2448,17 @@ bool ancs_handle_line(const char* line) {
     return true;
   }
   // Симуляция уведомления без телефона: проверка экрана Nav и /nav.log.
-  // Формат: nav note app=<str> title=<str> msg=<str>, значения в двойных
-  // кавычках допускают пробелы: nav note app="Yandex Maps" msg="Через 200 м ...".
+  // Формат: nav note [uid=<n> ev=<0|1|2>] app=<str> title=<str> msg=<str>.
+  // Без uid — новое уведомление (Added, свой UID); с uid — событие по
+  // известному: ev=1 обновляет текст на месте, ev=2 убирает из шторки.
+  // Проверяет, что экран ведёт себя как кэш активных уведомлений, а не журнал.
   if (strncmp(arg, "note", 4) == 0 && (arg[4] == '\0' || arg[4] == ' ' || arg[4] == '\t')) {
     const char* p = arg + 4;
     char app[64] = "";
     char title[128] = "";
     char msg[256] = "";
+    uint32_t uid = 0;
+    uint8_t ev = 0;
     bool ok = true;
     while (*p) {
       while (*p == ' ' || *p == '\t') p++;
@@ -1798,16 +2492,20 @@ bool ancs_handle_line(const char* line) {
         snprintf(title, sizeof(title), "%s", val);
       } else if (klen == 3 && strncmp(key, "msg", 3) == 0) {
         snprintf(msg, sizeof(msg), "%s", val);
+      } else if (klen == 3 && strncmp(key, "uid", 3) == 0) {
+        uid = (uint32_t)strtoul(val, nullptr, 10);
+      } else if (klen == 2 && strncmp(key, "ev", 2) == 0) {
+        ev = (uint8_t)strtoul(val, nullptr, 10);
       } else {
         ok = false;
         break;
       }
     }
     if (!ok || (!app[0] && !title[0] && !msg[0])) {
-      Serial.println("usage: nav note app=<str> title=<str> msg=<str>  (values may be \"quoted\")");
+      Serial.println("usage: nav note [uid=<n> ev=<0|1|2>] app=<str> title=<str> msg=<str>");
       return true;
     }
-    if (!ancs_sim_note(app, title, msg)) {
+    if (!ancs_sim_event(uid, ev, app, title, msg)) {
       Serial.println("ANCS: previous note not consumed yet");
     } else {
       Serial.println("ANCS: note queued");
