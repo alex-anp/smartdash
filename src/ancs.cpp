@@ -40,6 +40,7 @@
 #include "storage.h"
 
 #include <NimBLEDevice.h>
+#include <esp_heap_caps.h>
 
 namespace {
 
@@ -127,7 +128,7 @@ constexpr uint32_t ANCS_ALIVE_CHECK_MS = 15000;
 // «NAVD no-slot» и потерянные тексты. 2026-12-03: живой iPhone прислал за один
 // линк 16 событий, 8 слотов снова дали 51 строку `no-slot` — потерялась ровно
 // первая половина pre-existing (те, чьи ответы пришли позже вытеснения).
-// Слотов теперь 16, как событий в кольце: +8 × ~600 байт статической RAM.
+// Слотов теперь 16, как событий в кольце: +8 × ~470 байт (выделяются в PSRAM).
 constexpr size_t ANCS_MAX_PENDING = 16;
 constexpr size_t ANCS_MAX_NOTES = 99;
 // 128, а не 16: при подключении iOS вываливает всю шторку одним залпом
@@ -156,16 +157,22 @@ volatile bool enableReq = false;
 volatile AncsStatus status = AncsStatus::Off;
 volatile bool autoConn = true;  // найденный телефон с ANCS подключаем сразу
 
-volatile bool reqAdvertise = false;
-volatile bool reqScan = false;
-volatile bool reqConnect = false;
-volatile bool reqSaved = false;
-volatile bool reqDisconnect = false;
-volatile bool reqDismiss = false;
-volatile bool reqInfo = false;
-volatile bool reqDump = false;
-volatile bool scanRunning = false;
-volatile bool scanDone = false;
+// Просьбы из UI-задачи и USB Serial к ancs_loop(). Каждая — «сделай один раз,
+// когда освободится радио»; ancs_loop() снимает флаг сам. Отдельная структура,
+// чтобы весь набор флагов межзадачного интерфейса был в одном месте.
+struct AncsRequests {
+  volatile bool advertise = false;
+  volatile bool scan = false;
+  volatile bool connect = false;
+  volatile bool saved = false;
+  volatile bool disconnect = false;
+  volatile bool dismiss = false;
+  volatile bool info = false;
+  volatile bool dump = false;
+  volatile bool scanRunning = false;
+  volatile bool scanDone = false;
+};
+AncsRequests req;
 
 // Симуляция уведомления: UI кладёт тексты, ancs_loop() публикует его тем же
 // путём, что и живое (applyNote() с записью в /nav.log).
@@ -227,7 +234,13 @@ AncsPhoneInfo linked = {};
 bool linkedValid = false;
 // Кольцо записей шторки: запись живёт до вытеснения новой. Активные и
 // погашенные лежат вместе, наружу отдаются только активные (см. AncsNote).
-AncsNote notes[ANCS_MAX_NOTES];
+//
+// Массив лежит в PSRAM (см. ancs_init()): 99 записей по ~470 байт — это
+// половина всей статической DRAM приложения, а обращений к нему мало (одна
+// запись на публикацию, одна на кадр экрана Nav) и они короткие, так что
+// скорость PSRAM здесь не важна. Указатель, а не массив: внутренняя DRAM
+// остаётся под кучи задач и WiFi/lwIP.
+AncsNote* notes = nullptr;
 size_t noteHead = 0;     // следующая позиция записи
 size_t noteCount = 0;    // сколько слотов занято (включая погашенные)
 size_t noteActive = 0;   // сколько из них висит в шторке
@@ -252,12 +265,18 @@ uint32_t noteTotal = 0;
 uint32_t noteSeq = 0;
 uint32_t simNoteSeq = 1;  // UID для симулированных уведомлений
 uint8_t cmdLogged = 0;
-uint32_t lastStatMs = 0;
-uint32_t lastScanMs = 0;
-uint32_t lastAdvMs = 0;
-uint32_t lastServerTryMs = 0;
-uint32_t lastSecurityMs = 0;
-uint32_t lastAliveCheckMs = 0;
+// Таймстемпы пауз между повторными попытками. Все принадлежат ancs_loop() и
+// сбрасываются в 0, когда действие нужно выполнить немедленно; сгруппированы,
+// чтобы не искать по файлу, какие из них меняет ручная команда, а какие — таймер.
+struct AncsTimers {
+  uint32_t stat = 0;
+  uint32_t scan = 0;
+  uint32_t adv = 0;
+  uint32_t serverTry = 0;
+  uint32_t security = 0;
+  uint32_t aliveCheck = 0;
+};
+AncsTimers timer;
 bool radioWaitLogged = false;
 
 // Порядок байт UID. Спецификация ANCS говорит little-endian, референс читает
@@ -361,7 +380,14 @@ void resetPending(Pending& p) {
   p.lastAttr = ATTR_NONE;
 }
 
-Pending pend[ANCS_MAX_PENDING];
+// Слоты сборки атрибутов. Тоже в PSRAM и по той же причине: 16 слотов по
+// ~470 байт. Слот читается и пишется короткими фрагментами (appendText,
+// copyText), а не потоком, поэтому задержка PSRAM не влияет на приём notify.
+Pending* pend = nullptr;
+
+// Есть ли память под кольца. Проверяется в ancs_init() и перед включением
+// режима: без PSRAM-массивов конвейер уведомлений работать не может.
+bool ancs_available() { return notes != nullptr && pend != nullptr; }
 
 // Слот, который прямо сейчас ждёт продолжения значения (attrLeft > 0). Data
 // Source присылает продолжение без UID, и привязать его можно только к
@@ -589,7 +615,6 @@ void applyNote(const Pending& p) {
   n.complete = (p.got & GOT_ALL) == GOT_ALL;
   copyText(n.app, sizeof(n.app), p.app);
   copyText(n.title, sizeof(n.title), p.title);
-  copyText(n.subtitle, sizeof(n.subtitle), p.subtitle);
   copyText(n.message, sizeof(n.message), p.message);
   logNote(p);
   navLogNote(p);
@@ -605,7 +630,6 @@ void applyNote(const Pending& p) {
     if (keep) {
       if (!n.app[0]) copyText(n.app, sizeof(n.app), slot->app);
       if (!n.title[0]) copyText(n.title, sizeof(n.title), slot->title);
-      if (!n.subtitle[0]) copyText(n.subtitle, sizeof(n.subtitle), slot->subtitle);
       if (!n.message[0]) copyText(n.message, sizeof(n.message), slot->message);
       if (n.count == 0) n.count = slot->count;
     }
@@ -814,12 +838,12 @@ class AncsScanCB : public NimBLEScanCallbacks {
     targetRandom = d->getAddress().getType() == BLE_ADDR_RANDOM;
     unlockState();
     NimBLEDevice::getScan()->stop();
-    reqConnect = true;
+    req.connect = true;
   }
 
   void onScanEnd(const NimBLEScanResults&, int) override {
-    scanRunning = false;
-    scanDone = true;
+    req.scanRunning = false;
+    req.scanDone = true;
   }
 };
 AncsScanCB ancsScanCB;
@@ -871,7 +895,7 @@ void teardownLink(const char* why) {
   connecting = false;
   gattSubscribed = false;
   nameRead = false;
-  lastAliveCheckMs = 0;
+  timer.aliveCheck = 0;
   peerConn = 0xFFFF;
   clearGatt();
   clearPending();
@@ -933,8 +957,8 @@ bool writeCp(const uint8_t* bytes, size_t len, const char* what, uint8_t tag) {
     // «вечно write fail» (видно на живом iPhone 2026-12-02: NAVS идут, а
     // ответы NAVD приходят только на ранее запрошенные атрибуты чужих UID).
     const uint32_t now = millis();
-    if (peerConn != 0xFFFF && (int32_t)(now - lastSecurityMs) >= 5000) {
-      lastSecurityMs = now;
+    if (peerConn != 0xFFFF && (int32_t)(now - timer.security) >= 5000) {
+      timer.security = now;
       int rc = 0;
       const bool sec = NimBLEDevice::startSecurity(peerConn, &rc);
       storage_log("ANCS security=%d handle=%u rc=%d (write fail)", sec ? 1 : 0,
@@ -1099,11 +1123,11 @@ bool ensureServer() {
   // Скан ELM мог остаться активным: тогда его надо снять, иначе сервер не
   // стартует никогда.
   NimBLEScan* scan = NimBLEDevice::getScan();
-  if (!scanRunning && scan && scan->isScanning()) scan->stop();
+  if (!req.scanRunning && scan && scan->isScanning()) scan->stop();
   if (!radioIdleForGatt()) return false;
   const uint32_t now = millis();
-  if ((int32_t)(now - lastServerTryMs) < 500) return false;
-  lastServerTryMs = now;
+  if ((int32_t)(now - timer.serverTry) < 500) return false;
+  timer.serverTry = now;
   serverReady = srv->start();
   storage_log("ANCS server start=%d", serverReady ? 1 : 0);
   return serverReady;
@@ -1113,12 +1137,12 @@ void startAdvertise() {
   const uint32_t now = millis();
   // Без ограничения ветка «не подключены» звала бы это каждые 4 мс, а неудачный
   // adv->start() заполнил бы журнал строками.
-  if ((int32_t)(now - lastAdvMs) < (int32_t)ANCS_SCAN_GAP_MS) return;
+  if ((int32_t)(now - timer.adv) < (int32_t)ANCS_SCAN_GAP_MS) return;
   hookGap();
   // Пока сервер не поднялся (например, ELM ещё не отпустил скан), паузу не
   // отсчитываем: иначе первая реклама уехала бы на 7 с вперёд.
   if (!ensureServer()) return;
-  lastAdvMs = now;
+  timer.adv = now;
   NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
   if (!adv) {
     storage_log("ANCS adv: no advertising object");
@@ -1192,8 +1216,8 @@ void startAdvertise() {
 
 void startScan(const char* why) {
   const uint32_t now = millis();
-  if (scanRunning || (int32_t)(now - lastScanMs) < (int32_t)ANCS_SCAN_GAP_MS) return;
-  lastScanMs = now;
+  if (req.scanRunning || (int32_t)(now - timer.scan) < (int32_t)ANCS_SCAN_GAP_MS) return;
+  timer.scan = now;
   NimBLEScan* scan = NimBLEDevice::getScan();
   // ELM мог оставить запущенный скан: освобождаем объект до того, как ставим
   // свои колбэки, иначе start() вернёт BLE_HS_EBUSY.
@@ -1212,7 +1236,7 @@ void startScan(const char* why) {
     storage_log("ANCS scan busy (%s)", why);
     return;
   }
-  scanRunning = true;
+  req.scanRunning = true;
   setStatus(Scanning);
   storage_log("ANCS scan start (%s)", why);
 }
@@ -1366,8 +1390,8 @@ void readPeerName() {
 // (и разрешения уведомлений) повтор проходит.
 void requestSecurity(uint32_t now) {
   if (peerConn == 0xFFFF) return;
-  if ((int32_t)(now - lastSecurityMs) < 5000) return;  // не спамить pairing
-  lastSecurityMs = now;
+  if ((int32_t)(now - timer.security) < 5000) return;  // не спамить pairing
+  timer.security = now;
   // Код возврата нужен: `security=0` сам по себе не говорит, почему отказ.
   // Частые значения: 2 (BLE_HS_ENOENT — неизвестный handle), 6 (EAGAIN —
   // процедура уже идёт), 12 (ENOTCONN — линк уже мёртв, а мы этого не знали).
@@ -1429,8 +1453,8 @@ void pumpGatt() {
 // а не через supervision timeout.
 void checkLinkAlive() {
   const uint32_t now = millis();
-  if ((int32_t)(now - lastAliveCheckMs) < (int32_t)ANCS_ALIVE_CHECK_MS) return;
-  lastAliveCheckMs = now;
+  if ((int32_t)(now - timer.aliveCheck) < (int32_t)ANCS_ALIVE_CHECK_MS) return;
+  timer.aliveCheck = now;
   // Проверяем только полностью рабочий линк. До подписки discovery ещё идёт, и
   // отсутствие сервиса GAP — норма (getService() вернёт nullptr на первом такте
   // после connect), а не признак обрыва. За это время за состоянием следит
@@ -1478,7 +1502,7 @@ void handleLinkLost() {
   connecting = false;
   gattSubscribed = false;
   nameRead = false;
-  lastAliveCheckMs = 0;
+  timer.aliveCheck = 0;
   clearGatt();
   clearPending();
   // Ни srv->deleteClient(), ни delete cli: объект клиента сервера живёт до
@@ -1493,7 +1517,7 @@ void handleLinkLost() {
   // состояние гасим сразу, ещё до подписки, чтобы на экране не висели
   // уведомления, закрытые в телефоне за время офлайна.
   resetNotesForLink();
-  lastAdvMs = 0;  // рекламу для повторного подключения поднимаем сразу
+  timer.adv = 0;  // рекламу для повторного подключения поднимаем сразу
   setStatus(Advertising);
 }
 
@@ -1533,7 +1557,7 @@ void handlePeerUp() {
   // Скан и реклама больше не нужны: линк уже есть, а активный скан забрал бы
   // окна у соединения.
   NimBLEDevice::getScan()->stop();
-  scanRunning = false;
+  req.scanRunning = false;
   setStatus(Connecting);
   storage_log("ANCS using incoming link handle=%u", (unsigned)handle);
 }
@@ -1898,7 +1922,7 @@ void printInfo() {
 
   Serial.printf("ANCS: state=%d on=%d linked=%d sub=%d conn=%d adv=%d scan=%d auto=%d uid=%s\r\n",
                 (int)status, (int)enabled, (int)connected, (int)gattSubscribed, (int)connecting,
-                (int)advertising, (int)scanRunning, (int)autoConn,
+                (int)advertising, (int)req.scanRunning, (int)autoConn,
                 uidFlip ? "reversed" : "as-sent");
   Serial.printf("     ns=%lu ds=%lu drop=%lu/%lu cmd=%lu notes=%lu radioPaused=%d\r\n",
                 (unsigned long)nsTotal, (unsigned long)dsTotal, (unsigned long)nsDropped,
@@ -1943,6 +1967,11 @@ void rebuildOrderLocked() {
 // через USB CDC блокируется на сотни миллисекунд, и держать stateMutex столько
 // нельзя — BLE-задача всё это время ждала бы публикации заметок.
 void printNotes() {
+  // Без PSRAM-кольца печатать нечего: nav не запускался, массив не выделен.
+  if (!notes) {
+    Serial.printf("ANCS notes: storage unavailable\r\n");
+    return;
+  }
   size_t total = 0;
   size_t active = 0;
   lockState();
@@ -1958,7 +1987,7 @@ void printNotes() {
   // с тем, что видит пользователь (живой iPhone 2026-12-03).
   //
   // Копия — одна запись за шаг и под мьютексом: AncsNote весит
-  // ~600 байт, и массив из 99 штук (60 КБ) не влез бы в стек ancsTask (6 КБ).
+  // ~470 байт, и массив из 99 штук в стек ancsTask (6 КБ) не влез бы.
   const size_t ordered = [&] {
     lockState();
     rebuildOrderLocked();
@@ -1974,8 +2003,8 @@ void printNotes() {
     Serial.printf("  uid=%lu ev=%u cat=%u cnt=%u flags=%02X %s%s\r\n", (unsigned long)n.uid,
                   (unsigned)n.event, (unsigned)n.category, (unsigned)n.count, (unsigned)n.flags,
                   n.complete ? "" : "(partial) ", n.active ? "" : "(closed)");
-    Serial.printf("    app=%s\r\n    title=%s\r\n    sub=%s\r\n    msg=%s\r\n", n.app, n.title,
-                  n.subtitle, n.message);
+    Serial.printf("    app=%s\r\n    title=%s\r\n    msg=%s\r\n", n.app, n.title,
+                  n.message);
   }
   if (total > active) Serial.printf("  + %u closed (not on screen)\r\n", (unsigned)(total - active));
 }
@@ -1983,7 +2012,7 @@ void printNotes() {
 // Итоги скана пишутся в журнал из ancs_loop(): колбэк хост-задачи не имеет права
 // трогать LittleFS.
 void logFoundMatches() {
-  scanDone = false;
+  req.scanDone = false;
   size_t n = 0;
   AncsScanEntry list[ANCS_MAX_FOUND];
   lockState();
@@ -2005,6 +2034,10 @@ void ancs_loop_once() {
   // Включение и выключение режима. Радио просим у elmTask: пока она не
   // подтвердила паузу, NimBLE-вызовов отсюда нет.
   if (enableReq != enabled) {
+    // Страховка: без PSRAM-колец конвейер уведомлений не запускается. Обычный
+    // путь сюда не доходит — ancs_set_enabled() уже отказывает, — но 'nav on'
+    // приходит и из USB Serial напрямую через этот же флаг.
+    if (enableReq && !ancs_available()) enableReq = false;
     enabled = enableReq;
     radioWaitLogged = false;
     if (enabled) {
@@ -2012,9 +2045,9 @@ void ancs_loop_once() {
       cmdLogged = 0;
       uidFlip = false;
       uidOrderKnown = false;
-      lastAdvMs = 0;
-      lastScanMs = 0;
-      lastStatMs = 0;
+      timer.adv = 0;
+      timer.scan = 0;
+      timer.stat = 0;
       elm_set_paused(true);
       setStatus(AncsStatus::WaitRadio);
       storage_log("ANCS mode on: request radio from ELM");
@@ -2023,9 +2056,9 @@ void ancs_loop_once() {
         NimBLEDevice::stopAdvertising();
         advertising = false;
       }
-      if (scanRunning) {
+      if (req.scanRunning) {
         NimBLEDevice::getScan()->stop();
-        scanRunning = false;
+        req.scanRunning = false;
       }
       teardownLink(nullptr);
       // Найденные телефоны тоже сбрасываем: иначе `nav info` при выключенном
@@ -2043,13 +2076,13 @@ void ancs_loop_once() {
   // Диагностика работает и при выключенном режиме: именно она показывает, что радио
   // держит ELM и почему ANCS бездействует. Печать идёт из BLE-задачи, поэтому на
   // время вывода `nav dump` обмен с телефоном встаёт — цикл UI это не задевает.
-  if (reqInfo) {
-    reqInfo = false;
+  if (req.info) {
+    req.info = false;
     printInfo();
   }
 
-  if (reqDump) {
-    reqDump = false;
+  if (req.dump) {
+    req.dump = false;
     printNotes();
   }
 
@@ -2059,26 +2092,32 @@ void ancs_loop_once() {
   // всё сразу. Работает при включённом режиме — как живой путь.
   if (simNoteReq) {
     simNoteReq = false;
-    Pending p;
-    resetPending(p);
-    p.used = true;
-    p.atMs = millis();
-    lockState();
-    // simNote.uid != 0 — повторное событие по известному UID (так проверяются
-    // update и remove); иначе новый UID, как у живого Added.
-    p.uidKey = simNote.uid ? simNote.uid : simNoteSeq++;
-    p.seq = ++noteSeq;
-    p.event = simNote.event;
-    p.category = 0; // Other
-    p.got = GOT_ALL;
-    copyText(p.app, sizeof(p.app), simNote.app);
-    copyText(p.title, sizeof(p.title), simNote.title);
-    copyText(p.subtitle, sizeof(p.subtitle), simNote.subtitle);
-    copyText(p.message, sizeof(p.message), simNote.message);
-    unlockState();
-    storage_nav_log("NAVS uid=%lu ev=%u cat=%u cnt=%u flags=%02X sim=1",
-                    (unsigned long)p.uidKey, (unsigned)p.event, 0u, 0u, 0u);
-    applyNote(p);
+    // Без PSRAM-памяти симуляция не публикуется: applyNote() пишет в кольцо,
+    // которого нет. Флаг уже снят, чтобы команда не повторялась вечно.
+    if (!ancs_available()) {
+      storage_log("ANCS sim skipped: no PSRAM storage");
+    } else {
+      Pending p;
+      resetPending(p);
+      p.used = true;
+      p.atMs = millis();
+      lockState();
+      // simNote.uid != 0 — повторное событие по известному UID (так проверяются
+      // update и remove); иначе новый UID, как у живого Added.
+      p.uidKey = simNote.uid ? simNote.uid : simNoteSeq++;
+      p.seq = ++noteSeq;
+      p.event = simNote.event;
+      p.category = 0; // Other
+      p.got = GOT_ALL;
+      copyText(p.app, sizeof(p.app), simNote.app);
+      copyText(p.title, sizeof(p.title), simNote.title);
+      copyText(p.subtitle, sizeof(p.subtitle), simNote.subtitle);
+      copyText(p.message, sizeof(p.message), simNote.message);
+      unlockState();
+      storage_nav_log("NAVS uid=%lu ev=%u cat=%u cnt=%u flags=%02X sim=1",
+                      (unsigned long)p.uidKey, (unsigned)p.event, 0u, 0u, 0u);
+      applyNote(p);
+    }
   }
 
   if (!enabled) return;
@@ -2093,7 +2132,7 @@ void ancs_loop_once() {
 
   if (linkLost) handleLinkLost();
 
-  if (scanDone) logFoundMatches();
+  if (req.scanDone) logFoundMatches();
 
   if (linkFailed) {
     linkFailed = false;
@@ -2108,20 +2147,20 @@ void ancs_loop_once() {
     storage_log("ANCS peer closed (iOS disconnected our server)");
   }
 
-  if (reqAdvertise) {
-    reqAdvertise = false;
-    lastAdvMs = 0;  // явная просьба выполняется сразу, мимо паузы между попытками
+  if (req.advertise) {
+    req.advertise = false;
+    timer.adv = 0;  // явная просьба выполняется сразу, мимо паузы между попытками
     startAdvertise();
   }
 
-  if (reqScan) {
-    reqScan = false;
-    lastScanMs = 0;  // ручной запуск идёт без паузы после предыдущего скана
+  if (req.scan) {
+    req.scan = false;
+    timer.scan = 0;  // ручной запуск идёт без паузы после предыдущего скана
     startScan("request");
   }
 
-  if (reqSaved) {
-    reqSaved = false;
+  if (req.saved) {
+    req.saved = false;
     const String saved = storage_get_last_phone();
     const int type = storage_get_last_phone_type();
     if (saved.length()) {
@@ -2135,8 +2174,8 @@ void ancs_loop_once() {
     }
   }
 
-  if (reqConnect) {
-    reqConnect = false;
+  if (req.connect) {
+    req.connect = false;
     char addr[24];
     bool rnd = false;
     lockState();
@@ -2146,8 +2185,8 @@ void ancs_loop_once() {
     connectTo(addr, rnd, "request");
   }
 
-  if (reqDisconnect) {
-    reqDisconnect = false;
+  if (req.disconnect) {
+    req.disconnect = false;
     teardownLink("user request");
     // Отключение пользователем — это и есть «при следующем подключении iOS
     // пришлёт актуальную шторку»: старое состояние на экране гасим, иначе оно
@@ -2157,8 +2196,8 @@ void ancs_loop_once() {
     setStatus(Advertising);
   }
 
-  if (reqDismiss) {
-    reqDismiss = false;
+  if (req.dismiss) {
+    req.dismiss = false;
     for (size_t i = 0; i < ANCS_MAX_PENDING; i++) {
       if (pend[i].used) performAction(pend[i], ACTION_HIDE);
     }
@@ -2202,8 +2241,8 @@ void ancs_loop_once() {
     }
   }
 
-  if (millis() - lastStatMs >= ANCS_STAT_MS) {
-    lastStatMs = millis();
+  if (millis() - timer.stat >= ANCS_STAT_MS) {
+    timer.stat = millis();
     storage_log("ANCSSTAT state=%d ns=%lu ds=%lu drop=%lu/%lu cmd=%lu notes=%lu uid=%s",
                 (int)status, (unsigned long)nsTotal, (unsigned long)dsTotal,
                 (unsigned long)nsDropped, (unsigned long)dsDropped, (unsigned long)cmdSent,
@@ -2243,6 +2282,27 @@ void ancs_init() {
   nsMutex = xSemaphoreCreateMutex();
   dsMutex = xSemaphoreCreateMutex();
 
+  // Большие кольца — в PSRAM: notes (99 × ~470 Б) и pend (16 × ~470 Б) вместе
+  // это ~70 КБ, то есть половина статической DRAM. Без PSRAM приложение
+  // остаётся работоспособным: режим nav просто не включится, ELM и UI не
+  // зависят от этих массивов.
+  notes = static_cast<AncsNote*>(
+      heap_caps_calloc(ANCS_MAX_NOTES, sizeof(AncsNote), MALLOC_CAP_SPIRAM));
+  pend = static_cast<Pending*>(
+      heap_caps_calloc(ANCS_MAX_PENDING, sizeof(Pending), MALLOC_CAP_SPIRAM));
+  storage_log("ANCS mem notes=%d pend=%d (%u+%u B PSRAM)", notes ? 1 : 0, pend ? 1 : 0,
+              (unsigned)(ANCS_MAX_NOTES * sizeof(AncsNote)),
+              (unsigned)(ANCS_MAX_PENDING * sizeof(Pending)));
+  if (!notes || !pend) {
+    // Свободим то, что успело выделиться: nav без обоих массивов не работает,
+    // а половинчатое состояние хуже явного отказа.
+    if (notes) { heap_caps_free(notes); notes = nullptr; }
+    if (pend) { heap_caps_free(pend); pend = nullptr; }
+    enabled = false;
+    enableReq = false;
+    setStatus(AncsStatus::Off);
+  }
+
   // Настраивается после NimBLEDevice::init() в elm_init(). iPhone требует
   // бондинга; MITM и passkey не нужны — iOS спаривается по Just Works и сам
   // показывает запрос на разрешение уведомлений.
@@ -2258,22 +2318,27 @@ void ancs_init() {
   srv = NimBLEDevice::createServer();
   storage_log("ANCS server obj=%d", srv ? 1 : 0);
 
-  // Стек 6144, как у elmTask: конвейер уведомления держит Pending (~600 байт) +
-  // AncsNote (~590) + буферы строк журналов (line[256] + esc[260] в navLogNote,
+  // Стек 6144, как у elmTask: конвейер уведомления держит Pending (~470 байт) +
+  // AncsNote (~470) + буферы строк журналов (line[256] + esc[260] в navLogNote,
   // полные буферы storage_log/nav_log), и на 4096 это переполняло стек
   // (Double exception в _WindowOverflow8, проверено симуляцией 2026-12-02).
   xTaskCreatePinnedToCore(ancsTask, "ancs", 6144, nullptr, 1, nullptr, 0);
 }
 
-bool ancs_is_enabled() { return enabled; }
-void ancs_set_enabled(bool on) { enableReq = on; }
-void ancs_start_advertise() { reqAdvertise = true; }
-void ancs_start_scan() { reqScan = true; }
-void ancs_connect_saved() { reqSaved = true; }
-void ancs_disconnect() { reqDisconnect = true; }
-void ancs_dismiss() { reqDismiss = true; }
-void ancs_request_info() { reqInfo = true; }
-void ancs_request_dump() { reqDump = true; }
+bool ancs_is_enabled() { return enabled && ancs_available(); }
+void ancs_set_enabled(bool on) {
+  // Без PSRAM-массивов режим не включается: ancs_loop() не смог бы хранить ни
+  // слоты сборки, ни кольцо записей. Выключение всегда разрешено.
+  if (on && !ancs_available()) return;
+  enableReq = on;
+}
+void ancs_start_advertise() { req.advertise = true; }
+void ancs_start_scan() { req.scan = true; }
+void ancs_connect_saved() { req.saved = true; }
+void ancs_disconnect() { req.disconnect = true; }
+void ancs_dismiss() { req.dismiss = true; }
+void ancs_request_info() { req.info = true; }
+void ancs_request_dump() { req.dump = true; }
 void ancs_set_auto_connect(bool on) { autoConn = on; }
 bool ancs_auto_connect() { return autoConn; }
 AncsStatus ancs_status() { return status; }
@@ -2284,7 +2349,7 @@ void ancs_connect(const String& addr) {
   lockState();
   copyText(targetAddr, sizeof(targetAddr), copy);
   unlockState();
-  reqConnect = true;
+  req.connect = true;
 }
 
 size_t ancs_get_found(AncsScanEntry* out, size_t max) {
@@ -2305,7 +2370,7 @@ bool ancs_get_connected(AncsPhoneInfo& out) {
 }
 
 size_t ancs_get_notes(AncsNote* out, size_t max) {
-  if (!out || max == 0) return 0;
+  if (!out || max == 0 || !notes) return 0;
   lockState();
   // Порядок: от старых к новым по номеру прихода события (seq), а не по
   // порядку публикации в кольце. Погашенные записи не отдаются.
@@ -2325,6 +2390,7 @@ size_t ancs_get_notes(AncsNote* out, size_t max) {
 // Позиция считается только по активным записям, чтобы экран не «проваливался»
 // в удалённые уведомления.
 bool ancs_get_note(AncsNote& out, size_t posFromEnd) {
+  if (!notes) return false;
   lockState();
   rebuildOrderLocked();
   bool foundNote = false;
@@ -2369,6 +2435,7 @@ bool ancs_sim_event(uint32_t uid, uint8_t ev, const char* app, const char* title
 // Позиция записи в списке активных по UID. Обход кольца под мьютексом:
 // экран Nav зовёт это один раз на кадр, а не копирует 99 записей.
 bool ancs_note_pos(uint32_t uid, size_t& posFromEnd) {
+  if (!notes) return false;
   bool found = false;
   lockState();
   rebuildOrderLocked();

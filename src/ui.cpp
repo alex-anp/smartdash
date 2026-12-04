@@ -185,9 +185,17 @@ enum class Screen
   About,
   PhoneConnect
 };
-Screen screen = Screen::Dash;
-Screen elmReturnScreen = Screen::Dash;  // куда вернуться при свайпе вниз с ELM
-Screen phoneReturnScreen = Screen::Nav; // то же для окна подключения к телефону
+// Текущий экран и точки возврата модальных окон. Менять только через
+// switchScreen(), читать — через screen(): случайное присваивание «на месте»
+// разъехалось бы с отрисовкой и сбросом кэшей.
+struct ScreenState {
+  Screen cur = Screen::Dash;
+  Screen elmReturn = Screen::Dash;  // куда вернуться при свайпе вниз с ELM
+  Screen phoneReturn = Screen::Nav; // то же для окна подключения к телефону
+};
+ScreenState screenState;
+
+Screen screen() { return screenState.cur; }
 
 // Навигация разделена по осям и по текущему экрану (ELM/About/Phone — модальные):
 //   с Dash: вверх — ELM Monitor, вниз — About;
@@ -253,21 +261,54 @@ AncsStatus lastAncsStatus = AncsStatus::Off;
 size_t lastNotes = 0;
 uint32_t lastNotesVersion = 0;
 size_t lastFound = 0;
-// Выбранное сообщение на Nav: 0 — самое свежее, растёт к старым. Живёт только
-// в UI-задаче, поэтому мьютекс не нужен. Позиция привязана к UID: новые
-// уведомления и удаления из середины списка не сдвигают чтение, а если
-// выбранное сообщение закрыли — экран возвращается к самому свежему.
-size_t navNoteSel = 0;
-uint32_t navNoteUid = 0;
-bool navNoteUidValid = false;
-// Экран в режиме «следить за свежим»: пока пользователь не листал, всегда
-// показывается первое сообщение списка, и приход новых уведомлений сразу
-// выводит их на экран. Без этого флага навигация по UID держала экран на том
-// сообщении, что было свежим в момент открытия: подгрузка шторки (на живом
-// iPhone приходило до 67 событий) оставляла пользователя на случайной записи
-// из середины. Любое листание тапом выключает режим, двойной тап по правому
-// краю включает снова.
-bool navNoteFollow = true;
+// Состояние экрана Nav: какое уведомление показано и следит ли экран за
+// свежим. Живёт только в UI-задаче, поэтому мьютекс не нужен. Связанные поля
+// меняются вместе, поэтому это структура с методами, а не набор глобальных
+// переменных, которые можно рассинхронизировать.
+struct NavContext {
+  size_t sel = 0;   // 0 — самое свежее, растёт к старым
+  uint32_t uid = 0; // UID выбранной записи
+  bool uidValid = false;
+  // Режим слежения: пока пользователь не листал, всегда показывается позиция 0,
+  // и приход новых уведомлений сразу выводит их на экран. Без него навигация
+  // по UID держала бы экран на записи, свежей в момент открытия: подгрузка
+  // шторки (на живом iPhone приходило до 67 событий) оставляла пользователя
+  // на случайной записи из середины. Любое листание выключает режим, двойной
+  // тап по правому краю включает снова.
+  bool follow = true;
+
+  // Сброс при входе/выходе с экрана: снова самое свежее и слежение.
+  void reset() {
+    sel = 0;
+    uid = 0;
+    uidValid = false;
+    follow = true;
+  }
+
+  // Экран следует за свежим: позиция 0, UID не запоминается. Иначе записанный
+  // UID заставил бы экран «прилипнуть» к записи, которая была свежей в момент
+  // отрисовки.
+  void followFresh() {
+    sel = 0;
+    follow = true;
+    uidValid = false;
+  }
+
+  // Закрепить просмотр на позиции pos: UID запоминается, чтобы новые
+  // уведомления и удаления из середины списка не сдвигали открытое сообщение.
+  void pin(size_t pos) {
+    sel = pos;
+    follow = false;
+    AncsNote picked;
+    if (ancs_get_note(picked, sel)) {
+      uid = picked.uid;
+      uidValid = true;
+    } else {
+      uidValid = false;
+    }
+  }
+};
+NavContext nav;
 
 // Конечный автомат тача. Свайп определяется, пока палец ещё на экране (маленькая
 // задержка); тап формируется только при отпускании и смещении менее 24 px.
@@ -383,10 +424,16 @@ void flushDirty() {
   if (!canvas_ok) { dirtyRectCount = 0; needFullFlush = false; return; }
   // Стартовая анимация меняет за 100 мс сразу дугу, скорость и низ — за 4 с
   // это десятки передач. Выводим её целым кадром: анимация не влияет на опрос.
-  // pushImageDMA() не транспонирует данные под поворот панели, а спрайт всегда
-  // лежит в раскладке rotation 0 — при ROTATION != 0 частичный вывод попал бы в
-  // чужую область. Полный кадр через pushSprite() поворот учитывает сам.
-  if (needFullFlush || !sweep_done || !partialBuf || appliedRotation != 0) { flush(); return; }
+  //
+  // Поворот панели частичному выводу не мешает. pushImageDMA() и pushSprite()
+  // попадают в один и тот же Panel_LCD::writeImage(): он не транспонирует
+  // данные, а отдаёт координаты логического окна в setWindow(), и физическую
+  // раскладку (MADCTL панели) применяет уже контроллер дисплея. Спрайт лежит в
+  // раскладке rotation 0, и полоса из него всегда читается построчно слева
+  // направо в логических координатах — для поворота это ровно то, что ждёт
+  // контроллер. Отличие от полного кадра — только размер окна, поэтому при
+  // 0/90/180/270 работает один и тот же путь.
+  if (needFullFlush || !sweep_done || !partialBuf) { flush(); return; }
   if (dirtyRectCount == 0) return;
 
   for (uint8_t i = 0; i < dirtyRectCount; i++) partialFlushRect(dirtyRects[i]);
@@ -402,9 +449,48 @@ void draw_status_dots(lgfx::LGFX_Device& d, int cx, int y, uint16_t active, uint
   }
 }
 
-bool in_rect(int32_t x, int32_t y, int x0, int y0, int x1, int y1) {
-  return x >= x0 && x <= x1 && y >= y0 && y <= y1;
+// Прямоугольник в координатах экрана: x/y — левый верхний угол, w/h — размер.
+// Один и тот же объект используется и для отрисовки, и для тап-зоны, поэтому
+// кнопка и её область нажатия не могут разъехаться при правке геометрии.
+struct UiRect {
+  int16_t x, y, w, h;
+  bool contains(int32_t px, int32_t py) const {
+    return px >= x && px <= x + w && py >= y && py <= y + h;
+  }
+};
+
+// Кнопка Scan/To ELM на экране ELM Monitor.
+constexpr UiRect ELM_SCAN_BTN = {130, 94, 100, 28};
+// Кнопка Connect/Disconnect в окне Phone Monitor (шире, на той же строке).
+constexpr UiRect PHONE_BTN = {90, 94, 180, 28};
+// Кнопка WEB на экране About: центр между строкой статуса (y=264) и подсказкой
+// про свайп (y=340).
+constexpr UiRect WEB_BTN = {85, 278, 190, 48};
+
+// Список найденных адаптеров на ELM Monitor: до пяти строк по 28 px с шагом 30
+// (промежуток в 2 px не попадает в тап).
+constexpr int ELM_LIST_X = 40;
+constexpr int ELM_LIST_Y = 134;
+constexpr int ELM_LIST_W = 280;
+constexpr int ELM_LIST_ROW_H = 28;
+constexpr int ELM_LIST_PITCH = 30;
+constexpr int ELM_LIST_ROWS = 5;
+
+// Строка списка под точкой или -1, если точка вне списка/в промежутке.
+int elm_list_row_at(int32_t x, int32_t y) {
+  if (x < ELM_LIST_X || x > ELM_LIST_X + ELM_LIST_W) return -1;
+  if (y < ELM_LIST_Y) return -1;
+  const int row = (y - ELM_LIST_Y) / ELM_LIST_PITCH;
+  if (row < 0 || row >= ELM_LIST_ROWS) return -1;
+  if (y - (ELM_LIST_Y + row * ELM_LIST_PITCH) > ELM_LIST_ROW_H) return -1;
+  return row;
 }
+
+// Порог жеста: свайп — от 60 px по одной оси и вдвое больше, чем по другой;
+// тап — смещение меньше 24 px и удержание меньше 800 мс.
+constexpr int SWIPE_MIN_PX = 60;
+constexpr int SWIPE_RATIO = 2;
+constexpr int TAP_MAX_SHIFT = 24;
 
 // Ограничивающий прямоугольник участка дуги. Учитываем ОБА радиуса кольца:
 // оценка только по наружному (176) теряет до 16 px у внутреннего края (160),
@@ -1057,9 +1143,10 @@ void draw_elm_screen() {
     draw_status_dots(d, 300, 74, statusColor, 0x4208, dot_phase);
   }
 
-  d.drawRoundRect(130, 94, 100, 28, 6, 0x4208);
+  d.drawRoundRect(ELM_SCAN_BTN.x, ELM_SCAN_BTN.y, ELM_SCAN_BTN.w, ELM_SCAN_BTN.h, 6, 0x4208);
   d.setTextColor(0xC618, TFT_BLACK);
-  d.drawString(phoneHolds ? "To ELM" : "Scan", SCREEN_CENTER_X, 108, 2);
+  d.drawString(phoneHolds ? "To ELM" : "Scan", SCREEN_CENTER_X,
+               ELM_SCAN_BTN.y + ELM_SCAN_BTN.h / 2, 2);
 
   d.drawFastHLine(40, 128, 280, 0x2104);
 
@@ -1086,9 +1173,9 @@ void draw_elm_screen() {
     } else {
       for (size_t i = 0; i < n; i++) {
         const ElmScanEntry& e = entries[i];
-        int y0 = 134 + (int)i * 30;
+        const int y0 = ELM_LIST_Y + (int)i * ELM_LIST_PITCH;
         uint16_t bg = e.compatible ? 0x0420 : 0x1082;
-        d.fillRoundRect(40, y0, 280, 28, 5, bg);
+        d.fillRoundRect(ELM_LIST_X, y0, ELM_LIST_W, ELM_LIST_ROW_H, 5, bg);
 
         char name[24];
         snprintf(name, sizeof(name), "%.18s", e.name);
@@ -1584,20 +1671,20 @@ void draw_nav_screen()
   // сдвигаются, когда срабатывает Removed или приходит новое уведомление.
   // Если открытое сообщение закрыли, показываем самое свежее.
   //
-  // В режиме слежения (navNoteFollow) UID не восстанавливается вовсе: список
+  // В режиме слежения (nav.follow) UID не восстанавливается вовсе: список
   // приходит целиком при подключении, и «самое свежее» — это позиция 0, а не
   // та запись, что была первой в момент открытия экрана.
-  if (navNoteFollow)
+  if (nav.follow)
   {
-    navNoteSel = 0;
+    nav.sel = 0;
   }
-  else if (n > 0 && navNoteUidValid)
+  else if (n > 0 && nav.uidValid)
   {
     size_t pos = 0;
-    navNoteSel = ancs_note_pos(navNoteUid, pos) ? pos : 0;
+    nav.sel = ancs_note_pos(nav.uid, pos) ? pos : 0;
   }
-  if (navNoteSel >= n)
-    navNoteSel = n ? n - 1 : 0;
+  if (nav.sel >= n)
+    nav.sel = n ? n - 1 : 0;
 
   d.fillScreen(TFT_BLACK);
   d.setTextDatum(middle_center);
@@ -1609,7 +1696,7 @@ void draw_nav_screen()
   // уведомлений сейчас активно в шторке телефона (закрытые с экрана уходят).
   char buf[48];
   char safe[48];
-  snprintf(buf, sizeof(buf), "MESSAGE %u/%u", (unsigned)(n ? navNoteSel + 1 : 0),
+  snprintf(buf, sizeof(buf), "MESSAGE %u/%u", (unsigned)(n ? nav.sel + 1 : 0),
            (unsigned)n);
   d.setTextColor(0xC618, TFT_BLACK);
   d.drawString(buf, SCREEN_CENTER_X, 74, 2);
@@ -1623,19 +1710,19 @@ void draw_nav_screen()
   }
   else
   {
-    // navNoteSel отсчитывается от конца: 0 — самое свежее. Буфер вырос до 99
+    // nav.sel отсчитывается от конца: 0 — самое свежее. Буфер вырос до 99
     // записей, поэтому читаем ровно одно сообщение, а не копию целиком.
     AncsNote note;
-    const size_t sel = navNoteSel;
+    const size_t sel = nav.sel;
     if (!ancs_get_note(note, sel))
       return;
     // UID запоминаем только для закреплённого просмотра: в режиме слежения
     // экран и так показывает позицию 0, а записанный UID заставил бы его
     // «прилипнуть» к записи, которая была свежей в момент отрисовки.
-    if (!navNoteFollow)
+    if (!nav.follow)
     {
-      navNoteUid = note.uid;
-      navNoteUidValid = true;
+      nav.uid = note.uid;
+      nav.uidValid = true;
     }
 
     // Строка 1 — приложение (крупно, оранжевым), строка 2 — тема (крупно,
@@ -1782,9 +1869,9 @@ void draw_phone_screen()
   {
     // Выключено: одна кнопка Connect — включает режим, включает рекламу и
     // подключается к сохранённому телефону (если он есть в NVS).
-    d.drawRoundRect(90, 94, 180, 28, 6, 0x4208);
+    d.drawRoundRect(PHONE_BTN.x, PHONE_BTN.y, PHONE_BTN.w, PHONE_BTN.h, 6, 0x4208);
     d.setTextColor(TFT_WHITE, TFT_BLACK);
-    d.drawString("Connect", SCREEN_CENTER_X, 108, 2);
+    d.drawString("Connect", SCREEN_CENTER_X, PHONE_BTN.y + PHONE_BTN.h / 2, 2);
     d.setTextColor(0x8410, TFT_BLACK);
     d.drawString("ELM327 will be disconnected", SCREEN_CENTER_X, 146, 1);
     d.drawString("Pair the phone in iOS Bluetooth", SCREEN_CENTER_X, 164, 1);
@@ -1793,9 +1880,9 @@ void draw_phone_screen()
   else
   {
     // Включено: одна кнопка Disconnect — возвращает радио адаптеру.
-    d.drawRoundRect(90, 94, 180, 28, 6, 0x4208);
+    d.drawRoundRect(PHONE_BTN.x, PHONE_BTN.y, PHONE_BTN.w, PHONE_BTN.h, 6, 0x4208);
     d.setTextColor(TFT_WHITE, TFT_BLACK);
-    d.drawString("Disconnect", SCREEN_CENTER_X, 108, 2);
+    d.drawString("Disconnect", SCREEN_CENTER_X, PHONE_BTN.y + PHONE_BTN.h / 2, 2);
   }
   d.drawFastHLine(40, 128, 280, 0x2104);
 
@@ -2105,13 +2192,6 @@ void draw_diag_screen() {
 // править их можно только в веб-форме. Остались данные с бывшей заставки
 // (название и модель), идентификация платы, дата сборки и кнопка WEB.
 
-// Кнопка WEB: уже и выше прежней широкой полосы; центр — посередине между
-// строкой статуса (y=264) и подсказкой про свайп (y=340). Тап-зона = рисунку.
-constexpr int WEB_BTN_X = 85;
-constexpr int WEB_BTN_Y = 278;
-constexpr int WEB_BTN_W = 190;
-constexpr int WEB_BTN_H = 48;
-
 void draw_about_screen() {
   auto& d = g();
   const bool webOn = web_is_enabled();
@@ -2148,12 +2228,12 @@ void draw_about_screen() {
   // промежуточное состояние — иначе кажется, что тап не сработал.
   const bool webBusy = web_is_busy();
   const uint16_t btnBg = webBusy ? 0x6A40 : (webOn ? 0x0420 : 0x4208);
-  d.fillRoundRect(WEB_BTN_X, WEB_BTN_Y, WEB_BTN_W, WEB_BTN_H, 8, btnBg);
+  d.fillRoundRect(WEB_BTN.x, WEB_BTN.y, WEB_BTN.w, WEB_BTN.h, 8, btnBg);
   d.setTextColor(webBusy ? TFT_BLACK : (webOn ? TFT_GREEN : TFT_BLACK), btnBg);
   const char* btnText =
       webBusy ? (web_is_requested() ? "WEB STARTING..." : "WEB STOPPING...")
               : (webOn ? "WEB ON - TAP TO DISABLE" : "WEB OFF - TAP TO ENABLE");
-  d.drawString(btnText, WEB_BTN_X + WEB_BTN_W / 2, WEB_BTN_Y + WEB_BTN_H / 2, 1);
+  d.drawString(btnText, WEB_BTN.x + WEB_BTN.w / 2, WEB_BTN.y + WEB_BTN.h / 2, 1);
 
   d.setTextColor(0x8410, TFT_BLACK);
   d.drawString("SWIPE UP - BACK", SCREEN_CENTER_X, 340, 1);
@@ -2172,39 +2252,23 @@ void handle_nav_double_tap(int32_t x)
   if (n == 0)
     return;
   if (x < SCREEN_CENTER_X)
-  {
-    navNoteSel = n - 1;      // самое старое
-    navNoteFollow = false;
-  }
+    nav.pin(n - 1);  // самое старое
   else
-  {
-    navNoteSel = 0;          // самое свежее
-    navNoteFollow = true;
-    navNoteUidValid = false;
-  }
+    nav.followFresh();  // самое свежее
   navScreenDirty = true;
-  // Позиция выбрана пользователем — фиксируем UID, чтобы draw_nav_screen()
-  // не вернул прежнее сообщение, пока экран не в режиме слежения.
-  AncsNote picked;
-  if (!navNoteFollow && ancs_get_note(picked, navNoteSel))
-  {
-    navNoteUid = picked.uid;
-    navNoteUidValid = true;
-  }
-  SD_LOG("[UI] nav double tap -> pos %u/%u follow=%d\n", (unsigned)navNoteSel,
-         (unsigned)n, (int)navNoteFollow);
+  SD_LOG("[UI] nav double tap -> pos %u/%u follow=%d\n", (unsigned)nav.sel,
+         (unsigned)n, (int)nav.follow);
 }
 
 void handle_tap(int32_t x, int32_t y) {
-  if (screen == Screen::About) {
-    if (in_rect(x, y, WEB_BTN_X, WEB_BTN_Y,
-                WEB_BTN_X + WEB_BTN_W, WEB_BTN_Y + WEB_BTN_H)) {
+  if (screen() == Screen::About) {
+    if (WEB_BTN.contains(x, y)) {
       web_set_enabled(!web_is_enabled());
       draw_about_screen();
     }
     return;
   }
-  if (screen == Screen::Nav)
+  if (screen() == Screen::Nav)
   {
     // Листание истории уведомлений тапами по половинам экрана: тап слева —
     // предыдущее (более старое) сообщение, справа — следующее (к свежим).
@@ -2215,45 +2279,35 @@ void handle_tap(int32_t x, int32_t y) {
     // Одиночный тап — шаг на одно сообщение.
     if (x < SCREEN_CENTER_X)
     {
-      if (navNoteSel + 1 < n)
+      if (nav.sel + 1 < n)
       {
-        navNoteSel++;
+        nav.sel++;
         navScreenDirty = true;
       }
     }
     else
     {
-      if (navNoteSel > 0)
+      if (nav.sel > 0)
       {
-        navNoteSel--;
+        nav.sel--;
         navScreenDirty = true;
       }
     }
     // Слежение выключается, пока выбрано не самое свежее, и включается, когда
     // пользователь дошёл до позиции 0: держать «закрепление» на первой записи
     // незачем, иначе следующие уведомления снова окажутся за кадром.
-    navNoteFollow = (navNoteSel == 0);
-    if (!navNoteFollow)
-    {
-      // Пользователь сам выбрал соседнее — UID фиксируем по нему, иначе
-      // draw_nav_screen() вернёт позицию к прежнему сообщению.
-      AncsNote picked;
-      if (ancs_get_note(picked, navNoteSel))
-      {
-        navNoteUid = picked.uid;
-        navNoteUidValid = true;
-      }
-    }
+    // pin() заодно фиксирует UID выбранного соседнего сообщения, иначе
+    // draw_nav_screen() вернул бы позицию к прежнему.
+    if (nav.sel == 0)
+      nav.followFresh();
     else
-    {
-      navNoteUidValid = false;
-    }
+      nav.pin(nav.sel);
     return;
   }
-  if (screen == Screen::PhoneConnect)
+  if (screen() == Screen::PhoneConnect)
   {
     const bool on = ancs_is_enabled();
-    if (in_rect(x, y, 90, 94, 270, 122))
+    if (PHONE_BTN.contains(x, y))
     {
       if (on)
       {
@@ -2273,9 +2327,9 @@ void handle_tap(int32_t x, int32_t y) {
     return;
   }
 
-  if (screen != Screen::ElmConnect) return;
+  if (screen() != Screen::ElmConnect) return;
 
-  if (in_rect(x, y, 130, 94, 230, 122)) {
+  if (ELM_SCAN_BTN.contains(x, y)) {
     if (elm_is_paused())
     {
       // Радио держит телефон: тап по Scan переключает обратно на ELM327.
@@ -2291,11 +2345,11 @@ void handle_tap(int32_t x, int32_t y) {
   // Подключённый адаптер показывается как информация, а не как список: тапы
   // по области списка игнорируются. Для смены устройства есть кнопка Scan.
   if (elm_is_connected()) return;
-  if (y >= 134 && y <= 284 && x >= 40 && x <= 320) {
-    ElmScanEntry entries[5];
-    size_t n = elm_get_found(entries, 5);
-    int row = (y - 134) / 30;
-    if (row >= 0 && row < (int)n && y - (134 + row * 30) <= 28) {
+  const int row = elm_list_row_at(x, y);
+  if (row >= 0) {
+    ElmScanEntry entries[ELM_LIST_ROWS];
+    size_t n = elm_get_found(entries, ELM_LIST_ROWS);
+    if (row < (int)n) {
       connectTarget = entries[row].address;
       elm_connect(connectTarget);
       elm_screen_dirty = true;
@@ -2347,40 +2401,40 @@ void poll_touch() {
       int32_t ady = dy < 0 ? -dy : dy;
       uint32_t now = millis();
       if (now - touch.startedAt < 1000 && now - touch.lastClick > 150) {
-        Screen target = screen;
-        bool vertical = ady >= 60 && ady > adx * 2;
-        bool horizontal = adx >= 60 && adx > ady * 2 &&
-                          screen != Screen::ElmConnect && screen != Screen::About &&
-                          screen != Screen::PhoneConnect;
+        Screen target = screen();
+        bool vertical = ady >= SWIPE_MIN_PX && ady > adx * SWIPE_RATIO;
+        bool horizontal = adx >= SWIPE_MIN_PX && adx > ady * SWIPE_RATIO &&
+                          screen() != Screen::ElmConnect && screen() != Screen::About &&
+                          screen() != Screen::PhoneConnect;
 
-        if (vertical && dy < 0 && screen == Screen::Dash) {
+        if (vertical && dy < 0 && screen() == Screen::Dash) {
           target = Screen::ElmConnect;
-        } else if (vertical && dy > 0 && screen == Screen::Dash) {
+        } else if (vertical && dy > 0 && screen() == Screen::Dash) {
           target = Screen::About;
         }
-        else if (vertical && dy < 0 && screen == Screen::Nav)
+        else if (vertical && dy < 0 && screen() == Screen::Nav)
         {
           target = Screen::PhoneConnect;
         }
-        else if (vertical && dy < 0 && screen == Screen::About)
+        else if (vertical && dy < 0 && screen() == Screen::About)
         {
           target = Screen::Dash;
         }
-        else if (vertical && dy > 0 && screen == Screen::ElmConnect)
+        else if (vertical && dy > 0 && screen() == Screen::ElmConnect)
         {
-          target = elmReturnScreen;
+          target = screenState.elmReturn;
         }
-        else if (vertical && dy > 0 && screen == Screen::PhoneConnect)
+        else if (vertical && dy > 0 && screen() == Screen::PhoneConnect)
         {
-          target = phoneReturnScreen;
+          target = screenState.phoneReturn;
         }
         else if (horizontal)
         {
           // Свайп влево (dx < 0) листает карусель вперёд, вправо — назад.
-          target = carouselMainScreen(screen, dx < 0);
+          target = carouselMainScreen(screen(), dx < 0);
         }
 
-        if (target != screen) {
+        if (target != screen()) {
           touch.swipeHandled = true;
           touch.lastClick = now;
           SD_LOG("[UI] swipe %d,%d -> screen %d\n", (int)dx, (int)dy, (int)target);
@@ -2402,17 +2456,18 @@ void poll_touch() {
   int32_t adx = dx < 0 ? -dx : dx;
   int32_t ady = dy < 0 ? -dy : dy;
 
-  const bool isTap = now - touch.startedAt < 800 && adx < 24 && ady < 24;
+  const bool isTap = now - touch.startedAt < 800 && adx < TAP_MAX_SHIFT &&
+                     ady < TAP_MAX_SHIFT;
   // Двойной тап распознаётся по паре подряд идущих тапов не дальше 400 мс и
   // в той же половине экрана: два тапа «слева, справа» — это листание, а не
   // прыжок к краю.
   const bool secondTap = touch.lastTapAt && now - touch.lastTapAt <= 400;
   const bool sameHalf = touch.lastTapLeft == (touch.startX < SCREEN_CENTER_X);
-  if (isTap && screen != Screen::Drag && screen != Screen::Nav) {
+  if (isTap && screen() != Screen::Drag && screen() != Screen::Nav) {
     touch.lastTapAt = 0;
     touch.lastTapLeft = false;
   }
-  if (isTap && screen == Screen::Drag && secondTap) {
+  if (isTap && screen() == Screen::Drag && secondTap) {
     // Второй тап за 400 мс — сброс замера. Третий не продолжает серию.
     touch.lastTapAt = 0;
     touch.lastClick = now;
@@ -2420,7 +2475,7 @@ void poll_touch() {
     resetDragRun();
     return;
   }
-  if (isTap && screen == Screen::Nav && secondTap && sameHalf) {
+  if (isTap && screen() == Screen::Nav && secondTap && sameHalf) {
     // Nav: двойной тап — прыжок к краю списка. Одиночный тап листает по
     // одному, поэтому без этой ветки серия просто сдвинула бы экран на две
     // записи вместо перехода к самому свежему.
@@ -2448,9 +2503,9 @@ void poll_button() {
   if (level && !last && millis() - touch.lastClick > 250) {
     touch.lastClick = millis();
     SD_LOGln("[UI] button press");
-    bool modal = screen == Screen::ElmConnect || screen == Screen::About ||
-                 screen == Screen::PhoneConnect;
-    Screen target = modal ? Screen::Dash : otherMainScreen(screen);
+    bool modal = screen() == Screen::ElmConnect || screen() == Screen::About ||
+                 screen() == Screen::PhoneConnect;
+    Screen target = modal ? Screen::Dash : otherMainScreen(screen());
     switchScreen(target);
   }
   last = level;
@@ -2459,21 +2514,19 @@ void poll_button() {
 // Единая смена экрана. Любой экран перезаписал спрайт целиком, поэтому после
 // перехода принудительно инвалидируем статику и все кэши виджетов дашборда.
 void switchScreen(Screen next) {
-  if (screen == next) return;
-  Screen prev = screen;
-  if (next == Screen::ElmConnect && prev != Screen::ElmConnect) elmReturnScreen = prev;
+  if (screen() == next) return;
+  Screen prev = screen();
+  if (next == Screen::ElmConnect && prev != Screen::ElmConnect) screenState.elmReturn = prev;
   if (next == Screen::PhoneConnect && prev != Screen::PhoneConnect)
-    phoneReturnScreen = prev;
+    screenState.phoneReturn = prev;
   if (prev == Screen::Nav)
   {
     // При возврате на Nav — снова самое свежее и снова режим слежения:
     // пользователь уходил с экрана, «закреплённое» старое сообщение терять
     // смысла нет, а свежие за это время накопились.
-    navNoteSel = 0;
-    navNoteUidValid = false;
-    navNoteFollow = true;
+    nav.reset();
   }
-  screen = next;
+  screenState.cur = next;
   // Серия двойного тапа живёт внутри одного экрана: тап, которым ушли с Drag,
   // не должен через 300 мс «доклеиться» к тапу на Nav или About (там та же
   // пара означала бы сброс замера или кнопку WEB).
@@ -2510,7 +2563,7 @@ void switchScreen(Screen next) {
   drawn_dot_phase = -1;
   dirty = true;
 
-  if (screen == Screen::ElmConnect) {
+  if (screen() == Screen::ElmConnect) {
     connectTarget = "";
     // Экран нарисован здесь же и заканчивается flush(): флаги грязноты не ставим,
     // иначе ui_loop() в этом же такте нарисовал бы и вывел второй полный кадр.
@@ -2519,7 +2572,7 @@ void switchScreen(Screen next) {
     // Поиск/подключение живут в elmTask и продолжаются при любой навигации:
     // открытие или закрытие экрана не должно сбрасывать состояние сканера.
     draw_elm_screen();
-  } else if (screen == Screen::Drag) {
+  } else if (screen() == Screen::Drag) {
     drag_begin();
     dragSampleSeen = false;
     elm_set_race_mode(elm_is_connected());
@@ -2527,22 +2580,22 @@ void switchScreen(Screen next) {
     dragScreenDirty = false;
     lastDragDraw = millis();
     draw_drag_screen();
-  } else if (screen == Screen::Diag) {
+  } else if (screen() == Screen::Diag) {
     // Race и diag взаимно исключаются в elmTask: race важнее для замера.
     elm_set_diag_mode(true);
     diagScreenDirty = false;
     lastDiagDraw = millis();
     draw_diag_screen();
-  } else if (screen == Screen::About) {
+  } else if (screen() == Screen::About) {
     draw_about_screen();
   }
-  else if (screen == Screen::Nav)
+  else if (screen() == Screen::Nav)
   {
     navScreenDirty = false;
     last_nav_draw = millis();
     draw_nav_screen();
   }
-  else if (screen == Screen::PhoneConnect)
+  else if (screen() == Screen::PhoneConnect)
   {
     phoneScreenDirty = false;
     last_phone_draw = millis();
@@ -2715,14 +2768,14 @@ void ui_loop() {
     needFullFlush = true;
     // Выключение анимации действует сразу, включение — после перезагрузки.
     if (!gSettings.bootAnim) sweep_done = true;
-    if (screen == Screen::About) draw_about_screen();  // модель правится в вебе
-    else if (screen == Screen::ElmConnect) elm_screen_dirty = true;
-    else if (screen == Screen::Nav)
+    if (screen() == Screen::About) draw_about_screen();  // модель правится в вебе
+    else if (screen() == Screen::ElmConnect) elm_screen_dirty = true;
+    else if (screen() == Screen::Nav)
       navScreenDirty = true;
-    else if (screen == Screen::PhoneConnect)
+    else if (screen() == Screen::PhoneConnect)
       phoneScreenDirty = true;
-    else if (screen == Screen::Drag) dragScreenDirty = true;
-    else if (screen == Screen::Diag) diagScreenDirty = true;
+    else if (screen() == Screen::Drag) dragScreenDirty = true;
+    else if (screen() == Screen::Diag) diagScreenDirty = true;
   }
   perf_add(PERF_UI_SETUP, micros() - t);
 
@@ -2749,7 +2802,7 @@ void ui_loop() {
   }
 
   t = micros();
-  const Screen screenBeforeInput = screen;
+  const Screen screenBeforeInput = screen();
   poll_touch();
   poll_button();
   perf_add(PERF_UI_INPUT, micros() - t);
@@ -2757,14 +2810,14 @@ void ui_loop() {
   t = micros();
   // Снимок взят до обработки ввода. На входе в Drag он ещё с дашборда: такой
   // сэмпл мог бы сразу прервать замер (ELM LOST) или испортить интерполяцию.
-  if (screen == Screen::Drag && screenBeforeInput != Screen::Drag) haveSample = false;
+  if (screen() == Screen::Drag && screenBeforeInput != Screen::Drag) haveSample = false;
 
   // Подключившийся ELM прерывает анимацию: дальше значения приходят из OBD.
   // Отмечаем конец анимации, чтобы вернуться к частичному выводу кадра.
   if (connected && !sweep_done) sweep_done = true;
 
   // На Drag и Diag стартовая анимация не нужна: там свои данные или ELM.
-  if (screen != Screen::Drag && screen != Screen::Diag && !connected && !sweep_done &&
+  if (screen() != Screen::Drag && screen() != Screen::Diag && !connected && !sweep_done &&
       now - last_sweep_ms >= SWEEP_INTERVAL_MS) {
     last_sweep_ms = now;
 
@@ -2795,8 +2848,8 @@ void ui_loop() {
     }
   }
 
-  if ((!connected || screen == Screen::ElmConnect) && screen != Screen::Drag &&
-      screen != Screen::Diag && now - last_dot_ms >= DOT_PERIOD_MS) {
+  if ((!connected || screen() == Screen::ElmConnect) && screen() != Screen::Drag &&
+      screen() != Screen::Diag && now - last_dot_ms >= DOT_PERIOD_MS) {
     last_dot_ms = now;
     dot_phase = (dot_phase + 1) % 3;
     dirty = true;
@@ -2830,7 +2883,7 @@ void ui_loop() {
       foundNow != lastFound)
   {
     // Список изменился. Если открытое сообщение ещё активно, оно не должно
-    // прыгать: draw_nav_screen() восстановит navNoteSel по сохранённому UID и
+    // прыгать: draw_nav_screen() восстановит nav.sel по сохранённому UID и
     // сам вернётся к свежему, если запись закрыли.
     lastAncsStatus = stNow;
     lastNotes = notesNow;
@@ -2840,7 +2893,7 @@ void ui_loop() {
     phoneScreenDirty = true;
   }
 
-  if (screen == Screen::Drag) {
+  if (screen() == Screen::Drag) {
     // Профиль опроса должен следовать за подключением: если ELM инициализировался
     // уже после входа на Drag, флаг race-mode иначе остался бы выключенным.
     elm_set_race_mode(true);
@@ -2896,7 +2949,7 @@ void ui_loop() {
       dragScreenDirty = false;
       draw_drag_screen();
     }
-  } else if (screen == Screen::Diag) {
+  } else if (screen() == Screen::Diag) {
     // На всякий случай держим флаг включённым: если ELM инициализировался уже
     // после входа на экран, профиль применится на ближайшем такте elmTask.
     elm_set_diag_mode(true);
@@ -2905,7 +2958,7 @@ void ui_loop() {
       diagScreenDirty = false;
       draw_diag_screen();
     }
-  } else if (screen == Screen::ElmConnect) {
+  } else if (screen() == Screen::ElmConnect) {
     // Вывод всего экрана стоит ~50 мс; не делаем его на каждый шаг точек.
     if (elm_screen_dirty || now - last_elm_draw >= 600) {
       last_elm_draw = now;
@@ -2913,7 +2966,7 @@ void ui_loop() {
       draw_elm_screen();
     }
   }
-  else if (screen == Screen::Nav)
+  else if (screen() == Screen::Nav)
   {
     if (navScreenDirty || now - last_nav_draw >= 600)
     {
@@ -2922,7 +2975,7 @@ void ui_loop() {
       draw_nav_screen();
     }
   }
-  else if (screen == Screen::PhoneConnect)
+  else if (screen() == Screen::PhoneConnect)
   {
     if (phoneScreenDirty || now - last_phone_draw >= 600)
     {
@@ -2931,7 +2984,7 @@ void ui_loop() {
       draw_phone_screen();
     }
   }
-  else if (screen == Screen::About)
+  else if (screen() == Screen::About)
   {
     // Статическая: draw_about_screen() вызывается при входе и смене настроек.
     // Кнопка WEB оживает отдельно — радио поднимается в своей задаче.

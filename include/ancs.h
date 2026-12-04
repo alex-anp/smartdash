@@ -66,7 +66,9 @@ struct AncsNote {
   bool active;      // висит в шторке (для наружу не отдаётся, нужен дампу)
   char app[64];
   char title[128];
-  char subtitle[128];
+  // subtitle здесь намеренно нет: экран его не показывает, а /nav.log и строка
+  // ANCS SUB пишутся из Pending, где текст ещё лежит. На 99 записей поле
+  // стоило 12.6 КБ статической DRAM.
   char message[256];
 };
 

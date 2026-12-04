@@ -11,6 +11,7 @@
 
 #include <Arduino.h>
 #include <string.h>
+#include <esp_heap_caps.h>
 
 #include "config.h"
 #include "storage.h"
@@ -49,6 +50,16 @@ void report() {
               avgUs(snap[PERF_SERIAL]), snap[PERF_SERIAL].maxUs,
               avgUs(snap[PERF_LOG]), snap[PERF_LOG].maxUs,
               avgUs(snap[PERF_PERIOD]), snap[PERF_PERIOD].maxUs);
+  // Внутренняя DRAM: свободно сейчас и минимум с загрузки. Минимум показывает
+  // настоящий пик (AP + HTTP + BLE), который по статике из отчёта сборки не
+  // виден. PSRAM печатается отдельной строкой: спрайт и кольца ANCS живут там.
+  // Две строки, а не одна: storage_log() обрезает сообщение на 168 байтах.
+  storage_log("HEAP int free=%u min=%u B",
+              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+              (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
+  storage_log("HEAP psram free=%u min=%u B",
+              (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+              (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM));
 }
 
 }  // namespace
