@@ -1,0 +1,655 @@
+/*
+ * Данные ELM327: разбор ответов OBD-II и профили опроса.
+ *
+ * Модуль ничего не знает про BLE: он получает строку ответа от транспорта
+ * (elm_ble.cpp) и складывает разобранные значения в снимок DashData, который
+ * забирает UI. Здесь же живёт автомат опроса — какой PID спросить следующим:
+ *
+ *   Dash — быстрые PID как можно чаще, температура и напряжение по очереди
+ *          раз в SLOW_POLL_MS;
+ *   Drag — только обороты и скорость, медленные PID не запрашиваются вовсе;
+ *   Diag — обычный опрос Dash плюс редкий Mode 03, пока экран открыт.
+ *
+ * Адаптивная пауза после ответа тоже здесь: '>' в конце строки уже означает
+ * готовность, поэтому в норме паузы нет. Она растёт только если клон ответил по
+ * таймауту или без нужного PID, и медленно уменьшается после серии чистых
+ * ответов.
+ */
+#include "elm_internal.h"
+
+#include <ctype.h>
+#include <string.h>
+
+#include "storage.h"
+
+namespace elm {
+
+// Поля, которые видит автомат и транспорт: снимок для UI и режим multi-PID.
+// Всё остальное состояние опроса ниже и наружу не выходит.
+DashData dash;            // собирается только в elmTask
+bool useMultiPid = true;  // 010C0D даёт обороты и скорость за один ответ
+
+namespace {
+
+uint32_t lastDtcPoll = 0;     // когда последний раз спрашивали Mode 03
+bool requestDtcSoon = false;  // первый DTC уходит сразу после включения диагностики
+
+// '>' в конце ответа уже говорит, что ELM принял команду и готов к следующей.
+// Стартуем без паузы; дешёвые клоны иногда выдают '>' раньше, чем сбрасывают
+// приёмник команд, — тогда ответ приходит без 410C или по таймауту, и пауза
+// автоматически удваивается. После длинной серии удачных ответов она снова
+// уменьшается, чтобы не залипать на избыточной задержке после помехи.
+constexpr uint32_t POLL_GAP_MS = 0;
+constexpr uint32_t POLL_GAP_STEP_MS = 8;
+constexpr uint32_t POLL_GAP_MAX_MS = 120;
+constexpr uint8_t POLL_GOOD_TO_RELAX = 12;  // ~2 с удачных ответов перед уменьшением паузы
+constexpr uint32_t SLOW_POLL_MS = 1000;     // 0105 и ATRV по очереди: каждый раз в 2 с
+constexpr uint8_t MULTI_FAIL_LIMIT = 3;     // Столько ответов без 41 0C — и уходим на раздельные PID
+constexpr uint32_t DTC_POLL_MS = 5000;      // DTC опрашиваем раз в 5 с, только на экране диагностики
+constexpr uint32_t DTC_TIMEOUT_MS = 2000;   // ответ Mode 03 длиннее обычного PID
+constexpr uint8_t MAX_DTC = 8;              // сколько кодов помещается в снимке
+
+uint32_t lastPoll = 0;
+uint32_t pollGap = POLL_GAP_MS;       // адаптивная пауза: растёт только после сбоев
+uint8_t pollGoodStreak = 0;           // подряд удачных ответов перед уменьшением паузы
+uint32_t lastSlowPoll = 0;            // когда последний раз отправляли медленный запрос
+bool slowVoltageNext = false;         // false = следующий медленный запрос 0105, true = ATRV
+
+// Счётчики отката на раздельные PID и журнальные бюджеты внутренние: автомату
+// они не нужны.
+uint8_t multiFails = 0;               // ответы без 41 0C — сигнал к откату на раздельные запросы
+uint8_t pollLogBudget = 0;  // первые несколько ответов опроса пишем в журнал
+uint32_t statCount = 0;     // сэмплов с прошлого POLLSTAT
+uint32_t statRttSum = 0;
+uint32_t statRttMax = 0;
+uint32_t statSampleSum = 0;
+uint32_t statSampleMax = 0;
+uint32_t statLastSampleAt = 0;
+uint32_t statBad = 0;       // ответов без нужного PID / по таймауту
+
+uint8_t cmdPidStep = 0;
+bool fastPairHasRpm = false;  // раздельные 010C/010D: результат пары считаем один раз
+
+// Разбор ответов идёт только в elmTask. Буфер переиспользуется: локальные
+// String/vector в горячем цикле опроса (5–10 Гц) давали бы alloc/free на каждый
+// ответ и со временем фрагментировали кучу.
+String hexCompact;  // ответ без пробелов для поиска PID
+
+// Поиск ASCII-подстроки без создания копии String: ответы разбираются в elmTask
+// постоянно, а toUpperCase()/substring() в горячем пути давали alloc/free.
+bool containsIgnoreCase(const String& haystack, const char* needle) {
+  const size_t n = haystack.length();
+  const size_t m = needle ? strlen(needle) : 0;
+  if (m == 0) return true;
+  if (m > n) return false;
+  for (size_t i = 0; i + m <= n; ++i) {
+    size_t j = 0;
+    while (j < m) {
+      char a = haystack[i + j];
+      char b = needle[j];
+      if (a >= 'a' && a <= 'z') a = (char)(a - 'a' + 'A');
+      if (b >= 'a' && b <= 'z') b = (char)(b - 'a' + 'A');
+      if (a != b) break;
+      ++j;
+    }
+    if (j == m) return true;
+  }
+  return false;
+}
+
+}  // namespace
+
+// --- Контракт с автоматом: публикация снимка и распознавание ответов ---
+
+// Таймштамп ставим в BLE-задаче. Для ответа OBD берём середину интервала
+// запрос→ответ: значение EFI относится к моменту обработки команды, а не к моменту,
+// когда парсер дочитал последний байт. Для служебных снимков tx/rx остаются нулями.
+void pushData(const DashData& d, bool fromCmd) {
+  DashData snap = d;
+  const uint32_t now = millis();
+  if (fromCmd && cmdSentAt != 0) {
+    snap.t_tx_ms = cmdSentAt;
+    snap.t_rx_ms = now;
+    // Безопасная середина даже при переполнении millis(): разница < 2^31.
+    snap.t_ms = snap.t_tx_ms + (uint32_t)(now - snap.t_tx_ms) / 2;
+  } else {
+    snap.t_tx_ms = 0;
+    snap.t_rx_ms = 0;
+    snap.t_ms = now;
+  }
+  ui_set_data(snap);
+}
+
+bool respHasError(const String& s) {
+  return containsIgnoreCase(s, "ERROR") || containsIgnoreCase(s, "STOPPED") ||
+         containsIgnoreCase(s, "NO DATA");
+}
+
+// 0100 считается удачным только если пришел ответ сервиса 41 — иначе ELM
+// не нашёл ECU на выбранном протоколе, и нужно попробовать следующий.
+// Подстроку «41» в сыром ответе искать нельзя: на мёртвом протоколе в текст
+// попадают CAN-адреса вида 1DA1A041 и другой hex-мусор. Разбираем ответ на
+// токены (пробелы и переводы строк, `readCmdResult()` уже заменил CR на LF) и
+// требуем, чтобы токен именно начинался с «41»; префикс multi-frame «N:» снимаем.
+bool respHasPid(const String& s) {
+  if (respHasError(s)) return false;
+  const int n = s.length();
+  int i = 0;
+  while (i < n) {
+    while (i < n && (s[i] == ' ' || s[i] == '\n' || s[i] == '\t' || s[i] == '\r')) ++i;
+    int j = i;
+    while (j < n && s[j] != ' ' && s[j] != '\n' && s[j] != '\t' && s[j] != '\r') ++j;
+    if (j > i) {
+      int tokenStart = i;
+      for (int k = i; k < j; ++k) {
+        if (s[k] == ':') tokenStart = k + 1;
+      }
+      if (j - tokenStart >= 2 && s[tokenStart] == '4' && s[tokenStart + 1] == '1') {
+        return true;
+      }
+    }
+    i = j + 1;
+  }
+  return false;
+}
+
+namespace {
+
+// Пауза между запросами нужна только адаптерам, которые выдают '>' раньше, чем
+// готовы принять следующую команду. Такой ответ приходит по таймауту или без
+// нужного PID — тогда быстро уходим на большую задержку. Длинная серия чистых
+// ответов, наоборот, позволяет снова её уменьшить.
+void notePollResult(bool ok) {
+  const uint32_t prev = pollGap;
+  if (ok) {
+    if (pollGap > 0 && ++pollGoodStreak >= POLL_GOOD_TO_RELAX) {
+      pollGoodStreak = 0;
+      pollGap /= 2;
+    }
+  } else {
+    pollGoodStreak = 0;
+    statBad++;
+    pollGap = min(max(pollGap * 2, (uint32_t)POLL_GAP_STEP_MS), (uint32_t)POLL_GAP_MAX_MS);
+  }
+  if (pollGap != prev) storage_log("POLL gap=%u", pollGap);
+}
+
+
+int hexNibble(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+// Байт из двух hex-символов по индексу. Работает и с String, и с обычным
+// буфером разбора, не создавая временных строк.
+int hexByteAt(const char* s, size_t len, int idx) {
+  if (!s || idx < 0 || (size_t)idx + 1 >= len) return -1;
+  const int hi = hexNibble(s[idx]);
+  const int lo = hexNibble(s[idx + 1]);
+  return (hi < 0 || lo < 0) ? -1 : ((hi << 4) | lo);
+}
+
+int hexByte(const String& s, int idx) {
+  if (idx + 1 >= (int)s.length()) return -1;
+  return hexByteAt(s.c_str(), s.length(), idx);
+}
+
+// В ответе OBD могут быть пробелы, CRLF и эхо команды. Оставляем только hex-цифры;
+// для одного запроса с несколькими PID строку уплотняем один раз и ищем в ней
+// каждый pattern (0x40 | service, pid) по отдельности.
+void compactHex(const String& resp, String& compact) {
+  compact = "";
+  compact.reserve(resp.length());
+  for (size_t i = 0; i < resp.length(); i++) {
+    char c = resp[i];
+    if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))
+      compact += (char)toupper(c);
+  }
+}
+
+bool findPid(const String& compact, uint8_t service, uint8_t pid, int* bytes, size_t& count) {
+  count = 0;
+  char pat[6];  // 4 hex-цифры + '\0'; 6 убирает предупреждение format-truncation
+  snprintf(pat, sizeof(pat), "%02X%02X", service + 0x40, pid);
+  int pos = compact.indexOf(pat);
+  if (pos < 0) return false;
+  pos += 4;
+  while (pos + 1 < (int)compact.length() && count < 8) {
+    int b = hexByte(compact, pos);
+    if (b < 0) break;
+    bytes[count++] = b;
+    pos += 2;
+  }
+  return count != 0;
+}
+
+bool parsePid(const String& resp, uint8_t service, uint8_t pid, int* bytes, size_t& count) {
+  compactHex(resp, hexCompact);
+  return findPid(hexCompact, service, pid, bytes, count);
+}
+
+// Разбор ответа с двумя быстрыми PID. В пакетном ответе нет разделителей, поэтому
+// идём последовательно: после заголовка 41 <PID> пропускаем известное число байт
+// этого PID. Иначе байты оборотов, случайно равные 41 0D (~4187 об/мин),
+// принимались бы за заголовок скорости.
+struct FastPids {
+  bool hasRpm = false;
+  bool hasSpeed = false;
+  int rpmRaw = 0;
+  int speed = 0;
+};
+
+FastPids parseFastPids(const String& resp) {
+  compactHex(resp, hexCompact);
+  FastPids out;
+  int pos = 0;
+  while (pos + 3 < (int)hexCompact.length()) {
+    const int h = hexCompact.indexOf("41", pos);
+    if (h < 0) break;
+    const int pid = hexByte(hexCompact, h + 2);
+    int nbytes = 0;
+    if (pid == 0x0C) nbytes = 2;
+    else if (pid == 0x0D) nbytes = 1;
+    if (nbytes == 0 || h + 4 + 2 * nbytes > (int)hexCompact.length()) {
+      pos = h + 2;  // не наш PID (например, часть CAN-адреса) — ищем дальше
+      continue;
+    }
+    const int b0 = hexByte(hexCompact, h + 4);
+    if (pid == 0x0C) {
+      const int b1 = hexByte(hexCompact, h + 6);
+      if (b0 >= 0 && b1 >= 0) {
+        out.rpmRaw = b0 * 256 + b1;
+        out.hasRpm = true;
+      }
+    } else if (b0 >= 0) {
+      out.speed = b0;
+      out.hasSpeed = true;
+    }
+    pos = h + 4 + 2 * nbytes;
+  }
+  return out;
+}
+
+// ATRV возвращает что-то вроде "12.6V\r>". Берём первое десятичное число и
+// отбрасываем неправдоподобные значения (глубокий разряд / всплески зарядки).
+bool parseVoltage(const String& resp, float& volt) {
+  // Разбираем исходную строку без копий и replace(): ATRV вызывается регулярно,
+  // а каждый String в этом пути — это alloc/free в куче.
+  char buf[24] = {0};
+  int j = 0;
+  for (size_t i = 0; i < resp.length() && j < 23; i++) {
+    const char c = resp[i];
+    if ((c >= '0' && c <= '9') || c == '.') buf[j++] = c;
+    else if (c == 'V' || c == 'v' || c == ' ') continue;  // как старый replace("V"/" ")
+    else if (j > 0 && buf[j - 1] != '.') break;
+  }
+  const float v = atof(buf);
+  if (v <= 5.0f || v >= 20.0f) return false;
+  volt = v;
+  return true;
+}
+
+// Разбор ответа Mode 03. В ISO 14230 (KWP, наши ATSP5/ATSP4) после 43 сразу
+// идут пары байт кодов — байта-счётчика нет (он появляется только в CAN).
+// Якортимся на начало строки ответа, а не на indexOf("43"): 0x43 может быть
+// младшим байтом кода (P0143 = 01 43). Паддинг 00 00 / FF FF пропускаем.
+ElmDtcState parseDtcReply(const String& resp, ElmDtcInfo& out) {
+  out = ElmDtcInfo();
+  out.updatedAtMs = millis();
+
+  if (containsIgnoreCase(resp, "NO DATA")) {
+    out.state = ElmDtcState::NoData;
+    return out.state;
+  }
+  if (resp.indexOf('?') >= 0 || containsIgnoreCase(resp, "BUFFER FULL") ||
+      containsIgnoreCase(resp, "UNABLE TO CONNECT") || respHasError(resp)) {
+    out.state = ElmDtcState::Error;
+    return out.state;
+  }
+
+  // Строку режем по '\n'/'\r'/'>' прямо в исходном буфере, а compact собираем
+  // в фиксированный массив. String/substring/remove здесь давали несколько
+  // alloc/free на каждый ответ Mode 03 (раз в 5 с на экране диагностики).
+  const char* text = resp.c_str();
+  const size_t n = resp.length();
+  char compact[RX_RING_SIZE + 1];
+  bool sawReply = false;
+  size_t start = 0;
+  while (start <= n) {
+    size_t end = start;
+    while (end < n && text[end] != '\n' && text[end] != '\r' && text[end] != '>') ++end;
+    size_t lineStart = start;
+    size_t lineEnd = end;
+    start = end + 1;
+
+    while (lineStart < lineEnd && isspace((unsigned char)text[lineStart])) ++lineStart;
+    while (lineEnd > lineStart && isspace((unsigned char)text[lineEnd - 1])) --lineEnd;
+    if (lineEnd - lineStart == 2 && text[lineStart] == '0' && text[lineStart + 1] == '3')
+      continue;  // эхо команды при включённом ATE
+
+    // CAN multi-frame иногда приходит как "0: 43 ..."; у KWP его нет, но
+    // такая нормализация строки не мешает.
+    size_t colon = lineStart;
+    while (colon < lineEnd && text[colon] != ':') ++colon;
+    if (colon > lineStart && colon - lineStart < 4) {
+      lineStart = colon + 1;
+      while (lineStart < lineEnd && isspace((unsigned char)text[lineStart])) ++lineStart;
+    }
+
+    bool hexOnly = lineEnd - lineStart >= 2;
+    for (size_t i = lineStart; i < lineEnd && hexOnly; ++i) {
+      const char c = text[i];
+      hexOnly = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') ||
+                (c >= 'a' && c <= 'f') || c == ' ';
+    }
+    if (!hexOnly) continue;
+
+    size_t clen = 0;
+    for (size_t i = lineStart; i < lineEnd; ++i) {
+      const char c = text[i];
+      if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))
+        compact[clen++] = (char)toupper((unsigned char)c);
+    }
+    compact[clen] = '\0';
+
+    // Эхо, склеенное с ответом при ATL0: "0343 01 33 ...".
+    if (clen >= 6 && compact[0] == '0' && compact[1] == '3' &&
+        compact[2] == '4' && compact[3] == '3') {
+      memmove(compact, compact + 2, clen - 2);
+      clen -= 2;
+      compact[clen] = '\0';
+    }
+    if (clen >= 4 && memcmp(compact, "7F03", 4) == 0) {  // 7F 03 11 / 7F 03 12
+      out.state = ElmDtcState::Error;
+      return out.state;
+    }
+    if (clen < 4 || compact[0] != '4' || compact[1] != '3') continue;
+
+    sawReply = true;
+    // Шаг 4 hex-символа = 2 байта одного DTC. Не ищем "43" внутри строки.
+    for (int pos = 2; pos + 3 < (int)clen && out.count < MAX_DTC; pos += 4) {
+      const int hi = hexByteAt(compact, clen, pos);
+      const int lo = hexByteAt(compact, clen, pos + 2);
+      if (hi < 0 || lo < 0) break;
+      const uint16_t code = (uint16_t)((hi << 8) | lo);
+      if (code == 0x0000 || code == 0xFFFF) continue;  // паддинг
+      out.codes[out.count++] = code;
+    }
+  }
+
+  if (out.count) out.state = ElmDtcState::Ok;
+  else if (sawReply) out.state = ElmDtcState::Ok;  // ответ 43 без кодов
+  else out.state = ElmDtcState::Error;             // таймаут или мусор
+  return out.state;
+}
+
+// Профили опроса зависят от рабочего экрана:
+//   Dash — быстрые PID (обороты и скорость) как можно чаще; температура и
+//          напряжение чередуются раз в SLOW_POLL_MS (каждый раз в 2 с).
+//   Drag — только обороты и скорость, медленные PID не запрашиваются вовсе;
+//   Diag — обычный опрос Dash плюс редкий Mode 03, только пока экран открыт.
+// Разбор быстрых ответов общий для всех профилей: так откат 010C0D ->
+// 010C/010D (этот адаптер отвечает 7F 01 12) работает и во время замера.
+
+// Разобрать ответ на быстрый запрос. Возвращает true, когда сэмпл пора отдать
+// в UI: при 010C0D сразу, при раздельных PID — после ответа 010D (в нём оба
+// значения уже свежие).
+bool handleFastReply(const String& resp, bool fresh) {
+  if (useMultiPid) {
+    const FastPids p = parseFastPids(resp);
+    // Публикуем сэмпл только когда пришли оба PID. Иначе в Drag попадёт
+    // прошлый dash с новым t_ms, что испортит интерполяцию старта/финиша.
+    const bool valid = p.hasRpm && p.hasSpeed;
+    notePollResult(fresh && valid);
+    // Откат на раздельные PID — только когда пауза уже максимальна: иначе
+    // missing 410C может быть просто признаком слишком короткой паузы.
+    // Условия достаточно, если адаптер вообще что-то ответил: клоны, которые
+    // отдают «7F 01 12» или «SEARCHING…BUS INIT…?» без приглашения '>', иначе
+    // никогда не набрали бы MULTI_FAIL_LIMIT и в гонке остался бы неверный запрос.
+    const bool answered = resp.length() > 0;
+    if (answered && !p.hasRpm && pollGap >= POLL_GAP_MAX_MS) {
+      if (++multiFails >= MULTI_FAIL_LIMIT) {
+        useMultiPid = false;
+        cmdPidStep = 0;
+        // Сразу после отката приоритет у быстрых PID: медленные отложим.
+        lastSlowPoll = millis();
+        slowVoltageNext = false;
+        storage_save_no_multi_elm(pendingAddr);
+        storage_log("POLL multi-PID unsupported -> legacy 010C/010D/0105/ATRV");
+      }
+    } else if (p.hasRpm) {
+      multiFails = 0;
+    }
+    if (p.hasRpm) dash.rpm = p.rpmRaw / 4;
+    if (p.hasSpeed) dash.speed_kmh = p.speed;
+    return valid;
+  }
+
+  int bytes[8];
+  size_t nbytes = 0;
+  if (cmdPending == "010C") {
+    fastPairHasRpm = parsePid(resp, 0x01, 0x0C, bytes, nbytes) && nbytes >= 2;
+    if (fastPairHasRpm) dash.rpm = (bytes[0] * 256 + bytes[1]) / 4;
+    return false;  // ждём скорость; пара считается после ответа 010D
+  }
+  if (cmdPending == "010D") {
+    bool hasSpeed = false;
+    if (parsePid(resp, 0x01, 0x0D, bytes, nbytes) && nbytes >= 1) {
+      dash.speed_kmh = bytes[0];
+      hasSpeed = true;
+    }
+    // Пару считаем сэмплом только когда пришли оба PID. Иначе в Drag ушёл бы
+    // свежий t_ms со старыми оборотами (или наоборот) и интерполяция
+    // старта/финиша испортилась бы — как и в multi-PID ветке выше.
+    const bool valid = fastPairHasRpm && hasSpeed;
+    notePollResult(fresh && valid);
+    fastPairHasRpm = false;
+    return valid;
+  }
+  return false;  // useMultiPid мог переключиться посреди запроса
+}
+
+// Следующий быстрый запрос: одна команда на оба PID или две раздельные.
+const char* nextFastCmd() {
+  if (useMultiPid) return "010C0D";
+  const char* cmd = (cmdPidStep % 2 == 0) ? "010C" : "010D";
+  cmdPidStep++;
+  return cmd;
+}
+
+void handlePoll() {
+  if (!connected || initState != INIT_DONE) return;
+  static const char* legacyCmds[] = {"010C", "010D", "0105", "ATRV"};
+  uint32_t now = millis();
+
+  if (cmdState == CMD_WAIT) {
+    if (!readCmdResult(cmdResp)) return;
+    const bool fresh = cmdResp.indexOf('>') >= 0;
+    if (pollLogBudget > 0) {
+      storage_log("POLL %s -> %s", cmdPending.c_str(), cmdResp.c_str());
+      pollLogBudget--;
+    }
+    dash.connected = true;
+
+    // DTC — не сэмпл для дашборда: не зовём pushData() и не крутим pollGap,
+    // иначе NO DATA разогнал бы адаптивную паузу и испортил бы замер.
+    if (cmdPending == "03") {
+      ElmDtcInfo snap;
+      const ElmDtcState st = parseDtcReply(cmdResp, snap);
+      snap.state = st;
+      snap.updatedAtMs = now;
+      setDtc(snap);
+      storage_log("DTC state=%d n=%u", (int)st, (unsigned)snap.count);
+      lastPoll = now;
+      return;
+    }
+
+    const bool fast = cmdPending == "010C0D" || cmdPending == "010C" || cmdPending == "010D";
+    bool push = false;
+    if (fast) {
+      push = handleFastReply(cmdResp, fresh);
+    } else {
+      // Медленные PID есть только на основном экране.
+      int bytes[8];
+      size_t nbytes = 0;
+      if (cmdPending == "0105") {
+        if (parsePid(cmdResp, 0x01, 0x05, bytes, nbytes) && nbytes >= 1)
+          dash.coolant_c = bytes[0] - 40;
+      } else if (cmdPending == "ATRV") {
+        float v;
+        if (parseVoltage(cmdResp, v)) dash.volt = v;
+      }
+      // Для медленных запросов проверяем только таймаут: NO DATA у 0105 нормальна.
+      notePollResult(fresh);
+      push = true;
+    }
+    // При таймауте '>' нет — это не свежий ответ, середину интервала не используем.
+    if (push) pushData(dash, fresh);
+    // Реальный отклик оборотов/скорости: время запрос->ответ и интервал между
+    // сэмплами. PERF меряет только CPU, а здесь видно задержку самого OBD.
+    if (push && fresh && fast && cmdSentAt != 0) {
+      const uint32_t rtt = now - cmdSentAt;
+      statCount++;
+      statRttSum += rtt;
+      if (rtt > statRttMax) statRttMax = rtt;
+      if (statLastSampleAt != 0) {
+        const uint32_t dt = now - statLastSampleAt;
+        statSampleSum += dt;
+        if (dt > statSampleMax) statSampleMax = dt;
+      }
+      statLastSampleAt = now;
+    }
+    lastPoll = now;
+    return;
+  }
+
+  if (now - lastPoll < pollGap) return;
+  const char* cmd;
+  uint32_t tmo = 900;  // локальный: elm::cmdTimeout — таймаут уже отправленной команды
+  // DTC занимает уже существующий медленный слот: число команд в секунду не
+  // растёт, температура/напряжение получают одно обновление позже.
+  const bool slowDue = !raceMode && (now - lastSlowPoll >= SLOW_POLL_MS);
+  if (diagMode && slowDue && (requestDtcSoon || now - lastDtcPoll >= DTC_POLL_MS)) {
+    cmd = "03";
+    tmo = DTC_TIMEOUT_MS;
+    lastDtcPoll = now;
+    lastSlowPoll = now;
+    requestDtcSoon = false;
+  } else if (raceMode) {
+    // Экран замера: только обороты и скорость.
+    cmd = nextFastCmd();
+  } else if (useMultiPid) {
+    // Медленные параметры не вытесняют быстрые: между ними хотя бы секунда.
+    // Температура и напряжение чередуются, поэтому каждый приходит раз в 2 с.
+    if (now - lastSlowPoll >= SLOW_POLL_MS) {
+      cmd = slowVoltageNext ? "ATRV" : "0105";
+      slowVoltageNext = !slowVoltageNext;
+      lastSlowPoll = now;
+    } else {
+      cmd = "010C0D";
+    }
+  } else {
+    // Адаптер без multi-PID: обороты/скорость каждый цикл, температуру и
+    // напряжение — по очереди раз в SLOW_POLL_MS, как и в multi-PID-профиле.
+    if (now - lastSlowPoll >= SLOW_POLL_MS) {
+      cmd = legacyCmds[2 + (slowVoltageNext ? 1 : 0)];  // 0105 / ATRV
+      slowVoltageNext = !slowVoltageNext;
+      lastSlowPoll = now;
+    } else {
+      cmd = legacyCmds[cmdPidStep % 2];  // 010C / 010D
+      cmdPidStep++;
+    }
+  }
+  if (!sendCmdAsync(cmd, tmo)) lastPoll = now;  // чтобы не было частого повтора
+}
+
+}  // namespace
+
+// --- Хуки автомата в состояние опроса ---
+
+// Старт AT-инициализации: новый адаптер, опрос начинается с чистого листа.
+void obdOnInitStart(const String& addr) {
+  pollLogBudget = 0;
+  pollGap = POLL_GAP_MS;
+  pollGoodStreak = 0;
+  lastSlowPoll = millis();
+  slowVoltageNext = false;
+  clearDtc();
+  lastDtcPoll = millis();
+  requestDtcSoon = diagMode;  // если диагностика уже открыта — опросим сразу
+  // Если адаптер уже «провалил» 010C0D, не повторяем зондирование при каждой
+  // загрузке: оно стоит несколько секунд адаптивной паузы после старта.
+  useMultiPid = !storage_get_no_multi_elm().equalsIgnoreCase(addr);
+  multiFails = 0;
+}
+
+// Инициализация подтверждена ответом 0100: первые ответы пишем в журнал, а
+// первый быстрый запрос уходит сразу, медленные подождут SLOW_POLL_MS.
+void obdOnInitDone() {
+  pollLogBudget = 8;
+  lastSlowPoll = millis();
+  pollGap = POLL_GAP_MS;
+  pollGoodStreak = 0;
+}
+
+// Начало новой попытки подключения: поток опроса прошлого линка уже неактуален.
+void obdOnConnectStart() { fastPairHasRpm = false; }
+
+// Включение/выключение профиля диагностики. При уходе с экрана старые коды не
+// показываем; при входе первый DTC уходит на ближайшем такте.
+void obdOnDiagChanged(bool diag) {
+  requestDtcSoon = diag;
+  if (diag) {
+    lastSlowPoll = 0;
+  } else {
+    clearDtc();
+    lastDtcPoll = 0;
+  }
+}
+
+// Смена профиля опроса. Вызывается только когда адаптер свободен: недособранный
+// ответ прошлой команды уже выброшен (bleResetCommand), счётчики обнулены.
+void obdOnProfileChanged() {
+  cmdPidStep = 0;
+  fastPairHasRpm = false;
+  lastPoll = 0;
+}
+
+// Новый линк или отключение пользователем: снимок дашборда сбрасывается, чтобы
+// на экране не остались значения прошлого подключения. Незавершённая пара
+// 010C/010D тоже забывается: её второй половины уже не будет.
+void obdOnLinkReset(bool diag) {
+  dash = {};
+  dash.connected = false;
+  fastPairHasRpm = false;
+  clearDtc();
+  requestDtcSoon = diag;
+  pushData(dash);
+}
+
+// Обрыв связи: значения прошлого соединения больше не действительны.
+void obdOnLinkLost() {
+  dash.connected = false;
+  pushData(dash);
+}
+
+// Такт опроса: одна команда в пути, разбор ответа или выбор следующей.
+void obdPoll() { handlePoll(); }
+
+// Раз в 5 с — реальная задержка адаптера: время запрос→ответ и
+// интервал между сэмплами. PERF меряет CPU задачи, а здесь видно сам OBD.
+void obdPollStatReport() {
+  if (statCount) {
+    storage_log("POLLSTAT n=%u rtt=%u/%u sample=%u/%u bad=%u gap=%u multi=%d",
+                statCount, statRttSum / statCount, statRttMax,
+                statSampleSum / statCount, statSampleMax, statBad,
+                pollGap, useMultiPid ? 1 : 0);
+  }
+  statCount = statRttSum = statRttMax = 0;
+  statSampleSum = statSampleMax = statBad = 0;
+  statLastSampleAt = 0;
+}
+
+}  // namespace elm

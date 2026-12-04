@@ -24,6 +24,11 @@ ESP32-S3 прибор Honda Dunk AF78 на PlatformIO/Arduino. Один env: `jc
 
 - BLE (скан, коннект, GATT discovery, AT-init, опрос OBD) живёт в `elmTask` на **core 0**.
   `loop()` (UI + web + USB Serial) — на core 1 и не должен ждать радио-операций.
+- Драйвер разрезан на три файла с общим внутренним заголовком `include/elm_internal.h`
+  (всё состояние и хуки — в `namespace elm`): `src/elm_ble.cpp` — транспорт (скан,
+  GATT, кольцо ответов, `sendCmdAsync`/`readCmdResult`), `src/elm_obd.cpp` — разбор
+  PID/DTC и профили опроса, `src/elm327.cpp` — автомат, план повторов и `elmTask`.
+  Публичный фасад — только `include/elm327.h`, его `elm_*()` — тонкие обёртки.
 - Публичные `elm_*()` только выставляют volatile-флаги; разбирает их `elm_loop()`.
   Не вызывать NimBLE API из UI/web: блокировки до сотен мс замораживают тач.
 - Колбэки NimBLE (`notifyCB`, `ScanCB`, `ClientCB`) работают в задаче хоста и тоже
@@ -83,7 +88,7 @@ ESP32-S3 прибор Honda Dunk AF78 на PlatformIO/Arduino. Один env: `jc
   по `ui` (с подучастками setup/input/draw), `elm`, `web`, `serial`, стоимость самой
   записи (`log`) и интервал между входами в `loop()` (`period=avg/max`).
   Источник — `src/perf.cpp`; запись лога попадает в `period`, а не в длительность UI.
-- Раз в 5 с во время активного опроса OBD `src/elm327.cpp` пишет `POLLSTAT`:
+- Раз в 5 с во время активного опроса OBD `src/elm_obd.cpp` пишет `POLLSTAT`:
   `n`, `rtt=avg/max` (запрос→ответ по `010C`/`010D`), `sample=avg/max` (интервал
   между сэмплами в UI), `bad`, текущий `gap` и `multi`. `PERF_ELM` меряет только
   CPU BLE-задачи, а `POLLSTAT` — реальную задержку адаптера.

@@ -297,6 +297,7 @@ smartdash/
 │   ├── display.h         # Интерфейс LovyanGFX
 │   ├── dragrace.h        # Конечный автомат замера разгона
 │   ├── elm327.h          # Публичный API BLE/ELM
+│   ├── elm_internal.h    # Внутренний контракт модулей драйвера ELM
 │   ├── screenshot.h      # Отладочная выгрузка кадра по USB
 │   ├── settings.h        # Пользовательские настройки в NVS
 │   ├── storage.h         # NVS + журнал на LittleFS
@@ -306,7 +307,9 @@ smartdash/
 │   ├── main.cpp          # setup()/loop()
 │   ├── display.cpp       # Настройка ST77916, подсветки и CST816S
 │   ├── dragrace.cpp      # Холостые -> старт -> отметки 10 км/ч -> результат
-│   ├── elm327.cpp        # BLE-задача, AT-команды, парсинг PID
+│   ├── elm327.cpp        # Автомат ELM: AT-инициализация, план повторов, задача
+│   ├── elm_ble.cpp       # Транспорт ELM: скан, GATT, кольцо ответов, команды
+│   ├── elm_obd.cpp       # Разбор PID/DTC и профили опроса OBD
 │   ├── screenshot.cpp    # Команда 'scr', порционная передача кадра + CRC
 │   ├── settings.cpp      # Загрузка/сохранение настроек, ограничения значений
 │   ├── storage.cpp       # Последний ELM, замеры, журнал подключений

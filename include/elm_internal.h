@@ -1,0 +1,150 @@
+#ifndef ELM_INTERNAL_H
+#define ELM_INTERNAL_H
+
+// Внутренний контракт модулей драйвера ELM327. Наружу (в остальную прошивку)
+// торчит только include/elm327.h, всё, что объявлено здесь, нужно трём файлам
+// драйвера между собой:
+//
+//   elm_ble.cpp — транспорт: скан, подключение, GATT, кольцо ответов, команды;
+//   elm_obd.cpp — данные: разбор PID/DTC, профили опроса, снимок для UI;
+//   elm327.cpp  — автомат: AT-инициализация, пауза радио, план повторов, задача.
+//
+// Всё живёт в одной задаче elmTask на core 0 (колбэки NimBLE только ставят
+// флаги), поэтому общее состояние объявлено здесь как extern, а не спрятано за
+// аксессорами: лишний вызов на горячем пути опроса ничего не даёт.
+
+#include <Arduino.h>
+#include <NimBLEDevice.h>
+#include <freertos/FreeRTOS.h>
+
+#include "elm327.h"
+#include "ui.h"
+
+// Тайминги и размеры, общие для транспорта и автомата.
+constexpr uint32_t SCAN_TIME_MS = 4000;
+constexpr uint32_t CMD_TIMEOUT_MS = 1200;
+constexpr size_t RX_RING_SIZE = 512;  // кольцо ответов адаптера
+constexpr size_t MAX_FOUND = 8;       // строк в списке найденных устройств
+
+enum InitState { INIT_IDLE, INIT_SEND, INIT_WAIT, INIT_DONE, INIT_FAIL };
+enum CmdState { CMD_IDLE, CMD_WAIT };
+
+// Всё, что нужно сразу трём файлам драйвера, лежит в namespace elm: наружу он не
+// виден, а глобальные имена вроде client/connected/found не мешают остальной
+// прошивке. Публичный фасад elm_*() (include/elm327.h) — тонкие обёртки в конце
+// elm327.cpp и elm_ble.cpp.
+namespace elm {
+
+// --- Состояние транспорта (elm_ble.cpp) ---
+extern NimBLEClient* client;
+extern NimBLERemoteCharacteristic* chrWrite;
+extern NimBLERemoteCharacteristic* chrNotify;
+
+extern volatile bool connected;
+extern volatile bool connecting;
+extern volatile bool doConnect;
+extern volatile bool needScanRestart;
+extern volatile bool requestScanStart;
+extern uint32_t connectStartedAt;
+
+extern String pendingAddr;       // адрес текущей попытки, при успехе — в NVS
+extern uint8_t pendingAddrType;  // тип адреса текущей попытки
+extern uint8_t targetType;       // тип адреса сохранённого адаптера
+extern bool targetTypeKnown;     // false = старая запись NVS без типа
+
+// Колбэки NimBLE работают в задаче хоста и только выставляют эти флаги.
+extern volatile bool linkLost;
+extern volatile bool linkLostWasConnected;
+extern volatile int linkLostReason;
+extern volatile bool connectFailed;
+extern volatile int connectFailErr;
+extern volatile bool scanEndedNoMatch;
+
+// Снимок активного соединения и мьютекс: linked/proto заполняет автомат после
+// 0100, поэтому они видны и за пределами транспорта. Массив найденных устройств
+// и снимок DTC наружу не выходят — их читают только обёртки elm_get_*().
+extern ElmConnectedInfo linked;
+extern portMUX_TYPE foundMux;
+
+// Кольцо ответов: notifyCB() пишет байты, elmTask собирает их в rxBuf.
+extern String rxBuf;
+extern String cmdResp;     // результат readCmdResult()
+extern String cmdPending;  // команда, ответ на которую сейчас ждём
+extern CmdState cmdState;
+extern uint32_t cmdSentAt;   // millis() отправки текущей команды
+extern uint32_t cmdTimeout;  // её таймаут
+
+// --- Состояние автомата (elm327.cpp) ---
+extern volatile int initState;
+extern volatile bool raceMode;  // экран замера: только обороты и скорость
+extern volatile bool diagMode;  // экран диагностики: обычный опрос + DTC
+extern volatile bool intentionalDisconnect;  // onDisconnect не должен считать это неудачей MAC
+
+// --- Состояние разбора OBD (elm_obd.cpp) ---
+extern DashData dash;     // снимок для UI, собирается в elmTask
+extern bool useMultiPid;  // 010C0D даёт обороты и скорость за один ответ
+
+// Планирование повторов: автомат владеет планом, транспорт только читает флаги.
+void setStatus(ElmStatus s);
+void noteTargetFailure();
+void scheduleRetry(bool immediate, bool directNext);
+
+// --- Контракт транспорта ---
+void clearFound();
+void getTarget(char* out, size_t len);
+void setTarget(const String& addr);
+void clearTarget();
+void useOwnScan();
+
+// Выбор пары write/notify-характеристик и обмен AT-командами.
+bool pickChars(NimBLEClient* c);
+bool sendCmdAsync(const char* cmd, uint32_t timeoutMs = CMD_TIMEOUT_MS);
+bool readCmdResult(String& resp);
+void resetRxRing();
+void bleResetCommand();     // отбросить недособранный ответ и текущую команду
+void bleClearPendingAdv();  // снять найденное устройство, ещё не отданное в connect
+
+bool connectToAdv();
+bool connectToSavedAddr();
+
+// Снимок DTC хранится рядом со снимком найденных устройств: один мьютекс,
+// одна точка публикации. Пишет опрос (elm_obd.cpp), читают обёртки elm_get_*().
+void clearDtc();
+void setDtc(const ElmDtcInfo& snap);
+
+// --- Контракт разбора OBD ---
+bool respHasError(const String& s);
+bool respHasPid(const String& s);
+void pushData(const DashData& d, bool fromCmd = false);
+
+// Хуки автомата в состояние опроса: сбросы при инициализации, смене профиля и
+// обрыве связи. Держат поля опроса внутри elm_obd.cpp.
+void obdOnInitStart(const String& addr);
+void obdOnInitDone();
+void obdOnConnectStart();
+void obdOnDiagChanged(bool diag);
+void obdOnProfileChanged();
+void obdOnLinkReset(bool diag);
+void obdOnLinkLost();
+void obdPoll();
+void obdPollStatReport();
+
+// --- Точки входа автомата (elm327.cpp), вызываются публичными обёртками ---
+void initDriver();
+void requestScan();
+void requestConnectSaved(const String& addr);
+void requestConnect(const String& addr);
+bool isConnected();
+void setRaceMode(bool enabled);
+void setDiagMode(bool enabled);
+void setPaused(bool paused);
+bool isPaused();
+ElmStatus getStatus();
+
+// Транспорт зовёт её после успешного GATT discovery и выбора характеристик:
+// дальше автомат сам ведёт AT-инициализацию (см. handleInit).
+void finishConnect();
+
+}  // namespace elm
+
+#endif

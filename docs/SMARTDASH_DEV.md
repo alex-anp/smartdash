@@ -21,7 +21,7 @@
 - BLE scan/connect/AT state machine runs on core 0; UI + web run on core 1
 - The NimBLE radio has a single owner: `elm_set_paused(true)` releases the ELM client and
   the shared scan object so `lib/ancs` can use them, and ANCS issues its first BLE call
-  only after `elm_is_paused()`. `useOwnScan()` in `src/elm327.cpp` restores the ELM scan
+  only after `elm_is_paused()`. `useOwnScan()` in `src/elm_ble.cpp` restores the ELM scan
   callbacks before every scan start, because `NimBLEDevice::getScan()` is device-wide
 - `src/perf.cpp` writes `PERF` lines every `PERF_REPORT_MS` (5 s): average/max for
   `ui` (with setup/input/draw sub-lanes), `elm`, `web`, `serial`, the cost of the
@@ -35,7 +35,7 @@
 - [x] PlatformIO build/upload confirmed on board
 - [x] Touch/controller and backlight behavior confirmed
 - [x] Minimal dashboard UI implemented in `src/ui.cpp`
-- [x] BLE scan/connect + AT init implemented in `src/elm327.cpp`
+- [x] BLE scan/connect + AT init implemented in `src/elm_ble.cpp` and `src/elm327.cpp`
 - [x] OBD polling: screen-dependent profiles — Dash requests fast PIDs as often as
   possible plus `0105`/`ATRV` alternating once per second (each parameter every 2 s);
   Drag requests only RPM and speed; Diag adds a Mode 03 DTC query every 5 s while
@@ -142,7 +142,7 @@ Re-add it together with the first code that actually parses or emits JSON.
   a double tap (two taps within 400 ms) resets the run: the unfinished CSV is
   removed and the automaton goes back to waiting for idle. Other taps are ignored.
   In race mode
-  `elm327.cpp` polls only RPM and speed: `010C0D` when the adapter supports it,
+  `elm_obd.cpp` polls only RPM and speed: `010C0D` when the adapter supports it,
   otherwise alternating `010C`/`010D` (some clones answer `7F 01 12` to the
   combined request). A sample is published in the split mode only after `010D`
   and only when both values are fresh, so the CSV never carries a new speed with
