@@ -1,167 +1,616 @@
-# SmartDash Dev Notes
+# SmartDash — заметки по разработке
 
-## Board
+Инженерная документация: сборка, архитектура, драйвер ELM327, рендеринг, журналы и
+инструменты. Пользовательское описание прибора — в `README.md`.
+Смежные документы: `docs/SETTINGS.md` — инвентарь настроек, `docs/NAV_DEV.md` — план
+режима навигации (ANCS + iPhone), `AGENTS.md` — неочевидные правила работы с кодом.
 
-- JC3636W518C / ESP32-S3R8, 1.8" round 360x360 IPS, ST77916 QSPI, CST816S touch
-- Vendor docs/examples: `JC3636W518EN/` (gitignored, local reference)
-- Pinout source: `JC3636W518EN/2-Program Example/Demo_Arduino_V1.0/ST77916_LVGL_DEMO/pincfg.h`
+## Плата
 
-## Vehicle
+- JC3636W518C / ESP32-S3R8, 1.8" круглый 360×360 IPS, ST77916 QSPI, тач CST816S
+- Документация/примеры вендора: `JC3636W518EN/` (в gitignore, локальный референс)
+- Источник распиновки: `JC3636W518EN/2-Program Example/Demo_Arduino_V1.0/ST77916_LVGL_DEMO/pincfg.h`
 
-- Honda Dunk AF78, 4-pin Honda diagnostic connector
-- Adapter: Honda 4 pin -> OBD2 for ELM327
-- Redline: 8000 RPM; tachometer full scale: 12000 RPM
+## Мотоцикл
 
-## Key constraints
+- Honda Dunk AF78, 4-pin диагностический разъём Honda
+- Переходник: Honda 4 pin → OBD2 для ELM327
+- Красная зона: 8000 об/мин; полная шкала тахометра: 12000 об/мин
 
-- ESP32-S3 has **no Bluetooth Classic** - ELM327 must be BLE compatible
-- Display is QSPI ST77916 360x360, not SPI GC9A01
-- `Serial.printf` over USB CDC can block ~800 ms, so runtime logs are disabled
-  unless `-DSMARTDASH_SERIAL_DEBUG=1` is added to `build_flags`
-- BLE scan/connect/AT state machine runs on core 0; UI + web run on core 1
-- The NimBLE radio has a single owner: `elm_set_paused(true)` releases the ELM client and
-  the shared scan object so `lib/ancs` can use them, and ANCS issues its first BLE call
-  only after `elm_is_paused()`. `useOwnScan()` in `src/elm_ble.cpp` restores the ELM scan
-  callbacks before every scan start, because `NimBLEDevice::getScan()` is device-wide
-- `src/perf.cpp` writes `PERF` lines every `PERF_REPORT_MS` (5 s): average/max for
-  `ui` (with setup/input/draw sub-lanes), `elm`, `web`, `serial`, the cost of the
-  report itself (`log`), and the maximum interval between `loop()` entries (`period`).
-  LittleFS writes are included in `period`, not in UI duration; sampling itself is
-  just `micros()` + a spinlock. `src/storage.cpp` keeps `/elm.log` open between
-  writes, because open/close per line cost tens of milliseconds
+## Ключевые ограничения
 
-## Current status
+- ESP32-S3 **не имеет Bluetooth Classic** — ELM327 должен быть BLE-совместимым
+- Дисплей QSPI ST77916 360×360, не SPI GC9A01
+- `Serial.printf` по USB CDC может блокировать ~800 мс, поэтому постоянный журнал идёт
+  в LittleFS, а `SD_LOG` по умолчанию no-op; включать только `-DSMARTDASH_SERIAL_DEBUG=1`
+  в `build_flags`
+- Скан/подключение/AT-автомат работает на core 0; UI и веб — на core 1
+- Радио NimBLE имеет одного владельца: `elm_set_paused(true)` освобождает ELM-клиент и
+  общий объект скана для `lib/ancs`, а ANCS делает первый BLE-вызов только после
+  `elm_is_paused()`. `useOwnScan()` из `src/elm_ble.cpp` возвращает колбэки скана ELM
+  перед каждым стартом, потому что `NimBLEDevice::getScan()` один на всё устройство
+- `src/perf.cpp` раз в `PERF_REPORT_MS` (5 с) пишет строки `PERF`: среднее/макс по
+  `ui` (с подучастками setup/input/draw), `elm`, `web`, `serial`, стоимость самой записи
+  (`log`) и максимальный интервал между входами в `loop()` (`period`). Запись в LittleFS
+  попадает в `period`, а не в длительность UI; сэмплирование — только `micros()` и
+  спинлок. `src/storage.cpp` держит `/elm.log` открытым между вызовами, потому что
+  open/close на каждую строку стоят десятки миллисекунд
 
-- [x] PlatformIO build/upload confirmed on board
-- [x] Touch/controller and backlight behavior confirmed
-- [x] Minimal dashboard UI implemented in `src/ui.cpp`
-- [x] BLE scan/connect + AT init implemented in `src/elm_ble.cpp` and `src/elm327.cpp`
-- [x] OBD polling: screen-dependent profiles — Dash requests fast PIDs as often as
-  possible plus `0105`/`ATRV` alternating once per second (each parameter every 2 s);
-  Drag requests only RPM and speed; Diag adds a Mode 03 DTC query every 5 s while
-  the screen is open; automatic fallback to separate `010C`/`010D` if
-  multi-PID is unsupported (the adapter answers `7F 01 12` to `010C0D`)
-- [x] Display update: incremental RPM arc and dirty-rectangle sprite pushes instead of full-frame flush
-- [x] One-shot startup sweep, no endless demo
-- [x] Navigation: from Dash swipe up opens ELM Monitor, swipe down opens About (former read-only Settings); swipe down on ELM and swipe up on About go back; from Nav swipe up opens Phone Monitor, swipe down is ignored; swipe left cycles Dash -> Drag -> Diag -> Nav -> Dash forward, swipe right cycles it backward; vertical swipes ignored on Drag/Diag/Nav; BOOT always moves one step forward
-- [x] ELM Monitor shows scan results while searching/connecting, and connected adapter
-  info (name, address, address type, protocol, RSSI, uptime) once AT init is done;
-  opening the screen does not start a scan, `Scan` button does
-- [x] NVS storage for last connected ELM MAC, address type, name and drag results
-- [x] Persistent ELM connection log in LittleFS (`log`, `log all`, `clear` over USB)
-- [x] Drag screen: idle wait, speed-based launch, 10 km/h splits, per-target best; every
-  raw sample is saved to its own CSV in `/drag/` (last 20 runs)
-- [x] Diag screen: already supported values (RPM, speed, coolant, voltage) plus stored
-  DTC status/list from Service 03; `elm_set_diag_mode()` is a flag-only API, DTC is
-  fetched in `elmTask` under `foundMux` and read by UI via `elm_get_dtc()`
-- [x] Wi-Fi AP with a shared page style: root with SETTINGS / DRAG LOG / ELM LOG buttons,
-  mobile-friendly config form at `/settings` (POST + PRG redirect), drag page at `/drag`
-  with VIEW / DOWNLOAD / DELETE buttons in one row per run, a chart+table viewer at
-  `/drag-view?n=...`, CSV download (`/drag-csv?n=...&dl=1`), single-run deletion
-  (`/drag-delete?n=...&name=...`), and log page at `/log` with text endpoint
-  `/elm-log`. Catch-all DNS + probing redirects form a captive portal that opens the root
-  page on connect
-- [x] WEB button on the About screen starts/stops AP, DNS and HTTP; `web_set_enabled()`
-  saves `cfg_web_enabled` and restores it on boot (default off, radio down when off).
-  The radio switch itself takes hundreds of ms, so it runs in a short-lived task
-  pinned to core 0; `web_loop()` picks up the result and writes `webRunning`,
-  the CSRF token and NVS from the UI task, then redraws About via
-  `ui_web_state_changed()`. While it runs, the button shows STARTING/STOPPING and
-  `web_loop()` does not call `handleClient()`
-- [x] Values persisted in NVS: RPM max/redline, coolant/voltage thresholds, boot animation
-  toggle, model name (defaults in `config.h`, inventory in `docs/SETTINGS.md`).
-  On-device About shows device info and the WEB button only; web saves call
-  `ui_settings_changed()` to force a full redraw
-- [ ] Remaining settings (units, zone colors, Drag/ELM parameters)
-- [ ] Navigation mode, stage P3 (nav log) — see `docs/NAV_DEV.md`. Stages P0/P2
-  (transport + passive Nav screen with the Phone Monitor modal) plus P3:
-  every collected notification is written to its own `/nav.log` (NAVS on the
-  Notification Source event, NAVD with the assembled texts; rotation at
-  512 KB, its own mutex so ancsTask writes never wait for an `/elm.log`
-  upload), exposed over USB (`nav notelog [all]`, `nav noteclear`) and the web
-  (`/nav` page, `/nav-log` text endpoint, CSRF-protected clear). `nav note
-  app=... title=... msg=...` injects a fake notification through the same
-  pipeline (script: `tools/sim_nav.py`). Verified live with an iPhone on
-  2026-12-02: after pairing, full texts (app/title/msg, Cyrillic + emoji)
-  arrive and render on the Nav screen — see the NAV_DEV notes about the
-  pairing window and buffer sizing before touching this code
-- NimBLE trap found on hardware: `NimBLEDevice::createServer()` breaks advertising
-  when its `start()` lands on an active GAP procedure — `NimBLEAdvertising::start()` ->
-  `NimBLEServer::start()` -> `resetGATT()` -> `ble_svc_gap_init()`, while
-  `ble_gatts_reset()` returns `EBUSY` during a scan/advertising/connection, so the stack
-  hits `assert failed: ble_svc_gap_init` and reboots. ANCS therefore creates the server
-  in `ancs_init()` but starts it itself (`ensureServer()`) only when no scan, advertising
-  or connection is active; afterwards `NimBLEAdvertising::start()` sees `m_gattsStarted`
-  and skips `resetGATT()`. The server is needed for
-  `NimBLEServer::getClient(connHandle)`: over the incoming iPhone link the device stays
-  a peripheral while acting as the ANCS GATT client. Incoming connections are also
-  watched with `NimBLEDevice::setCustomGapHandler` (`ble_gap_conn_find()` gives the peer
-  address; the connect event carries only `conn_handle`)
-- [x] Test with a real ELM327: connection, AT init and data reception confirmed
-- [x] `010C0D` multi-PID support used with automatic legacy fallback
+## Сборка и прошивка
 
-## PlatformIO
+`pio` не в PATH — использовать полный путь:
 
-- Env: `jc3636w518c` in `platformio.ini`
-- Build: `~/.platformio/penv/bin/pio run`
-- Upload: `~/.platformio/penv/bin/pio run -t upload`
-- Port is auto-detected (Linux: `/dev/ttyACM0`)
-- `pio device monitor` requires an interactive stdin; use a normal terminal
-  monitor if output is piped/redirected
+```bash
+# Сборка
+~/.platformio/penv/bin/pio run -e jc3636w518c
 
-## Libraries
+# Сборка + заливка (порт определяется автоматически)
+~/.platformio/penv/bin/pio run -e jc3636w518c -t upload
+```
 
-- LovyanGFX 1.3.0 (display + touch) — resolved from `^1.2.7`
-- NimBLE-Arduino 2.5.2 (BLE ELM327; 2.x avoids the core 3.x crash of NimBLE 1.4.3)
-  — resolved from `^2.1.0`
-- WiFi + WebServer (built-in)
-- Preferences (built-in)
+- Env: `jc3636w518c` в `platformio.ini`
+- Порт: Linux `/dev/ttyACM0`, macOS `/dev/cu.usbmodem*`
+- На Linux без группы `dialout` в текущей сессии:
+  `sg dialout -c '~/.platformio/penv/bin/pio run -e jc3636w518c -t upload'`
+- `pio device monitor` требует интерактивного stdin; при перенаправлении вывода
+  используйте обычный последовательный монитор
+- Тестов, CI и линтеров нет; проверка = успешная сборка, поведение проверяется на железе
 
-ArduinoJson was dropped from `lib_deps` on 2026-11-30: no source file included it.
-Re-add it together with the first code that actually parses or emits JSON.
+## Зависимости
 
-## UI snapshot
+В `platformio.ini` версии заданы минимальными (`^`), платформа `espressif32` без явной
+фиксации. Фактически проверено: espressif32 8.0.0 / LovyanGFX 1.3.0 / NimBLE 2.5.2.
 
-- Outer RPM arc: continuous fill, radii 160..176, 150°..390°, zones 8k/10k;
-  active rpm uses 70% of the zone color, the inactive part 10% (see `RPM_*_BRIGHTNESS`);
-  scale ends are square;
-  the hot end carries a red radial strip 2 px outside and 9 px inside the arc (to RPM scale outer edge)
-  (`RPM_MARKER_*`), moved incrementally with the fill and clipped to the scale
-  angles (also drawn at 0 rpm)
-- Inner scale: ticks every 1000 rpm, labels every 2000 rpm, radii 138..150
-- Speed: 0..99 seven-segment digits; 0..9 uses one centered digit
-- Bottom: coolant color thresholds <60 / 60..90 / >90, voltage <11 / 11..12 / 12..15 / >15
-  (defaults; editable in the web form at `/settings`)
+| Библиотека | Проверенная версия | Назначение |
+|---|---|---|
+| PlatformIO / Arduino-ESP32 | espressif32 8.0.0 | Среда и фреймворк |
+| LovyanGFX | 1.3.0 | Дисплей ST77916 QSPI и тач |
+| NimBLE-Arduino | 2.5.2 | BLE ELM327 (2.x избегает краха NimBLE 1.4.3 на core 3.x) |
+| WiFi + WebServer | встроенные | Wi-Fi AP и HTTP |
+| Preferences | встроенная | NVS |
 
-- ELM status: three blinking dots while searching, `ELM OK` when connected
-- ELM Monitor screen: scan list before connection; connected-adapter details after
-  `ELM CONNECTED` (refreshed every 600 ms, so uptime ticks)
-- Drag screen: fixed `DRAG MOD` title, status line between title and timer, line
-  `speed - ss.cc` (live during the run, reached speed on finish), 10 rows
-  (`km/h | time | split`). The run ends at the selected limit or on an RPM drop;
-  a double tap (two taps within 400 ms) resets the run: the unfinished CSV is
-  removed and the automaton goes back to waiting for idle. Other taps are ignored.
-  In race mode
-  `elm_obd.cpp` polls only RPM and speed: `010C0D` when the adapter supports it,
-  otherwise alternating `010C`/`010D` (some clones answer `7F 01 12` to the
-  combined request). A sample is published in the split mode only after `010D`
-  and only when both values are fresh, so the CSV never carries a new speed with
-  a stale RPM. Samples carry `t_ms` = midpoint of the request/response interval
-  (`t_tx_ms`/`t_rx_ms` are its bounds) and `DashData` snapshots
-  are copied under a mutex so the UI never renders a half-updated sample.
+ArduinoJson удалён из `lib_deps` 2026-11-30: ни один файл его не включал. Возвращать
+только вместе с первым кодом, который реально парсит или отдаёт JSON.
 
-## Wiring notes
+## Статус реализации
 
-- Power: Type-C (DC/DC 12 V -> 5 V on the bike)
-- BT to ELM327 over BLE, auto-connect to last saved MAC
-- Wi-Fi AP `SmartDash-<id>` / `smartdash` (http://192.168.4.1) serves the root page with
-  SETTINGS / DRAG LOG / ELM LOG buttons, the config form at `/settings`, the drag page at
-  `/drag` (VIEW opens `/drag-view?n=...` with speed/rpm chart and sample table,
-  DOWNLOAD uses `/drag-csv?n=...&dl=1`, DELETE removes one run) and the log page at `/log`
-  (VIEW/DOWNLOAD at `/elm-log`, the latter with `?dl=1`); `DNSServer` in catch-all mode plus
-  redirects for `/generate_204`,
-  `/hotspot-detect.html`, `/connecttest.txt` and `onNotFound` make a captive portal, so a
-  phone opens the root page right after joining the AP. The AP is off by default and is
-  toggled by the WEB button on the About screen (`cfg_web_enabled`).
-  Defaults are in `config.h`, saved values in `cfg_*` NVS keys.
-- UI: navigation gestures and the WEB toggle; config fields are edited from a phone
+- [x] Сборка/прошивка PlatformIO подтверждены на плате
+- [x] Тач, контроллер и подсветка проверены
+- [x] Дашборд реализован в `src/ui.cpp`
+- [x] BLE скан/подключение + AT-инициализация: `src/elm_ble.cpp` и `src/elm327.cpp`
+- [x] Опрос OBD с профилями по экрану: Dash запрашивает быстрые PID максимально часто
+  плюс `0105`/`ATRV` по очереди раз в секунду; Drag — только обороты и скорость;
+  Diag добавляет Mode 03 раз в 5 с, пока экран открыт; автоматический откат на
+  раздельные `010C`/`010D`, если multi-PID не поддерживается
+- [x] Инкрементальное обновление: дуга RPM заливается по участкам, на панель уходят
+  только «грязные» прямоугольники вместо полного кадра
+- [x] Одноразовый пробег шкал при включении, без бесконечной демонстрации
+- [x] Навигация: с Dash вверх — ELM Monitor, вниз — About; с ELM вниз и с About вверх —
+  назад; с Nav вверх — Phone Monitor, вниз игнорируется; свайп влево/вправо листает
+  карусель Dash → Drag → Diag → Nav → Dash; вертикальные свайпы на Drag/Diag/Nav
+  игнорируются; BOOT всегда делает шаг вперёд
+- [x] ELM Monitor показывает результаты скана, пока идёт поиск/подключение, и данные
+  активного адаптера (имя, адрес, тип адреса, протокол, RSSI, uptime) после AT-инициализации;
+  вход на экран скан не запускает — это делает кнопка `Scan`
+- [x] NVS: последний адрес/тип/имя ELM и результаты заездов
+- [x] Постоянный журнал ELM в LittleFS (`log`, `log all`, `clear` по USB)
+- [x] Drag: ожидание холостых, старт по скачку оборотов, отметки 10 км/ч, best на каждую
+  цель; каждый сырой сэмпл пишется в свой CSV в `/drag/` (последние 20 заездов)
+- [x] Diag: обороты, скорость, температура, напряжение и сохранённые DTC (Mode 03);
+  `elm_set_diag_mode()` только ставит флаг, DTC забирается в `elmTask` под `foundMux`
+  и читается UI через `elm_get_dtc()`
+- [x] Wi-Fi AP в одном стиле: корень с SETTINGS / DRAG LOG / ELM LOG, форма `/settings`
+  (POST + PRG-редирект), страница `/drag` с VIEW / DOWNLOAD / DELETE в один ряд,
+  график `/drag-view?n=...`, скачивание `/drag-csv?n=...&dl=1`, удаление
+  `/drag-delete?n=...&name=...`, журнал `/log` и текст `/elm-log`; catch-all DNS и
+  редиректы probing-путей дают captive portal
+- [x] Кнопка WEB на About включает/выключает AP, DNS и HTTP; `web_set_enabled()`
+  сохраняет `cfg_web_enabled` и восстанавливает состояние при загрузке (по умолчанию
+  выключено, радио снято). Переключение радио занимает сотни мс, поэтому выполняется в
+  короткоживущей задаче на core 0; `web_loop()` забирает результат и из UI-задачи пишет
+  `webRunning`, CSRF-токен и NVS, затем перерисовывает About через
+  `ui_web_state_changed()`. Пока идёт переключение, кнопка показывает STARTING/STOPPING,
+  а `web_loop()` не вызывает `handleClient()`
+- [x] В NVS сохраняются RPM max/redline, пороги температуры/напряжения, флаг стартовой
+  анимации и имя модели (дефолты в `config.h`, инвентарь в `docs/SETTINGS.md`).
+  About показывает данные устройства и кнопку WEB; сохранение из веба вызывает
+  `ui_settings_changed()` для полной перерисовки статики
+- [ ] Остальные настройки (единицы, цвета зон, параметры Drag/ELM)
+- [ ] Фильтрация выбросов и явный таймаут обновления данных
+- [ ] Режим навигации, этап P3 (журнал Nav) — см. `docs/NAV_DEV.md`. Этапы P0/P2
+  (транспорт + пассивный экран Nav с окном Phone Monitor) и P3: каждое собранное
+  уведомление пишется в `/nav.log` (NAVS на событие Notification Source, NAVD с
+  собранными текстами; ротация на 512 КБ, свой мьютекс, чтобы записи ancsTask не ждали
+  выгрузку `/elm.log`), доступно по USB (`nav notelog [all]`, `nav noteclear`) и в вебе
+  (`/nav`, текст `/nav-log`, очистка под CSRF). `nav note app=... title=... msg=...`
+  подаёт фейковое уведомление тем же конвейером (`tools/sim_nav.py`). Проверено живым
+  iPhone 2026-12-02: после спаривания полные тексты (app/title/msg, кириллица и эмодзи)
+  приходят и рисуются на экране Nav — перед правками конвейера читайте заметки NAV_DEV
+  про окно спаривания и размеры буферов
+- [x] Проверка с реальным ELM327: подключение, AT-инициализация и приём данных
+  подтверждены
+- [x] Multi-PID `010C0D` используется с автоматическим откатом на legacy
+
+## Архитектура ПО
+
+```
+smartdash/
+├── platformio.ini        # Конфигурация PlatformIO
+├── include/
+│   ├── config.h          # Пины, константы экрана и мотоцикла
+│   ├── display.h         # Интерфейс LovyanGFX
+│   ├── dragrace.h        # Конечный автомат замера разгона
+│   ├── elm327.h          # Публичный API BLE/ELM
+│   ├── elm_internal.h    # Внутренний контракт модулей драйвера ELM
+│   ├── perf.h, sim.h     # Метрики PERF и тестовый режим sim
+│   ├── screenshot.h      # Отладочная выгрузка кадра по USB
+│   ├── settings.h        # Пользовательские настройки в NVS
+│   ├── storage.h         # NVS + журнал на LittleFS
+│   ├── ui.h              # Данные дашборда и UI-API
+│   ├── ancs_host_impl.h  # Мост lib/ancs -> UI
+│   ├── font_digits.h, segment_digits.h, *_icon.h
+│   │                     # Сгенерированные шрифты, цифры и иконки
+│   └── web.h             # Wi-Fi AP / WebServer
+├── src/
+│   ├── main.cpp          # setup()/loop(), USB Serial и кольцо уведомлений Nav
+│   ├── display.cpp       # Настройка ST77916, подсветки и CST816S
+│   ├── dragrace.cpp      # Холостые -> старт -> отметки 10 км/ч -> результат
+│   ├── elm327.cpp        # Автомат ELM: AT-инициализация, план повторов, задача
+│   ├── elm_ble.cpp       # Транспорт ELM: скан, GATT, кольцо ответов, команды
+│   ├── elm_obd.cpp       # Разбор PID/DTC и профили опроса OBD
+│   ├── perf.cpp          # Строки PERF: длительности UI/ELM/web/serial, period
+│   ├── screenshot.cpp    # Команда 'scr', порционная передача кадра + CRC
+│   ├── settings.cpp      # Загрузка/сохранение настроек, ограничения значений
+│   ├── sim.cpp           # Тестовый режим sim: снимки без адаптера
+│   ├── storage.cpp       # Последний ELM, замеры, журнал подключений
+│   ├── ui.cpp            # Рендер, анимация, тач/свайпы, экраны
+│   ├── segment_digits.cpp, temp_icon.cpp, snowflake_icon.cpp, battery_icon.cpp
+│   │                     # Сгенерированные из масок цифры и иконки
+│   ├── font_digits.cpp   # BMPfont шкалы RPM
+│   ├── ancs_host_impl.cpp # Склейка lib/ancs с UI (кольцо уведомлений)
+│   └── web.cpp           # AP, корень, /settings, /log, /elm-log, /drag*, /nav*
+├── lib/ancs/             # ANCS + Phone Monitor (BLE-клиент к iPhone)
+├── docs/                 # SETTINGS.md, NAV_DEV.md, SMARTDASH_DEV.md, images/
+├── tools/                # sim_*.py, screenshot.py, маски и генераторы
+└── README.md             # Пользовательское описание прибора
+```
+
+Потоки данных:
+
+```
+ELM327 (BLE) -> elmTask (core 0) -> DashData+t_ms -> snapshot -> ui_loop() (core 1) -> PSRAM sprite -> display
+                                      \-> dragrace.cpp (сэмплы, отметки, результат) -> NVS/журнал
+```
+
+Порядок `setup()`: `storage_init` → display → ui → web → elm → ancs. Менять нельзя: NVS
+должен быть открыт до чтения сохранённого адреса ELM, а `ancs_init()` идёт после
+`elm_init()`, потому что `NimBLEDevice::init()` вызывается там и второй раз не вызывается.
+
+## Рендеринг и UI
+
+- Внешняя дуга RPM: сплошная заливка, радиусы 160..176, 150°..390°, зоны 8k/10k;
+  активная часть использует 70% цвета зоны, неактивная — 10% (`RPM_*_BRIGHTNESS`);
+  концы шкалы квадратные; горячий конец несёт красную радиальную полоску 2 px снаружи
+  и 9 px внутри дуги (`RPM_MARKER_*`), двигается инкрементально вместе с заливкой и
+  обрезается углами шкалы (рисуется и при 0 об/мин)
+- Внутренняя шкала: риски каждые 1000, подписи каждые 2000 об/мин, радиусы 138..150;
+  цифры — `lgfx::BMPfont RPM_Digits` из `src/font_digits.cpp` (только `0..9`, 15×18 px,
+  геометрия по `reference/font.png` / `tools/digits-mask.txt`)
+- Стрелка RPM рисуется по сглаженному `shownRpm` (τ=250 мс на рост, τ=600 мс на падение),
+  поэтому джиттер OBD не дёргает дугу; на свежей статике значение приравнивается к цели
+- Скорость: 0..99, процедурный seven-segment рендер `draw_seg_digit()`; 0..9 — один
+  разряд по центру; подпись `km/h` в статике по правому краю младшего разряда
+- Низ: пороги температуры <60 / 60..90 / >90, напряжения <11 / 11..12 / 12..15 / >15
+  (дефолты, правятся в веб-форме `/settings`)
+- Статус ELM: три мигающие точки при поиске, `ELM OK` при подключении, `ELM OFF` пока
+  радио отдано телефону
+- ELM Monitor: список скана до подключения; данные активного адаптера после
+  `ELM CONNECTED`, обновление не чаще раза в 600 мс, потому что полный вывод занимает
+  около 50 мс
+- Статика рисуется один раз; динамика перерисовывается только при изменении значения
+  (для напряжения — с порогом 0.05 В). На панель уходят «грязные» прямоугольники через
+  `pushSprite()`; полный кадр — только при смене экрана и после перерисовки статики.
+  `pushImageDMA()`/`pushSprite()` идут через один `Panel_LCD::writeImage()`, который не
+  транспонирует данные, а отдаёт логическое окно в `setWindow()` — поворот панели
+  (MADCTL) делает контроллер, поэтому 0/90/180/270 выводятся одинаково
+- Свайп определяется во время движения пальца: порог 60 px, длительность до 1 с; после
+  обработанного свайпа тап подавляется, чтобы случайное нажатие не меняло состояние
+- Заставки-логотипа нет: первый кадр дашборда появляется в первом такте `loop()`, BLE
+  начинает подключение без задержки 700 мс; при включённом `BOOT ANIM` вместо заставки
+  разыгрывается одноразовая анимация шкал. Анимация: RPM `0 → 12000 → 0`, скорость
+  `99 → 0`, температура `99 → 0` шагом 5, напряжение `16.0 → 0` шагом 0.5 В
+- About показывает название `SmartDash` и модель (как на бывшей заставке), плату
+  `JC3636W518C`, геометрию/контроллер экрана, дату сборки прошивки и кнопку WEB;
+  значения настроек с него убраны — поля правит только веб-форма
+
+### Блок температуры и напряжения
+
+Нижний блок собирается в одном из двух вариантов, переключатель в `platformio.ini`
+(`build_flags`, `-DSMARTDASH_BOTTOM_STYLE=0/1`):
+
+- `0` — LCD: оранжевая подсветка и чёрные сегменты;
+- `1` — LED: чёрный фон, активные сегменты оранжевые, неактивные тёмно-серые, как у
+  цифр скорости. Иконки температуры и батареи остаются на местах и меняют цвет по
+  порогам. Без данных иконка температуры голубая (0 °C ниже порога), батареи — красная
+  (0.0 В ниже 11 В). В `platformio.ini` сейчас включён вариант `1`.
+
+Цифры и иконки рисуются из редактируемых текстовых масок: `tools/segment-digit-mask.txt`,
+`tools/temp-mask.txt`, `tools/snowflake-mask.txt`, `tools/battery-mask.txt`
+(один `#` = один пиксель). В маске цифр правится только `DIGIT ALL` — остальные цифры,
+включая третью единицу для `100…199 °C`, генератор считает из него по битам abcdefg.
+После правки запустить соответствующий `tools/generate_segment_digits.py`,
+`tools/generate_temp.py`, `tools/generate_snowflake.py` или `tools/generate_battery.py`
+и пересобрать прошивку.
+
+Температура выводится двумя цифрами и третьим разрядом для `100…199 °C`; старший разряд
+напряжения — только `1` для `10.0…19.9 В`. Эти сегменты всегда видны тусклыми и
+загораются только в своём диапазоне. Отрицательная температура — снежинка вместо
+градусника и модуль значения; знак «°» рисуется цветом активных цифр. Нет данных —
+отдельное значение `COOLANT_NO_DATA` из `include/ui.h`, выводится как `0 °C`.
+
+### Drag
+
+- Фиксированный заголовок `DRAG MOD`, строка статуса между заголовком и таймером,
+  строка `speed - ss.cc` (живая во время заезда, достигнутая скорость после финиша),
+  10 строк `km/h | time | split`
+- Автомат: устойчивые холостые 1500–2500 об/мин не менее 800 мс → старт по скачку
+  оборотов (выше 2500 и минимум на `RPM_JUMP=600` больше последнего холостого сэмпла).
+  Скорость в запуске не участвует, время до трогания входит в результат
+- Разгазовка на месте (сброс оборотов без прохождения ни одной отметки 10 км/ч) —
+  `DragAbort::NoLaunch`: CSV удаляется, в NVS и журнал ничего не пишется
+- Двойной тап (два тапа за 400 мс) сбрасывает замер: незавершённый CSV удаляется,
+  автомат возвращается в ожидание холостых. Остальные тапы игнорируются
+- В race-режиме `elm_obd.cpp` опрашивает только обороты и скорость: `010C0D`, если
+  адаптер поддерживает, иначе `010C`/`010D` по очереди. Сэмпл в раздельном режиме
+  отдаётся только после `010D` и только когда оба значения свежие, поэтому CSV не несёт
+  новый `t_ms` со старыми оборотами
+- Сэмпл несёт `t_ms` = середину интервала запрос→ответ (`t_tx_ms`/`t_rx_ms` — границы);
+  снимки `DashData` копируются под мьютексом, чтобы UI не рисовал полусэмпл
+- Строка «скорость - время»: цифра 24×36, сегмент 4 px; три разряда под скорость
+  (`055`) и четыре под таймер (`05.35`, после 100 с — минуты через `:`). Неактивный
+  разряд серый (`0x4208`), активные сегменты белые. Без ELM, симуляции и сохранённого
+  результата вся строка сразу серая; в Waiting/Armed активен только младший разряд
+  скорости, таймер виден целиком (`0 - 0.00`); во время заезда ведущие нули не гасятся
+  (`0.05` целиком белый). После финиша остаются максимальная скорость и время её
+  достижения
+
+Сырые сэмплы от Armed до финиша пишутся в отдельный CSV на каждый заезд:
+`/drag/0001_t60_b52.csv` (номер, цель, загрузка), колонки
+`t_ms,tx_ms,rx_ms,rpm,speed_kmh,event,total_cs,splits`. Последняя строка — `RESULT` или
+`ABORT:<причина>` со splits. Хранятся последние 20 заездов (`DRAG_MAX_FILES`). Список
+файлов каталога держится в кэше `dragCache` и правится инкрементально в
+begin/reset/remove/clear: перечисление каталога стоит десятки мс, а
+`storage_drag_begin()` вызывается из UI-задачи ровно на переходе в Armed — в момент
+боевого старта замера. В `/elm.log` остаётся только итог `DRAG <target>,...`; best —
+отдельно на каждую цель.
+
+`/drag-view?n=<индекс>` рисует график скорости и оборотов со шкалой времени. Таблица
+показывает только RPM/SPEED/TIME, нулевые сэмплы пропущены (один до старта). Дробная
+часть скорости оценена по сглаженным оборотам внутри интервала с одинаковой целой
+скоростью: наклон берётся по окну ±10 сэмплов (не по разности соседних групп — джиттер
+оборотов давал выбросы), дробь ограничена [0,1), затем всё сглажено и интерполировано на
+сетку 50 мс; итоговая строка показывает максимум скорости и момент его достижения.
+
+### Nav
+
+- Вторая строка — счётчик `MESSAGE N/M`: позиция показанного сообщения и число активных
+  записей в шторке телефона (без сообщений `0/0`)
+- Каждое уведомление — три блока: приложение (оранжевым), тема (белым), текст с переносом
+  по словам (до 6 строк по 24 символа, не влезшее помечается `...`). iPhone отдаёт до
+  255 байт на атрибут, локальные буферы: app 64, title 128, message 256 байт
+- Список — кэш активных уведомлений: `Removed` гасит запись, `Added`/`Modified` по тому
+  же UID обновляют текст на месте, перерисовка идёт по `ancs_notes_version()`, а не по
+  счётчику; при новом линке кольцо очищается (iOS пришлёт pre-existing)
+- Пока пользователь не листал, экран в режиме слежения (`nav.follow` в `NavContext`):
+  всегда показывает позицию 0. Одиночный тап снимает слежение, возврат на позицию 0 или
+  двойной тап справа включает снова; листание живёт в `nav.sel`, привязано к UID
+  `nav.uid` и сбрасывается при уходе с экрана
+- Внизу — индикатор телефона (`PHONE OFF`, `PHONE` с мигающими точками, `PHONE ON` при
+  живом соединении). Кольцо задаётся приложением (`ancs_set_capacity()`,
+  `NAV_NOTE_RING` в `main.cpp`), читается по одной через `ancs_get_note()`
+- Уход с Nav телефон не отключает; пока телефон держит радио, ELM Monitor показывает
+  `PHONE HOLDS RADIO` и кнопку `To ELM`, а индикатор на Dash — `ELM OFF`
+
+## BLE и ELM327
+
+Вся BLE-работа вынесена в задачу FreeRTOS `elmTask` на core 0. `loop()` (UI + веб +
+USB Serial) живёт на core 1 и не должен ждать радио-операций. Публичные `elm_*()` только
+выставляют volatile-флаги; разбирает их `elm_loop()`. Колбэки NimBLE (`notifyCB`,
+`ScanCB`, `ClientCB`) работают в задаче хоста и тоже только ставят флаги (`linkLost`,
+`connectFailed`, `scanEndedNoMatch`, `pendingAdv`).
+
+Драйвер разрезан на три файла с общим внутренним заголовком `include/elm_internal.h`
+(состояние и хуки в `namespace elm`): `elm_ble.cpp` — транспорт, `elm_obd.cpp` — разбор
+PID/DTC и профили опроса, `elm327.cpp` — автомат, план повторов и `elmTask`. `chrWrite`/
+`chrNotify`, `dash`, `cmdState` и поля плана повтора (`retryAt`/`reconnectGap`/
+`steadyUntil`) имеет право менять только `elmTask`; иначе `sendCmdAsync()` в момент
+обрыва разыменовывает освобождённую характеристику, а `pushData()` отдаёт рваный снимок.
+Ответы адаптера идут в кольцо `rxRing[512]` без аллокаций; `rxBuf` наполняет и разбирает
+только `elmTask` через `drainRxRing()`.
+
+### Последовательность инициализации
+
+```
+ATZ
+ATE0
+ATL0
+ATS0
+ATH0
+ATSP5   -> 0100   (ISO 14230-4 KWP, fast init)
+ATSP4   -> 0100   (ISO 14230-4 KWP, slow init / 5 baud)
+ATSP0   -> 0100   (автоопределение, запасной вариант)
+```
+
+Следующий протокол пробуется только если `0100` не вернул `41 ...` (`STOPPED`, `ERROR`,
+`NO DATA` или таймаут). `ATZ` получает таймаут 2.5 с, базовые AT — 1.2 с, `0100` — 6–8 с,
+поскольку KWP-инициализация у клонов ELM327 идёт медленно. Адрес сохраняется в NVS только
+после подтверждённого `0100`.
+
+Полный GATT discovery обязателен. Приоритет характеристик: `FFF1=Notify / FFF2=Write`;
+для Vgate/iCar — профиль `18F0` (`write=2AF1`, `notify=2AF0`). Fallback
+`write=0x2a00 / notify=0xfff1` **не работает**: AT-команды не доходят, инициализация
+висит на `Initializing ELM...`.
+
+### Подключение
+
+- Имя устройства считается совместимым, если содержит `OBD`, `ELM`, `V-LINK`,
+  `VEEPEAK`, `OBDLINK` или `VGATE`
+- Дополнительно проверяются UUID `FFF0`, `FFE0`, `6E400001`
+- Для UART-профиля ищутся `FFF1`/`FFF2` или Nordic UART Service
+- Сначала используется адрес из NVS с типом адреса, ретраи 2→60 с; после трёх неудач
+  прошивка переходит к поиску любого совместимого адаптера
+- Адрес успешного устройства сохраняется в NVS (`smartdash` / `last_elm`), имя —
+  в `last_elm_name`
+- При потере связи поиск перезапускается с интервалом 3 с (`setConnectTimeout` в NimBLE
+  задаётся в мс)
+- Список `found` отсортирован по убыванию RSSI: при каждом обновлении запись сдвигается
+  вверх/вниз. `ElmConnectedInfo` вытягивается в UI через `elm_get_connected()` и
+  показывается только после завершённой AT-инициализации
+
+### Цикл опроса
+
+Быстрая пара — обороты и скорость — запрашивается одним запросом:
+
+```
+010C0D   -> 410C A B 410D C
+              RPM = (A * 256 + B) / 4
+              Speed = C
+```
+
+`0105` (температура) и `ATRV` (напряжение, принимается 5–20 В) чередуются отдельными
+запросами раз в секунду, то есть каждый параметр обновляется раз в 2 с. Медленные
+параметры не вытесняют быстрые.
+
+`>` в конце ответа уже означает готовность адаптера — дополнительная пауза не
+выдерживается, следующий запрос уходит на следующем такте задачи (~2 мс). Если клон
+отвечает по таймауту или без `41 0C`, пауза автоматически удваивается (8→16→…→120 мс),
+а после ~2 с чистых ответов снова уменьшается. Ответом считается любая непустая строка,
+а не только строка с `>`: иначе клоны, отдающие `7F 01 12` или `SEARCHING…BUS INIT…?`
+без приглашения, никогда не набрали бы порог, и race-режим вечно слал бы неподдерживаемый
+`010C0D`. Не возвращать фиксированную паузу после каждого запроса и не ставить
+температуру в общий пакет — это главная причина «скачков» показаний.
+
+Если адаптер не поддерживает несколько PID в одном запросе, после трёх ответов без
+`41 0C` драйвер переходит к раздельному опросу `010C / 010D / 0105 / ATRV`. Событие
+пишется в журнал как `POLL multi-PID unsupported -> legacy ...`. На тестовом адаптере
+`010C0D` не поддерживается (ответ `7F 01 12`), поэтому `useMultiPid=false` и опрос идёт
+раздельными запросами; MAC адаптера с этим свойством хранится в NVS `elm_no_multi`,
+чтобы не зондировать заново на каждой загрузке.
+
+Ожидаемая частота оборотов/скорости — 5–10 Гц и выше, в зависимости от адаптера и
+протокола; температура и напряжение — 0.5 Гц. Раз в 5 с во время активного опроса
+`src/elm_obd.cpp` пишет `POLLSTAT`: `n`, `rtt=avg/max`, `sample=avg/max`, `bad`,
+текущий `gap` и `multi`.
+
+На экране Diag тот же опрос дополняется `03` (Mode 03, сохранённые DTC) раз в 5 с. Запрос
+занимает существующий медленный слот, поэтому число команд в секунду не растёт; на
+KWP/ISO 14230 после `43` идут пары байт кодов без байта-счётчика (счётчик есть только в
+CAN), `00 00` — паддинг. `NO DATA` трактуется как «кодов нет», `7F 03 ...` и таймаут —
+как «ответа нет». DTC не попадает в сэмплы дашборда и заезда и не влияет на адаптивную
+паузу. Race-режим и диагностический профиль взаимно исключаются.
+
+## Журнал подключений (ELM)
+
+Журнал пишется в LittleFS (раздел `spiffs` из `default_16MB.csv`), поэтому переживает
+поездку, выключение питания и перезагрузку. `/elm.log` растёт до **1 МБ** (~5–6 тыс.
+строк), затем становится `/elm.prev.log` — суммарно до ~2 МБ истории. Формат строки:
+`b<номер загрузки> t<секунды>.<мс> <событие>`. Пишутся `BOOT`, `SCAN`, `MATCH`,
+`CONNECT`, `GATT`, `CHARS`, `AT`, `PROTO`, `INIT`, первые 8 ответов опроса, итог каждого
+запроса DTC (`DTC state=... n=...`) и неудачи по сохранённому MAC. Номер загрузки `bN`
+позволяет отличить события до и после перезапуска; журнал не зависит от
+`SMARTDASH_SERIAL_DEBUG`.
+
+Просмотр:
+
+- **По USB:** `log` — последние 16 КБ; `log all` — весь журнал; `clear` — очистить.
+  Чтение идёт порциями, поэтому запись новых событий не блокируется надолго.
+- **По Wi-Fi:** страница `/log` с кнопками; `/elm-log` — хвост 32 КБ, `?all=1` — весь
+  файл, `?dl=1` — скачивание (`elm-tail.log` / `elm-full.log`). Очистка — только
+  `POST /elm-log` с `action=clear` и CSRF-токеном, после неё редирект на
+  `/log?cleared=1`; `GET ?clear=1` ничего не делает.
+
+## Журнал навигации (ANCS)
+
+Режим навигации пишет поток уведомлений iPhone в `/nav.log` (`/nav.prev.log` при
+ротации; порог **512 КБ** — раздел LittleFS один на оба журнала и заезды).
+Это датасет для парсера манёвров: на каждое событие Notification Source идёт строка
+`NAVS uid=… ev=… cat=… cnt=… flags=…`, на каждое собранное уведомление — строка
+`NAVD uid=… app=…| title=…| sub=…| msg=…|` одним блоком (переводы строк экранируются,
+обрезка помечается `+`). Пока фильтра нет, журнал содержит и личные сообщения: AP по
+умолчанию выключен, а страница умеет `CLEAR`.
+
+- **По USB:** `nav notelog` — хвост 16 КБ, `nav notelog all` — весь файл,
+  `nav noteclear` — очистка. На время печати обмен с телефоном встаёт (вывод идёт из
+  BLE-задачи).
+- **По Wi-Fi:** страница `/nav` с теми же `VIEW TAIL` / `VIEW FULL LOG` /
+  `DOWNLOAD TAIL` / `DOWNLOAD FULL` / `CLEAR`; текст — `/nav-log`, `?all=1` и `?dl=1`
+  работают как у `/elm-log`.
+- **Симуляция без телефона:** `nav note app="Яндекс Карты" msg="Через 200 м поверните
+  направо"` публикует одно уведомление тем же конвейером (экран Nav + оба журнала);
+  необязательные `uid=<n>` и `ev=<0|1|2>` подают событие по известному уведомлению
+  (`ev=1` — обновление на месте, `ev=2` — удаление). Сценарии — `tools/sim_nav.py` и
+  `tools/sim_nav_cache.py`.
+
+## Отладочные команды USB Serial
+
+- `view dash|drag|diag|nav|phone|elm|about` — перейти на экран без тапов. Глагол именно
+  `view`; `screen`, `scr` и `screenshot` заняты выгрузкой кадра.
+- `nav on|off|adv|scan|phone|connect <MAC> [r]|info|dump|dismiss|auto <0|1>|note ...|`
+  `notelog [all]|noteclear` — управление режимом ANCS. `nav info` и `nav dump` печатают
+  из BLE-задачи, поэтому на время вывода обмен с телефоном встаёт.
+- `sim on|off|rpm=... spd=...` — тестовый режим: публикует снимок с `t_ms = millis()+10`.
+
+## Инструменты
+
+### Симуляция заезда
+
+`tools/sim_drag.py` — фиксированный сценарий (шаг 100 мс): холостые 1800 → набор до
+5000 → разгон до 76 км/ч → сброс. Ожидаемый результат: `WAIT IDLE → ARMED - GO! →
+RUNNING → DONE`, строка `DRAG 70,...` в `/elm.log` (~18 с) и новый CSV в вебе `/drag`.
+После `Finished`/`Aborted` автомат сам не перезапускается: перед следующим заездом
+нужно выйти с экрана Drag и вернуться (BOOT дважды или свайп).
+
+`tools/sim_dash.py` — предельные значения Dash: обороты до `12000`, скорость до `99`,
+температура `45/75/95/105 °C` и напряжение `10.5/11.5/13.8/15.5 В` по кругу.
+
+```bash
+~/.platformio/penv/bin/python tools/sim_drag.py [PORT]
+~/.platformio/penv/bin/python tools/sim_dash.py [PORT]
+~/.platformio/penv/bin/python tools/sim_nav.py [PORT]
+~/.platformio/penv/bin/python tools/sim_nav_cache.py [PORT]
+```
+
+Во время подачи строк обязательно читать USB Serial: `sim` печатает каждую строку, и без
+чтения буфер CDC заполняется, `Serial.printf()` блокирует UI-задачу и искажает интервалы
+(в логе это видно как `serial max` в сотни мс).
+
+### Скриншот экрана по USB
+
+Панель ST77916 помечена как нечитаемая, поэтому кадр снимается из полноэкранного спрайта
+в PSRAM — того же, откуда `pushSprite()` питает дисплей:
+
+```bash
+~/.platformio/penv/bin/python tools/screenshot.py [PORT] [OUT_DIR] [--rotate]
+```
+
+Порт ищется автоматически, `OUT_DIR` по умолчанию — `tmp/scr/`. По умолчанию кадр
+**не поворачивается**: координаты спрайта уже совпадают с тем, что видит пользователь.
+`ROT` в заголовке — только справка о настройке панели. RGB565 в буфере лежит старшим
+байтом первым, инвертировать цвета не нужно — аппаратная инверсия панели учтена
+драйвером. PNG сохраняется в RGBA: за границей круглого экрана прозрачно, край сглажен
+на ~1 px. `--rotate` нужен только для сравнения с сырой раскладкой панели. Прошивка
+отдаёт кадр порциями по 4 КБ из `screenshot_loop()` в UI-задаче; во время выгрузки
+команды игнорируются, оборванная передача сбрасывается через 5 с.
+
+## NVS
+
+Namespace `smartdash`:
+
+- `last_elm`, `last_elm_type`, `last_elm_name` — последний адаптер;
+- `last_phone`, `last_phone_type`, `last_phone_name` — зеркало для ANCS;
+- `elm_no_multi` — MAC адаптера, у которого `010C0D` не поддерживается;
+- `drag_last`, `drag_best_60/80/100`, `drag_run_seq` — результаты заездов (старый общий
+  `drag_best` переносится только при совпадении цели);
+- `cfg_*` — пользовательские настройки из `src/settings.cpp`, включая
+  `cfg_web_enabled` (состояние кнопки WEB, по умолчанию выключено).
+
+Дефолты — в `include/config.h`, сохранение — в NVS под `cfg_*`.
+
+## Веб-сервер
+
+- `web_init()` вызывает `server.enableDelay(false)`: иначе `handleClient()` на холостом
+  ходу зовёт `delay(1)` (~1 мс на такт), а `loop()` уже отдаёт управление через `delay(2)`.
+  При активном клиенте задержка не используется, передачи CSV/лога не трогает
+- CSRF-токен и `webRunning` пишет UI-задача в `web_loop()`; во время работы задачи
+  `webradio` вызывать `server.handleClient()` нельзя — сервер ещё не `begin()` или уже
+  `stop()`нут
+- Captive portal: `DNSServer` в режиме catch-all плюс редиректы probing-путей
+  (`/generate_204`, `/hotspot-detect.html`, `/connecttest.txt` и `onNotFound`) — телефон
+  сам открывает корень
+- Поднятие AP (`WiFi.mode` + `softAP` + DNS + `listen`) и снятие занимают сотни мс,
+  поэтому `web_set_enabled()` только поднимает флаги и запускает короткоживущую задачу
+  `webradio` на core 0, которая меняет исключительно радио
+
+SSID `SmartDash-<последние 4 байта efuse>`, пароль `smartdash`, адрес
+`http://192.168.4.1`.
+
+### Веб-форма настроек
+
+На `/settings` десять полей: `RPM MAX` 6000–16000 шагом 1000, `REDLINE`
+4000…RPM MAX−2000 шагом 500, `COOL LOW` 40–100 °C, `COOL HIGH` LOW+10…140 °C шагом 5,
+`VOLT LOW` 9.0–13.0 В, `VOLT MID` LOW+0.5…14.0 В, `VOLT HIGH` MID+0.5…18.0 В шагом 0.5,
+`ROTATION` 0/90/180/270°, `BOOT ANIM`, `MODEL` до 19 символов. `settings_normalize()`
+зажимает значения в границы и сохраняет порядок порогов, запись идёт в NVS под `cfg_*`.
+Сохранение вызывает `ui_settings_changed()`: дашборд перерисовывается целиком, About
+обновляет модель. Выключение `BOOT ANIM` действует сразу, включение — после перезагрузки;
+`ROTATION` применяется сразу (панель поворачивается аппаратно, LovyanGFX пересчитывает
+тач и свайпы, экран перерисовывается целиком).
+
+## Пины JC3636W518C
+
+| Функция | GPIO |
+|---|---|
+| TFT_BLK | 15 |
+| TFT_RST | 47 |
+| TFT_CS | 10 |
+| TFT_SCK | 9 |
+| TFT_SDA0 | 11 |
+| TFT_SDA1 | 12 |
+| TFT_SDA2 | 13 |
+| TFT_SDA3 | 14 |
+| TOUCH_SCL | 8 |
+| TOUCH_SDA | 7 |
+| TOUCH_INT | 41 |
+| TOUCH_RST | 40 |
+| BTN_PIN | 0 |
+
+Пины и константы — только в `include/config.h`.
+
+## Проверенные грабли BLE/ELM
+
+- `NimBLEDevice::createServer()` ломает рекламу, если его `start()` попадает на активную
+  GAP-процедуру: `NimBLEAdvertising::start()` → `NimBLEServer::start()` → `resetGATT()` →
+  `ble_svc_gap_init()`, а `ble_gatts_reset()` при активном скане/рекламе/соединении
+  возвращает `EBUSY`, и стек падает в `assert failed: ble_svc_gap_init` с перезагрузкой
+  (проверено на плате 2026-12-01). Поэтому ANCS создаёт сервер в `ancs_init()`, но
+  стартует его сам (`ensureServer()`) только когда по данным стека
+  (`ble_gap_adv_active()`, `ble_gap_disc_active()`, `ble_gap_conn_active()`,
+  `ble_gap_conn_find()` по всем хендлам) нет ни скана, ни рекламы, ни соединения; своих
+  флагов мало: скан ELM `cleanupLink()` не останавливает, а `disconnect()` завершается
+  асинхронно. После старта `NimBLEAdvertising::start()` видит `m_gattsStarted` и
+  `resetGATT()` уже не зовёт. Сервер нужен ради
+  `NimBLEServer::getClient(connHandle)`: по входящему подключению iPhone прибор
+  остаётся peripheral, а GATT-клиентом ANCS выступает он же. Событие connect приносит
+  только `conn_handle`, адрес берётся из `ble_gap_conn_find()`
+- Линк с телефоном: `supervision timeout` = `ANCS_CONN_SUPERVISION` (600 = 6 с)
+  применяется в `finishConnect()` **на каждом** линке — входящий от iPhone поднимается со
+  своими умолчаниями, и параметры из `createClient()` на него не действуют. Симптом
+  старого кода: разрыв через 1.5–2.5 минуты с `reason=520` (HCI 0x08, supervision
+  timeout). Фактические параметры — строка `ANCSLINK itvl/lat/sup/enc/bonded/mtu`
+  раз в 10 с. Колбэки клиента ставятся в `connectTo()` на каждом подключении: объект
+  переиспользуется между ELM и ANCS
+- `checkLinkAlive()` раз в 15 с сверяет линк с контроллером (`isConnected`,
+  `ble_gap_conn_find`, HCI `ble_gap_conn_rssi`) — лечит «PHONE ON на приборе,
+  «Не подключено» в телефоне». Чтение Device Name для этого не годится: ATT-read
+  требует шифрования и отказ ATT рвал бы рабочий линк. `pumpGatt()` рвёт линк по
+  дедлайну `ANCS_GATT_DEADLINE_MS` (20 с), если ANCS-характеристик так и не появилось
+- Реклама для ANCS: в основной пакет идут флаги (0x06), 16-битный **HID** (0x1812),
+  appearance `0x03C0` и имя `SmartDash` (22 байта из 31); в scan response — 128-битный
+  **service solicitation (AD 0x15)** с UUID ANCS. Именно adopted-сервис + appearance
+  делают прибор видимым в «Настройки → Bluetooth»: одного solicitation iOS не хватает
+  (проверено на железе), а обычный UUID сервиса (AD 0x03/0x07) Settings тоже игнорирует —
+  так же устроен официальный пример esp-idf `ble_ancs`. Скан рядом с рекламой не
+  крутится, только по `nav scan`; `NimBLEAdvertisementData::addServiceUUID()` принимает
+  только дефисную форму UUID (36 символов) и молча игнорирует 32-символьную компактную
+- Порядок байт UID в ANCS определяется автоматически: при пустом `NAVD` команда уходит
+  реверсом, результат — строка `ANCS UID order=as-sent|reversed`
+
+## Внешний референс
+
+- `erdemerciyas/ESP32-S3-OBD2` (AURA v1.2.1): их ROLL — не бортовой таймер, а поток
+  телеметрии + анализ на Android (GNSS телефона + IMU QMI8658). На ESP нет ни
+  таймслипов, ни обратного отсчёта; результат считает приложение.
+- Переносимые идеи уже внедрены: midpoint `tx/rx`, сырая скорость без EMA, best per
+  target. Приложение для телефона не планируется — phone-bridge и синхронизацию часов
+  не портировать. GNSS/IMU-слияние, автокалибровка OBD по GPS и уклон без доп. датчиков
+  не переносятся; реалистичная точность OBD-only — около ±0.2–0.5 с.
