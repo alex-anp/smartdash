@@ -28,7 +28,7 @@
 #include "display.h"
 #include "dragrace.h"
 #include "elm327.h"
-#include "font_euro_digits.h"
+#include "font_digits.h"
 #include "perf.h"
 #include "segment_digits.h"
 #include "settings.h"
@@ -565,7 +565,7 @@ void draw_rpm_scale() {
     int y = SCREEN_CENTER_Y + (int)(sinf(a) * RPM_SCALE_LABEL_R);
     char buf[8];  // метки шкалы — тысячи оборотов (до 16), диапазон компилятору неизвестен
     snprintf(buf, sizeof(buf), "%d", k);
-    d.drawString(buf, x, y, &EURO_Digits);
+    d.drawString(buf, x, y, &RPM_Digits);
   }
 }
 

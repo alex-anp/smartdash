@@ -4,7 +4,7 @@
 Редактируемый источник — tools/digits-mask.txt: десять цифр по 18 строк
 шириной 15 символов ('#' — чёрный пиксель, '.' — пустой). Правим пиксели
 в этом файле, запускаем `python3 tools/generate_digits.py`, получаем
-пересобранный src/font_euro_digits.cpp. `python3 tools/generate_digits.py
+пересобранный src/font_digits.cpp. `python3 tools/generate_digits.py
 --preview` показывает текущие маски без пересборки.
 
 Цифры нарисованы вручную по reference/font.png / tools/digits-mask.txt.
@@ -83,17 +83,17 @@ def main():
         " * Генерируется tools/generate_digits.py из tools/digits-mask.txt.",
         " * Включены только цифры 0..9.",
         " */",
-        '#include "font_euro_digits.h"',
+        '#include "font_digits.h"',
         "",
         "namespace {",
         "",
-        "constexpr uint8_t EURO_HEIGHT = %d;" % H,
-        "constexpr uint8_t EURO_WIDTH = %d;" % TABLE_W,
+        "constexpr uint8_t DIGIT_HEIGHT = %d;" % H,
+        "constexpr uint8_t DIGIT_WIDTH = %d;" % TABLE_W,
         "",
     ]
 
     def emit(name, data):
-        lines.append("const uint8_t %s[EURO_HEIGHT * %d] = {" % (name, BYTES))
+        lines.append("const uint8_t %s[DIGIT_HEIGHT * %d] = {" % (name, BYTES))
         for i in range(0, len(data), 12):
             chunk = data[i:i + 12]
             lines.append("   " + "".join(" 0x%02X," % v for v in chunk))
@@ -101,19 +101,19 @@ def main():
         lines.append("};")
         lines.append("")
 
-    emit("euro_empty", [0] * (H * BYTES))
+    emit("digit_empty", [0] * (H * BYTES))
     for ch in "0123456789":
-        emit("euro_glyph_%s" % ch, pack(digits[ch]))
+        emit("digit_glyph_%s" % ch, pack(digits[ch]))
 
-    lines.append("const uint8_t* euro_glyphs[96] = {")
+    lines.append("const uint8_t* digit_glyphs[96] = {")
     for row in range(12):
-        vals = ["euro_glyph_%d" % (idx - 16) if 16 <= idx <= 25 else "euro_empty"
+        vals = ["digit_glyph_%d" % (idx - 16) if 16 <= idx <= 25 else "digit_empty"
                 for idx in range(row * 8, row * 8 + 8)]
         lines.append("  " + ", ".join(vals) + ",")
     lines[-1] = lines[-1].rstrip(",")
     lines.append("};")
     lines.append("")
-    lines.append("const uint8_t euro_widths[96] = {")
+    lines.append("const uint8_t digit_widths[96] = {")
     for row in range(12):
         vals = [str(TABLE_W) if 16 <= idx <= 25 else "0"
                 for idx in range(row * 8, row * 8 + 8)]
@@ -123,10 +123,10 @@ def main():
     lines.append("")
     lines.append("}  // namespace")
     lines.append("")
-    lines.append("const lgfx::BMPfont EURO_Digits(euro_glyphs, euro_widths, EURO_WIDTH, EURO_HEIGHT, EURO_HEIGHT);")
+    lines.append("const lgfx::BMPfont RPM_Digits(digit_glyphs, digit_widths, DIGIT_WIDTH, DIGIT_HEIGHT, DIGIT_HEIGHT);")
     lines.append("")
 
-    out = Path(__file__).resolve().parents[1] / "src" / "font_euro_digits.cpp"
+    out = Path(__file__).resolve().parents[1] / "src" / "font_digits.cpp"
     out.write_text("\n".join(lines))
     print("wrote", out)
 
