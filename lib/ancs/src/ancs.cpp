@@ -157,12 +157,16 @@ constexpr uint32_t ANCS_ALIVE_CHECK_MS = 15000;
 // (`no-slot`). 16 слотов, как событий в кольце: ~470 байт на слот, выделяются
 // в PSRAM.
 constexpr size_t ANCS_MAX_PENDING = 16;
-constexpr size_t ANCS_MAX_NOTES = 99;
+// Ёмкость кольца уведомлений задаёт приложение (ancs_set_capacity()): это
+// политика хранения, а не протокол. 0 — ещё не задана. После ancs_init()
+// менять нельзя: буферы уже выделены под это число.
+size_t noteCapacity = 0;
+bool capacityLocked = false;
 // 128, а не 16: при подключении iOS присылает всю шторку одним залпом (до
 // ~40 событий в секунду), а пока задача занята записями в Control Point,
 // маленькое кольцо переполняется и уведомления не доходят до разбора. 8 байт
-// на запись, 128 слотов = 1 КБ статической RAM — столько же, сколько записей
-// в кольце заметок (ANCS_MAX_NOTES = 99), плюс запас.
+// на запись, 128 слотов = 1 КБ статической RAM — с запасом к типичной ёмкости
+// кольца уведомлений.
 constexpr size_t ANCS_NS_RING = 128;  // событий Notification Source
 constexpr size_t ANCS_DS_RING = 16;   // чанков Data Source
 constexpr size_t ANCS_DS_MAX = 256;   // один notify при MTU 247 + служебные 8 байт
@@ -260,10 +264,10 @@ bool linkedValid = false;
 // Кольцо записей шторки: запись живёт до вытеснения новой. Активные и
 // погашенные лежат вместе, наружу отдаются только активные (см. AncsNote).
 //
-// Массив лежит в PSRAM (см. ancs_init()): 99 записей по ~470 байт — это
-// половина всей статической DRAM приложения, а обращений к нему мало (одна
-// запись на публикацию, одна на кадр экрана Nav) и они короткие, так что
-// скорость PSRAM здесь не важна. Указатель, а не массив: внутренняя DRAM
+// Массив лежит в PSRAM (см. ancs_init()): запись весит ~470 байт, и при
+// ёмкости в сотню штук это половина всей статической DRAM приложения, а
+// обращений к нему мало (одна запись на публикацию, одна на кадр экрана) и они
+// короткие, так что скорость PSRAM здесь не важна. Указатель, а не массив: внутренняя DRAM
 // остаётся под кучи задач и WiFi/lwIP.
 AncsNote* notes = nullptr;
 size_t noteHead = 0;     // следующая позиция записи
@@ -275,7 +279,7 @@ volatile uint32_t notesVersion = 0;  // для перерисовки UI без 
 // упорядочена по времени появления уведомления, поэтому без сортировки записи
 // встают не на своё место. Индекс пересобирается лениво, по изменению
 // notesVersion, и нужен ещё ancs_note_pos().
-size_t noteOrder[ANCS_MAX_NOTES];
+size_t* noteOrder = nullptr;
 uint32_t noteOrderVersion = 0xFFFFFFFF;
 
 volatile uint32_t nsTotal = 0;
@@ -411,7 +415,7 @@ Pending* pend = nullptr;
 
 // Есть ли память под кольца. Проверяется в ancs_init() и перед включением
 // режима: без PSRAM-массивов конвейер уведомлений работать не может.
-bool ancs_available() { return notes != nullptr && pend != nullptr; }
+bool ancs_available() { return notes != nullptr && noteOrder != nullptr && pend != nullptr; }
 
 // Слот, который прямо сейчас ждёт продолжения значения (attrLeft > 0). Data
 // Source присылает продолжение без UID, и привязать его можно только к
@@ -606,7 +610,7 @@ void navLogNote(const Pending& p) {
 // уведомление, обновлённое приложением, находится за один шаг.
 AncsNote* findNoteLocked(uint32_t uid) {
   for (size_t k = 0; k < noteCount; k++) {
-    const size_t idx = (noteHead + ANCS_MAX_NOTES - 1 - k) % ANCS_MAX_NOTES;
+    const size_t idx = (noteHead + noteCapacity - 1 - k) % noteCapacity;
     if (notes[idx].active && notes[idx].uid == uid) return &notes[idx];
   }
   return nullptr;
@@ -669,9 +673,9 @@ void applyNote(const Pending& p) {
     // чтобы череда Added→Removed по одним и тем же UID не вытесняла живые
     // записи. Если погашенных нет — освобождаем самый старый активный.
     AncsNote* reuse = nullptr;
-    if (noteCount == ANCS_MAX_NOTES) {
+    if (noteCount == noteCapacity) {
       for (size_t k = noteCount; k > 0; k--) {
-        const size_t idx = (noteHead + ANCS_MAX_NOTES - k) % ANCS_MAX_NOTES;
+        const size_t idx = (noteHead + noteCapacity - k) % noteCapacity;
         if (!notes[idx].active) {
           reuse = &notes[idx];
           break;
@@ -681,10 +685,10 @@ void applyNote(const Pending& p) {
     if (reuse) {
       *reuse = n;
     } else {
-      if (noteCount == ANCS_MAX_NOTES && notes[noteHead].active) noteActive--;
+      if (noteCount == noteCapacity && notes[noteHead].active) noteActive--;
       notes[noteHead] = n;
-      noteHead = (noteHead + 1) % ANCS_MAX_NOTES;
-      if (noteCount < ANCS_MAX_NOTES) noteCount++;
+      noteHead = (noteHead + 1) % noteCapacity;
+      if (noteCount < noteCapacity) noteCount++;
     }
     noteActive++;
   }
@@ -1962,8 +1966,12 @@ void rebuildOrderLocked() {
   if (noteOrderVersion == notesVersion) return;
   noteOrderVersion = notesVersion;
   size_t n = 0;
+  if (!noteCapacity) {
+    noteActive = 0;
+    return;
+  }
   for (size_t k = 0; k < noteCount; k++) {
-    const size_t idx = (noteHead + ANCS_MAX_NOTES - noteCount + k) % ANCS_MAX_NOTES;
+    const size_t idx = (noteHead + noteCapacity - noteCount + k) % noteCapacity;
     if (!notes[idx].active) continue;
     const uint32_t seq = notes[idx].seq;
     size_t j = n;
@@ -2289,29 +2297,43 @@ void ancsTask(void*) {
 
 // ---------- Публичный API ----------
 
+void ancs_set_capacity(size_t notes) {
+  // Только до инициализации: буферы уже выделены под прежнее число.
+  if (!capacityLocked) noteCapacity = notes;
+}
+
+size_t ancs_capacity() { return noteCapacity; }
+
 void ancs_init(AncsHost* h) {
   host = h;
+  capacityLocked = true;
   // Мьютексы создаются до первой задачи/колбэка: обычный portMUX отключал бы
   // прерывания на всё время копирования AncsNote и списков скана.
   stateMutex = xSemaphoreCreateMutex();
   nsMutex = xSemaphoreCreateMutex();
   dsMutex = xSemaphoreCreateMutex();
 
-  // Большие кольца — в PSRAM: notes (99 × ~470 Б) и pend (16 × ~470 Б) вместе
-  // это ~70 КБ, то есть половина статической DRAM. Без PSRAM приложение
-  // остаётся работоспособным: режим nav просто не включится, ELM и UI не
-  // зависят от этих массивов.
-  notes = static_cast<AncsNote*>(
-      heap_caps_calloc(ANCS_MAX_NOTES, sizeof(AncsNote), MALLOC_CAP_SPIRAM));
+  // Большие кольца — в PSRAM: кольцо уведомлений (~470 Б на запись) и слоты
+  // сборки (16 × ~470 Б) вместе это десятки КБ, то есть заметная часть
+  // статической DRAM. Без PSRAM приложение остаётся работоспособным: режим nav
+  // просто не включится, ELM и UI не зависят от этих массивов.
+  if (noteCapacity) {
+    notes = static_cast<AncsNote*>(
+        heap_caps_calloc(noteCapacity, sizeof(AncsNote), MALLOC_CAP_SPIRAM));
+    noteOrder = static_cast<size_t*>(
+        heap_caps_calloc(noteCapacity, sizeof(size_t), MALLOC_CAP_SPIRAM));
+  }
   pend = static_cast<Pending*>(
       heap_caps_calloc(ANCS_MAX_PENDING, sizeof(Pending), MALLOC_CAP_SPIRAM));
-  alog("ANCS mem notes=%d pend=%d (%u+%u B PSRAM)", notes ? 1 : 0, pend ? 1 : 0,
-              (unsigned)(ANCS_MAX_NOTES * sizeof(AncsNote)),
+  alog("ANCS mem notes=%d order=%d pend=%d (%u+%u+%u B PSRAM)", notes ? 1 : 0,
+              noteOrder ? 1 : 0, pend ? 1 : 0, (unsigned)(noteCapacity * sizeof(AncsNote)),
+              (unsigned)(noteCapacity * sizeof(size_t)),
               (unsigned)(ANCS_MAX_PENDING * sizeof(Pending)));
-  if (!notes || !pend) {
-    // Свободим то, что успело выделиться: nav без обоих массивов не работает,
-    // а половинчатое состояние хуже явного отказа.
+  if (!notes || !noteOrder || !pend) {
+    // Свободим то, что успело выделиться: nav без массивов не работает, а
+    // половинчатое состояние хуже явного отказа.
     if (notes) { heap_caps_free(notes); notes = nullptr; }
+    if (noteOrder) { heap_caps_free(noteOrder); noteOrder = nullptr; }
     if (pend) { heap_caps_free(pend); pend = nullptr; }
     enabled = false;
     enableReq = false;
@@ -2384,7 +2406,7 @@ bool ancs_get_connected(AncsPhoneInfo& out) {
 }
 
 size_t ancs_get_notes(AncsNote* out, size_t max) {
-  if (!out || max == 0 || !notes) return 0;
+  if (!out || max == 0 || !notes || !noteOrder) return 0;
   lockState();
   // Порядок: от старых к новым по номеру прихода события (seq), а не по
   // порядку публикации в кольце. Погашенные записи не отдаются.
@@ -2400,11 +2422,11 @@ size_t ancs_get_notes(AncsNote* out, size_t max) {
 }
 
 // Одно сообщение по позиции от конца: 0 — самое свежее. Нужна потому, что
-// буфер вырос до 99 записей и целиком в стек UI-задачи уже не помещается.
+// кольцо целиком в стек задачи приложения уже не помещается.
 // Позиция считается только по активным записям, чтобы экран не «проваливался»
 // в удалённые уведомления.
 bool ancs_get_note(AncsNote& out, size_t posFromEnd) {
-  if (!notes) return false;
+  if (!notes || !noteOrder) return false;
   lockState();
   rebuildOrderLocked();
   bool foundNote = false;
@@ -2447,9 +2469,9 @@ bool ancs_sim_event(uint32_t uid, uint8_t ev, const char* app, const char* title
 }
 
 // Позиция записи в списке активных по UID. Обход кольца под мьютексом:
-// экран Nav зовёт это один раз на кадр, а не копирует 99 записей.
+// экран зовёт это один раз на кадр, а не копирует кольцо целиком.
 bool ancs_note_pos(uint32_t uid, size_t& posFromEnd) {
-  if (!notes) return false;
+  if (!notes || !noteOrder) return false;
   bool found = false;
   lockState();
   rebuildOrderLocked();
