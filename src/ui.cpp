@@ -114,7 +114,7 @@ constexpr int LCD_DIGIT_H = 28;
 constexpr uint16_t LED_SEG_ON_COLOR = TFT_ORANGE;
 constexpr uint16_t LED_SEG_OFF_COLOR = 0x1082;
 
-// Красная зона иконки батареи зафиксирована на 11 В, как в README.
+// Красная зона иконки батареи зафиксирована на 11 В (см. docs/SMARTDASH_DEV.md).
 constexpr float LED_BATT_RED_V = 11.0f;
 
 // Статус ELM выводится сразу под ЖК-окном (дуга RPM проходит по верхней
@@ -977,7 +977,7 @@ void draw_elm_status(bool connected) {
 }
 
 // Цвета иконок в LED-варианте — по тем же порогам, что были в самом первом
-// варианте нижней полосы (см. README). Нет данных — светло-серый.
+// варианте нижней полосы (см. docs/SMARTDASH_DEV.md). Нет данных — светло-серый.
 uint16_t temp_status_color(int coolant_c) {
   // Нет данных = 0 °C, то есть ниже порога «холодно»: иконка голубая.
   const int shownCoolant = coolant_c <= COOLANT_NO_DATA ? 0 : coolant_c;
@@ -1009,7 +1009,7 @@ void draw_bottom_lcd(int coolant_c, float volt, bool connected) {
 }
 
 // Вариант 1: LED — оранжевые активные сегменты на чёрном фоне, неактивные
-// сегменты светло-серые. Иконки меняют цвет по порогам из README.
+// сегменты светло-серые. Иконки меняют цвет по порогам из docs/SMARTDASH_DEV.md.
 // Вызывается только при SMARTDASH_BOTTOM_STYLE=1, поэтому помечена maybe_unused.
 [[maybe_unused]] void draw_bottom_led(int coolant_c, float volt, bool connected) {
   auto& d = g();
