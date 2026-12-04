@@ -1,33 +1,30 @@
 # ancs — Apple Notification Center Service для ESP32 + NimBLE
 
-Библиотека для ESP32-S3 (Arduino) на NimBLE 2.x: прибор рекламируется как
-HID-аксессуар, iPhone сам подключается к нему, а библиотека забирает шторку
-уведомлений через ANCS и держит её кольцом активных записей.
+Библиотека для ESP32-S3 (Arduino, NimBLE 2.x). Прибор рекламируется как
+HID-аксессуар, iPhone сам подключается к нему, а библиотека получает шторку
+уведомлений через ANCS и хранит её кольцом активных записей.
 
-Выросла из модуля SmartDash (`src/ancs.cpp` → `lib/ancs`), проверена на живом
-iPhone и на плате. Всё, что зависит от приложения (радио, журналы, NVS,
-консоль), вынесено в интерфейс `AncsHost`.
+Всё, что зависит от приложения — арбитраж радио, журналы, хранение адреса
+телефона, консоль — вынесено в интерфейс `AncsHost`.
 
 ## Возможности
 
-- Реклама HID (`0x1812`) + appearance `0x03C0` + 128-битный ANCS solicitation —
+- Реклама HID (`0x1812`) + appearance `0x03C0` + 128-битный ANCS solicitation:
   прибор виден в «Настройки → Bluetooth» iPhone.
-- Входящий линк: прибор остаётся peripheral и одновременно GATT-клиентом ANCS
-  (через `NimBLEServer::getClient()`), discovery трёх характеристик, security,
-  подписки.
-- Notification Source и Data Source: события Added/Modified/Removed, сборка
-  title/subtitle/message кусками (значение > MTU приходит несколькими notify),
-  автоопределение порядка байт UID.
-- Кольцо активных уведомлений в PSRAM: Added/Modified обновляют запись на
-  месте, Removed гасит, новый линк очищает кольцо. До 99 записей.
-- Проверка живости линка и дедлайн discovery против «PHONE ON, но в телефоне
-  „Не подключено“».
-- Симуляция уведомлений без телефона (`ancs_sim_note` / `ancs_sim_event`).
+- Входящее подключение: прибор остаётся peripheral и одновременно GATT-клиентом
+  ANCS, сам находит характеристики, поднимает security и подписки.
+- Notification Source и Data Source: события Added / Modified / Removed, сборка
+  title / subtitle / message из нескольких уведомлений GATT, автоопределение
+  порядка байт UID.
+- Кольцо активных уведомлений в PSRAM (до 99 записей): Added и Modified
+  обновляют запись на месте, Removed гасит её, новое подключение очищает кольцо.
+- Контроль живости линка и дедлайн обнаружения характеристик.
+- Симуляция уведомлений без телефона: `ancs_sim_note()` / `ancs_sim_event()`.
 
 ## Подключение
 
-`library.json` уже объявляет зависимость `h2zero/NimBLE-Arduino ^2.1.0`.
-PlatformIO подхватит библиотеку из `lib/ancs` автоматически.
+`library.json` объявляет зависимость `h2zero/NimBLE-Arduino ^2.1.0`.
+При размещении в `lib/ancs` PlatformIO подхватывает библиотеку автоматически.
 
 ```cpp
 #include "ancs.h"
@@ -38,36 +35,41 @@ class MyHost : public AncsHost { /* ... */ };
 MyHost host;
 
 void setup() {
-  NimBLEDevice::init("MyDevice");   // обязательно до ancs_init()
+  NimBLEDevice::init("MyDevice");   // стек должен быть поднят до ancs_init()
   ancs_init(&host);                 // создаёт BLE-задачу на core 0
   ancs_set_enabled(true);           // просит радио у хоста
 }
 ```
 
-`NimBLEDevice::init()` вызывает приложение: второй раз инициализировать стек
-нельзя. Порядок как у любого другого BLE-модуля в проекте.
+`NimBLEDevice::init()` вызывает приложение: повторная инициализация стека
+невозможна, поэтому `ancs_init()` должен идти после неё. Хост обязан жить всё
+время работы библиотеки.
 
 ## AncsHost
 
 | Метод | Назначение |
 |---|---|
-| `radioAcquire()` / `radioRelease()` | отдать/вернуть канал; библиотека не делает BLE-вызовов, пока не получит подтверждение |
+| `radioAcquire()` / `radioRelease()` | забрать и вернуть канал; библиотека не делает BLE-вызовов, пока не получит подтверждение |
 | `radioReady()` | канал действительно свободен |
-| `log(fmt, va_list)` | постоянный журнал (в SmartDash — `/elm.log`) |
-| `noteLog(fmt, va_list)` | журнал уведомлений (в SmartDash — `/nav.log`) |
-| `console(fmt, va_list)` | диагностика `ancs_request_info()` / `ancs_request_dump()` |
-| `deviceName()` | имя в рекламе |
-| `dumpNoteLog(bool)` / `clearNoteLog()` | команды `nav notelog` / `nav noteclear` |
-| `lastPhone*()` / `saveLastPhone*()` | последний телефон в NVS |
+| `log(fmt, va_list)` | постоянный журнал библиотеки |
+| `noteLog(fmt, va_list)` | журнал собранных уведомлений |
+| `console(fmt, va_list)` | вывод `ancs_request_info()` и `ancs_request_dump()` |
+| `deviceName()` | имя устройства в рекламе; пустая строка — имя не меняется |
+| `dumpNoteLog(bool all)` / `clearNoteLog()` | выгрузка и очистка журнала уведомлений |
+| `lastPhone*()` / `saveLastPhone*()` | адрес, тип адреса и имя последнего телефона |
 
-Все методы с реализацией по умолчанию — no-op, кроме радио: без хоста режим
-не включится, но объекты и задача создаются.
+Методы журналов, консоли, журнала уведомлений и хранения телефона имеют
+реализацию по умолчанию (no-op), поэтому их можно не переопределять. Обязательны
+только методы радио: без хоста режим не включится, хотя объекты и задача
+создаются.
 
 ## Публичный API
 
 ```cpp
 void ancs_init(AncsHost* host);
+bool ancs_is_enabled();
 void ancs_set_enabled(bool on);
+
 void ancs_start_advertise();
 void ancs_start_scan();
 void ancs_connect(const String& addr);
@@ -75,65 +77,89 @@ void ancs_connect_saved();
 void ancs_disconnect();
 void ancs_dismiss();
 
+void ancs_set_auto_connect(bool on);
+bool ancs_auto_connect();
+
 AncsStatus ancs_status();
 bool ancs_get_connected(AncsPhoneInfo& out);
 size_t ancs_get_found(AncsScanEntry* out, size_t max);
+size_t ancs_found_count();
+
 size_t ancs_get_notes(AncsNote* out, size_t max);
 bool ancs_get_note(AncsNote& out, size_t posFromEnd);
 bool ancs_note_pos(uint32_t uid, size_t& posFromEnd);
 size_t ancs_note_count();
-size_t ancs_found_count();
 uint32_t ancs_notes_version();
 
-bool ancs_request_info();   // -> host->console()
-bool ancs_request_dump();
-bool ancs_handle_line(const char* line);  // CLI приложения
+void ancs_request_info();   // вывод в host->console()
+void ancs_request_dump();
+bool ancs_handle_line(const char* line);   // CLI приложения
 ```
 
-Правило то же, что у ELM-модуля SmartDash: публичные функции только выставляют
-флаги, вся работа с NimBLE — в задаче на core 0. `ancs_notes_version()`
-меняется на любое добавление/обновление/удаление — по нему перерисовывается
-экран.
+Публичные функции только выставляют флаги и копируют входные данные; вся работа
+с NimBLE идёт в задаче на core 0. `ancs_notes_version()` меняется при любом
+добавлении, обновлении или удалении записи — по нему удобно перерисовывать
+список.
 
-## Грабли, проверенные на живом iPhone
+### Статусы
 
-Их стоит знать до правок — каждая стоила отладки на железе.
+| `AncsStatus` | Значение |
+|---|---|
+| `Off` | режим выключен, радио не используется |
+| `WaitRadio` | ожидание, пока хост освободит канал |
+| `Advertising` | идёт реклама для подключения с iPhone |
+| `Scanning` | поиск телефонов с ANCS в рекламе |
+| `Connecting` | подключение отправлено |
+| `Linked` | характеристики ANCS найдены, подписки активны |
 
-- **Сервер создаётся рано, стартует поздно.** `NimBLEAdvertising::start()`
-  вызывает `NimBLEServer::start()` → `resetGATT()` → `ble_svc_gap_init()`;
-  при активном скане/рекламе/соединении `ble_gatts_reset()` возвращает `EBUSY`
-  и стек падает в assert. Поэтому сервер создаётся в `ancs_init()`, а
-  `ensureServer()` стартует его только когда по данным стека нет ни скана, ни
-  рекламы, ни соединения.
-- **supervision timeout 600 (6 с), а не 200 (2 с)** на каждом линке, включая
-  входящий от iPhone: со 2 с линк рвался через 1.5–2.5 минуты с `reason=520`.
-- **Колбэки клиента переставляются на каждом подключении**: объект клиента
-  переиспользуется, чужие колбэки уводили обрыв мимо `ancs_loop()`.
-- **Реклама:** adopted HID-сервис + appearance нужны в основном пакете,
-  solicitation ANCS — в scan response. Одного solicitation iOS не хватает.
-  `addServiceUUID()` принимает только дефисную форму UUID.
-- **Полный GATT discovery обязателен**, fallback-характеристики не работают.
-- **Порядок байт UID** определяется по первому ответу; при пустом NAVD команда
-  уходит реверсом, результат — `ANCS UID order=...`.
-- **Атрибуты приходят частями:** значение 255 байт при MTU 247 приходит
-  несколькими notify без заголовка; продолжение привязывается к последнему
-  запрошенному слоту. Хвост короче одного UTF-8 символа считается завершением
-  (`ANCS_ATTR_TAIL_SLACK`).
-- **Порядок на экране — по номеру события**, а не по порядку публикации:
-  атрибуты собираются с разной задержкой, и короткое уведомление обгоняло
-  длинное.
-- **pre-existing** при подключении приходит залпом; кольцо событий и слоты
-  сборки должны быть больше пачки (в SmartDash — 128 и 16).
-- **EventID и flags легко перепутать**: на живом iPhone события приходили
-  `00 15 04 …` — это eventID=0, flags=0x15, а не наоборот. При перепутанных
-  полях flags всегда 0 и Removed не встречается.
+### Кольцо уведомлений
+
+`AncsNote` — состояние уведомления в шторке телефона, а не строка истории.
+Повторное Added или Modified с тем же `uid` обновляет запись, Removed помечает
+её неактивной. Функции чтения отдают только активные записи; позиция `0` —
+самое свежее уведомление. Порядок определяется номером события Notification
+Source, поэтому запись не меняет позицию при обновлении текста.
+
+### Команды CLI
+
+`ancs_handle_line()` разбирает строку на предмет команд `nav ...` и возвращает
+`true`, если строка распознана. Поддерживаются:
+
+```
+nav on|off
+nav adv              реклама для подключения с iPhone
+nav scan             поиск телефонов с ANCS
+nav phone            подключиться к сохранённому телефону
+nav connect <MAC> [r]
+nav dismiss
+nav auto <0|1>
+nav info
+nav dump
+nav notelog [all]
+nav noteclear
+nav note [uid=<n> ev=<0|1|2>] app=<s> title=<s> msg=<s>
+```
+
+`nav notelog` и `nav noteclear` уходят в хост через `dumpNoteLog()` и
+`clearNoteLog()`. `nav note` без `uid` публикует новое уведомление, с `uid` —
+событие по известному: `ev=1` обновляет текст, `ev=2` удаляет из шторки.
+
+## Модель потоков
+
+- Задача библиотеки закреплена на core 0 и работает по флагам.
+- Колбэки NimBLE выполняются в задаче стека: они только выставляют флаги и
+  складывают байты в кольца фиксированного размера. Внутри колбэков нет аллокаций
+  и обращений к файловой системе.
+- Радио принадлежит одному владельцу. Библиотека не делает BLE-вызовов, пока
+  `radioReady()` не вернёт `true`, и возвращает канал через `radioRelease()`.
+- На время работы библиотека владеет глобальным объектом сканирования и
+  кастомным GAP-обработчиком: хост обязан вернуть свои при `radioRelease()`.
 
 ## Ограничения
 
-- ESP32-S3: Bluetooth Classic нет, только BLE.
-- Нужен PSRAM: кольца уведомлений (~70 КБ) выделяются через
-  `heap_caps_calloc(..., MALLOC_CAP_SPIRAM)`; без PSRAM режим не включается,
-  остальное приложение продолжает работать.
-- Один объект `NimBLEScan` и один кастомный GAP-обработчик на устройство:
-  на время работы библиотека забирает их себе, хост обязан вернуть свои при
-  `radioRelease()`.
+- ESP32-S3: Bluetooth Classic отсутствует, поддерживается только BLE.
+- Требуется PSRAM: кольца уведомлений (~70 КБ) выделяются в SPIRAM. Без PSRAM
+  режим не включается; остальное приложение продолжает работать.
+- Глубина кольца уведомлений — 99 записей, слотов сборки атрибутов — 16,
+  локальные буферы: app 64, title 128, message 256 байт. Длина каждого атрибута
+  ограничена запросом в 255 байт, iPhone больше не отдаёт.

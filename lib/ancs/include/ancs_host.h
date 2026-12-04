@@ -7,10 +7,9 @@
 // Хост, которому библиотека отдаёт всё, что зависит от приложения:
 // арбитраж радио (NimBLE на устройстве один), журналы, NVS и консоль.
 //
-// Библиотека сама не знает ни про ELM327, ни про LittleFS: она просит
-// освободить радио, пишет строки через log()/noteLog() и хранит адрес телефона
-// через saveLastPhone()/lastPhone(). Приложение реализует этот интерфейс
-// (см. src/ancs_host.cpp).
+// Библиотека не знает, кто ещё использует радио и где лежат файлы: она просит
+// освободить канал, пишет строки через log()/noteLog() и хранит адрес телефона
+// через saveLastPhone()/lastPhone().
 //
 // Все методы вызываются из разных задач:
 //  - radioAcquire/radioRelease/radioReady — из ancsTask (core 0) и из
@@ -23,22 +22,21 @@ class AncsHost {
  public:
   virtual ~AncsHost() = default;
 
-  // Радио. acquire() — «останови своё радио и подтверди, когда освободишь»
-  // (в SmartDash это elm_set_paused(true)), release() — «канал свободен».
-  // radioReady() возвращает true, когда канал действительно свободен:
-  // библиотека не делает ни одного BLE-вызова, пока не получит подтверждение.
+  // Радио. acquire() — «останови свои BLE-операции и подтверди, когда
+  // освободишь канал», release() — «канал свободен». radioReady() возвращает
+  // true, когда канал действительно свободен: библиотека не делает ни одного
+  // BLE-вызова, пока не получит подтверждение.
   virtual void radioAcquire() = 0;
   virtual void radioRelease() = 0;
   virtual bool radioReady() = 0;
 
-  // Постоянный журнал (аналог storage_log) и журнал уведомлений (аналог
-  // storage_nav_log, /nav.log). По умолчанию — no-op: библиотека остаётся
-  // работоспособной и без журналов.
+  // Постоянный журнал библиотеки и отдельный журнал собранных уведомлений.
+  // По умолчанию — no-op: библиотека работоспособна и без журналов.
   virtual void log(const char* fmt, va_list args) { (void)fmt; (void)args; }
   virtual void noteLog(const char* fmt, va_list args) { (void)fmt; (void)args; }
 
-  // Пользовательский вывод диагностики ('nav info', 'nav dump'). Приложение
-  // само решает, куда его отправить (в SmartDash — USB Serial).
+  // Вывод диагностики (ancs_request_info(), ancs_request_dump()). Приложение
+  // само решает, куда его отправить.
   virtual void console(const char* fmt, va_list args) { (void)fmt; (void)args; }
 
   // Имя в рекламе (видно в Settings -> Bluetooth iPhone). Пустая строка —
