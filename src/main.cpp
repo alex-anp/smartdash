@@ -15,6 +15,7 @@
 #include <Arduino.h>
 
 #include "ancs.h"
+#include "ancs_host_impl.h"
 #include "config.h"
 #include "display.h"
 #include "elm327.h"
@@ -24,6 +25,9 @@
 #include "settings.h"
 #include "storage.h"
 #include "web.h"
+
+// Мост библиотеки ANCS к проекту: радио у ELM327, журналы в LittleFS, NVS.
+static AncsHostImpl ancsHost;
 
 void setup() {
   // USB CDC инициализируем даже при отключённых логах: они понадобятся,
@@ -44,7 +48,7 @@ void setup() {
   // ANCS-модуль (этап P0) поднимается после elm_init(), потому что NimBLE-стек
   // инициализируется там и второй раз не инициализируется. Сам режим выключен,
   // пока его не включит 'nav on': радио остаётся у ELM327.
-  ancs_init();
+  ancs_init(&ancsHost);
 
   // Автоподключение к сохранённому ELM327 или поиск любого совместимого адаптера.
   String last = storage_get_last_elm();

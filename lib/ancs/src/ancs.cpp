@@ -1,48 +1,78 @@
 /*
- * ANCS — приём уведомлений iPhone поверх NimBLE.
+ * ANCS — приём уведомлений iPhone поверх NimBLE (библиотека).
  *
- * Это этап P0 (spike) плюс каркас транспорта для P1: экрана и парсера здесь ещё
- * нет, задача модуля — честно показать в /elm.log, что происходит с радио и что
- * отдаёт iPhone.
+ * Модуль не зависит от приложения: радио, журналы, NVS и консоль приходят
+ * через AncsHost (см. ancs_host.h). Всё остальное — протокол ANCS, GATT,
+ * реклама и кольцо уведомлений — живёт здесь.
  *
- * Правила те же, что у src/elm327.cpp:
+ * Правила:
  *  1. Публичные ancs_*() только выставляют volatile-флаги и копируют цель в
  *     фиксированные буферы. Клиента, GATT-объекты, кольца и таблицы уведомлений
  *     меняет исключительно ancs_loop() в задаче на core 0.
  *  2. Колбэки NimBLE выполняются в задаче хоста: они ставят флаги и складывают
  *     байты в кольца фиксированного размера. Внутри них нельзя аллоцировать
- *     String, писать в LittleFS (storage_log берёт мьютекс) и трогать клиента.
+ *     String, писать в файловую систему и трогать клиента.
  *  3. Радио принадлежит кому-то одному. Перед первым своим BLE-вызовом модуль
- *     просит elm_set_paused(true) и работает только после elm_is_paused(); при
- *     выключении возвращает канал адаптеру.
+ *     просит host->radioAcquire() и работает только после host->radioReady();
+ *     при выключении возвращает канал через host->radioRelease().
  *
- * Что должен показать этот этап (risk-гейт из docs/NAV_DEV.md):
- *  - появляется ли прибор в Settings -> Bluetooth iPhone и принимает ли iOS
- *    спаривание (реклама — HID-сервис + appearance + solicitation ANCS,
- *    см. startAdvertise());
- *  - подключается ли iPhone сам и видны ли на входящем линке три
- *    характеристики ANCS (прибор — peripheral и одновременно GATT-клиент);
- *  - приходят ли атрибуты title/subtitle/message и в каком порядке байт лежит
- *    UID — порядок определяется по первому ответу сам;
- *  - публикует ли Яндекс Карты пошаговщину в фоне.
+ * Что даёт модуль:
+ *  - реклама HID + ANCS solicitation, по которой iPhone видит прибор
+ *    (Settings -> Bluetooth) и сам подключается к нему;
+ *  - на входящем линке прибор остаётся peripheral и одновременно GATT-клиентом
+ *    ANCS: discovery трёх характеристик, security, подписки;
+ *  - разбор Notification Source и Data Source, сборка title/subtitle/message
+ *    кусками, автоопределение порядка байт UID;
+ *  - кольцо активных уведомлений (AncsNote): Added/Modified обновляют запись
+ *    на месте, Removed гасит её, новый линк очищает кольцо. Кольцо живёт в
+ *    PSRAM; без неё режим не включается, и приложение работает как обычно.
  *
- * Управление по USB Serial: 'nav on|adv|scan|phone|connect <MAC>|info|dump|dismiss|off'.
+ * Управление по командам приложения (в SmartDash это 'nav ...' по USB Serial):
+ * on|off, adv, scan, phone, connect <MAC>, info, dump, dismiss, auto <0|1>,
+ * note ... для симуляции без телефона.
  */
 
 #include "ancs.h"
+#include "ancs_host.h"
 
 #include <Arduino.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 
-#include "config.h"
-#include "elm327.h"
-#include "storage.h"
-
 #include <NimBLEDevice.h>
 #include <esp_heap_caps.h>
 
 namespace {
+
+// Хост, который приложение передаёт в ancs_init(). Библиотека без него
+// работает в вырожденном режиме: радио никто не освобождает, журналы молчат.
+AncsHost* host = nullptr;
+
+// Обёртки над хостом: вызывающий код библиотеки пишет через них, а не через
+// конкретные функции приложения, поэтому модуль от него не зависит.
+void alog(const char* fmt, ...) {
+  if (!host) return;
+  va_list args;
+  va_start(args, fmt);
+  host->log(fmt, args);
+  va_end(args);
+}
+
+void nlog(const char* fmt, ...) {
+  if (!host) return;
+  va_list args;
+  va_start(args, fmt);
+  host->noteLog(fmt, args);
+  va_end(args);
+}
+
+void console(const char* fmt, ...) {
+  if (!host) return;
+  va_list args;
+  va_start(args, fmt);
+  host->console(fmt, args);
+  va_end(args);
+}
 
 // ---------- Протокольные константы ----------
 // Три характеристики взяты из src/ancs_ble_client.cpp библиотеки
@@ -186,7 +216,7 @@ struct {
   char message[256];
 } simNote;
 
-// Цель подключения. Копируется под stateMutex, как targetAddr в elm327.cpp.
+// Цель подключения. Копируется под stateMutex.
 // Таблицы и записи ANCS заметно больше DashData, поэтому здесь тоже мьютекс:
 // копирование AncsNote/списка скана не должно отключать прерывания на BLE-ядре.
 SemaphoreHandle_t stateMutex = nullptr;
@@ -505,17 +535,17 @@ Pending* findPending(const uint8_t* uid4, int* order) {
   return nullptr;
 }
 
-// Текст уведомления идёт в журнал отдельными строками: storage_log() обрезает
+// Текст уведомления идёт в журнал отдельными строками: alog() обрезает
 // строку на 168 байтах, а app+title+subtitle+message в одну не помещаются.
 void logNote(const Pending& p) {
-  storage_log("ANCS NOTE uid=%lu ev=%u cat=%u cnt=%u flags=%02X got=%02X complete=%d",
+  alog("ANCS NOTE uid=%lu ev=%u cat=%u cnt=%u flags=%02X got=%02X complete=%d",
               (unsigned long)p.uidKey, (unsigned)p.event, (unsigned)p.category,
               (unsigned)p.count, (unsigned)p.flags, (unsigned)p.got,
               (p.got & GOT_ALL) == GOT_ALL ? 1 : 0);
-  if (p.app[0]) storage_log("ANCS APP uid=%lu %s", (unsigned long)p.uidKey, p.app);
-  if (p.title[0]) storage_log("ANCS TTL uid=%lu %s", (unsigned long)p.uidKey, p.title);
-  if (p.subtitle[0]) storage_log("ANCS SUB uid=%lu %s", (unsigned long)p.uidKey, p.subtitle);
-  if (p.message[0]) storage_log("ANCS MSG uid=%lu %s", (unsigned long)p.uidKey, p.message);
+  if (p.app[0]) alog("ANCS APP uid=%lu %s", (unsigned long)p.uidKey, p.app);
+  if (p.title[0]) alog("ANCS TTL uid=%lu %s", (unsigned long)p.uidKey, p.title);
+  if (p.subtitle[0]) alog("ANCS SUB uid=%lu %s", (unsigned long)p.uidKey, p.subtitle);
+  if (p.message[0]) alog("ANCS MSG uid=%lu %s", (unsigned long)p.uidKey, p.message);
 }
 
 // --- Запись собранного уведомления в /nav.log -------------------------------
@@ -567,7 +597,7 @@ void navField(char* line, size_t cap, size_t& used, bool& truncated,
 // Одна строка NAVD в /nav.log. Буфер 512 байт: maneuver-тексты короткие, но
 // полный message (до 256 байт) плюс app/title/sub помещается целиком;
 // сверх того обрезается с маркером '+', а не теряется. Буфер оправдан:
-// стек ancsTask поднят до 6144, а storage_nav_log() принимает до 512 байт.
+// стек ancsTask поднят до 6144, а nlog() принимает до 512 байт.
 void navLogNote(const Pending& p) {
   char line[512];
   size_t used = (size_t)snprintf(line, sizeof(line),
@@ -580,7 +610,7 @@ void navLogNote(const Pending& p) {
   navField(line, sizeof(line), used, truncated, "title", p.title);
   navField(line, sizeof(line), used, truncated, "sub", p.subtitle);
   navField(line, sizeof(line), used, truncated, "msg", p.message);
-  storage_nav_log("%s", line);
+  nlog("%s", line);
 }
 
 // Слот активной записи с этим UID или nullptr. Поиск идёт от свежих к старым:
@@ -849,14 +879,14 @@ class AncsScanCB : public NimBLEScanCallbacks {
 AncsScanCB ancsScanCB;
 
 class AncsClientCB : public NimBLEClientCallbacks {
-  void onConnect(NimBLEClient*) override { SD_LOGln("[ANCS] link up"); }
+  void onConnect(NimBLEClient*) override { alog("[ANCS] link up"); }
   void onConnectFail(NimBLEClient*, int reason) override {
-    SD_LOG("[ANCS] connect fail %d\n", reason);
+    alog("[ANCS] connect fail %d", reason);
     linkFailed = true;
     linkFailedReason = reason;
   }
   void onDisconnect(NimBLEClient*, int reason) override {
-    SD_LOG("[ANCS] link down %d\n", reason);
+    alog("[ANCS] link down %d", reason);
     linkLost = true;
     linkLostReason = reason;
   }
@@ -902,7 +932,7 @@ void teardownLink(const char* why) {
   lockState();
   linkedValid = false;
   unlockState();
-  if (why) storage_log("ANCS link off: %s", why);
+  if (why) alog("ANCS link off: %s", why);
 }
 
 // Полный discovery таблицы GATT телефона: без него не понять, что именно отдал
@@ -921,12 +951,12 @@ bool pickAncsChars(NimBLEClient* c) {
       if (u == UUID_CTRL_POINT) chrControl = ch, hasCp = true;
       if (u == UUID_DATA_SRC) chrData = ch, hasDs = true;
       if ((n || w) && logged < 12) {
-        storage_log("GATT %s/%s n=%d w=%d", su.c_str(), u.c_str(), n ? 1 : 0, w ? 1 : 0);
+        alog("GATT %s/%s n=%d w=%d", su.c_str(), u.c_str(), n ? 1 : 0, w ? 1 : 0);
         logged++;
       }
     }
   }
-  storage_log("ANCS CHARS ns=%d cp=%d ds=%d", hasNs ? 1 : 0, hasCp ? 1 : 0, hasDs ? 1 : 0);
+  alog("ANCS CHARS ns=%d cp=%d ds=%d", hasNs ? 1 : 0, hasCp ? 1 : 0, hasDs ? 1 : 0);
   return hasNs && hasCp && hasDs;
 }
 
@@ -934,7 +964,7 @@ bool subscribeAll() {
   bool ok = true;
   if (chrNotif && !chrNotif->subscribe(chrNotif->canNotify(), notifCB, true)) ok = false;
   if (chrData && !chrData->subscribe(chrData->canNotify(), dataCB, true)) ok = false;
-  storage_log("ANCS SUB ns=%d ds=%d ok=%d", chrNotif ? 1 : 0, chrData ? 1 : 0, ok ? 1 : 0);
+  alog("ANCS SUB ns=%d ds=%d ok=%d", chrNotif ? 1 : 0, chrData ? 1 : 0, ok ? 1 : 0);
   return ok;
 }
 
@@ -942,14 +972,14 @@ bool writeCp(const uint8_t* bytes, size_t len, const char* what, uint8_t tag) {
   if (!chrControl) return false;
   if (cmdLogged < ANCS_CMD_LOG_MAX) {
     cmdLogged++;
-    storage_log("ANCS CMD %s tag=%u %02X %02X %02X %02X %02X %02X %02X", what, (unsigned)tag,
+    alog("ANCS CMD %s tag=%u %02X %02X %02X %02X %02X %02X %02X", what, (unsigned)tag,
                 bytes[0], len > 1 ? bytes[1] : 0, len > 2 ? bytes[2] : 0,
                 len > 3 ? bytes[3] : 0, len > 4 ? bytes[4] : 0, len > 5 ? bytes[5] : 0,
                 len > 6 ? bytes[6] : 0);
   }
   const bool ok = chrControl->writeValue(bytes, len, true);
   if (!ok) {
-    storage_log("ANCS CMD %s write fail", what);
+    alog("ANCS CMD %s write fail", what);
     // Подписки могли подняться раньше спаривания, и тогда Control Point
     // отвечает Insufficient Authentication на каждую запись. Единственный
     // правильный момент для security request — прямо здесь: pumpGatt() после
@@ -961,7 +991,7 @@ bool writeCp(const uint8_t* bytes, size_t len, const char* what, uint8_t tag) {
       timer.security = now;
       int rc = 0;
       const bool sec = NimBLEDevice::startSecurity(peerConn, &rc);
-      storage_log("ANCS security=%d handle=%u rc=%d (write fail)", sec ? 1 : 0,
+      alog("ANCS security=%d handle=%u rc=%d (write fail)", sec ? 1 : 0,
                   (unsigned)peerConn, rc);
     }
   }
@@ -1096,7 +1126,7 @@ int gapEvent(ble_gap_event* event, void*) {
 bool hookGap() {
   if (gapHooked) return true;
   gapHooked = NimBLEDevice::setCustomGapHandler(&gapEvent, nullptr);
-  storage_log("ANCS gap listener=%d", gapHooked ? 1 : 0);
+  alog("ANCS gap listener=%d", gapHooked ? 1 : 0);
   return gapHooked;
 }
 
@@ -1129,7 +1159,7 @@ bool ensureServer() {
   if ((int32_t)(now - timer.serverTry) < 500) return false;
   timer.serverTry = now;
   serverReady = srv->start();
-  storage_log("ANCS server start=%d", serverReady ? 1 : 0);
+  alog("ANCS server start=%d", serverReady ? 1 : 0);
   return serverReady;
 }
 
@@ -1145,7 +1175,7 @@ void startAdvertise() {
   timer.adv = now;
   NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
   if (!adv) {
-    storage_log("ANCS adv: no advertising object");
+    alog("ANCS adv: no advertising object");
     return;
   }
   // «Настройки → Bluetooth» на iPhone показывают не любой connectable-прибор, а
@@ -1173,7 +1203,8 @@ void startAdvertise() {
   data.setFlags(0x06);  // LE General Discoverable + BR/EDR not supported
   data.addData(kHidService, sizeof(kHidService));
   data.setAppearance(0x03C0);  // Generic HID
-  data.setName("SmartDash");
+  const char* advName = host && host->deviceName() ? host->deviceName() : "";
+  if (advName[0]) data.setName(advName);
   NimBLEAdvertisementData resp;
   resp.addData(kAncsSolicit, sizeof(kAncsSolicit));
   // Явно фиксируем режимы: если в сборке выключен peripheral, NimBLEAdvertising
@@ -1184,7 +1215,7 @@ void startAdvertise() {
   const bool okData = adv->setAdvertisementData(data);
   const bool okResp = adv->setScanResponseData(resp);
   if (!adv->start(0)) {
-    storage_log("ANCS adv start failed data=%d rsp=%d", okData ? 1 : 0, okResp ? 1 : 0);
+    alog("ANCS adv start failed data=%d rsp=%d", okData ? 1 : 0, okResp ? 1 : 0);
     return;
   }
   advertising = true;
@@ -1207,8 +1238,8 @@ void startAdvertise() {
     rn += 2;
   }
   rspHex[rn] = 0;
-  storage_log("ANCS adv on name=SmartDash data=%d rsp=%d adv=%u rsp=%u active=%d addr=%s hex=%s rsphex=%s",
-              okData ? 1 : 0, okResp ? 1 : 0,
+  alog("ANCS adv on name=%s data=%d rsp=%d adv=%u rsp=%u active=%d addr=%s hex=%s rsphex=%s",
+              advName[0] ? advName : "-", okData ? 1 : 0, okResp ? 1 : 0,
               (unsigned)data.getPayload().size(), (unsigned)resp.getPayload().size(),
               adv->isAdvertising() ? 1 : 0,
               NimBLEDevice::getAddress().toString().c_str(), hex, rspHex);
@@ -1222,8 +1253,8 @@ void startScan(const char* why) {
   // ELM мог оставить запущенный скан: освобождаем объект до того, как ставим
   // свои колбэки, иначе start() вернёт BLE_HS_EBUSY.
   scan->stop();
-  // Объект сканирования на устройстве один: ELM вернёт свои колбэки при снятии
-  // паузы (useOwnScan в elm327.cpp), здесь забираем его себе.
+  // Объект сканирования на устройстве один. Хост обязан вернуть свои колбэки
+  // при radioRelease() (см. AncsHost); здесь забираем объект себе.
   scan->setScanCallbacks(&ancsScanCB, false);
   scan->setActiveScan(true);
   scan->setInterval(45);
@@ -1233,21 +1264,21 @@ void startScan(const char* why) {
   ancsFound = 0;
   unlockState();
   if (!scan->start(ANCS_SCAN_MS, false)) {
-    storage_log("ANCS scan busy (%s)", why);
+    alog("ANCS scan busy (%s)", why);
     return;
   }
   req.scanRunning = true;
   setStatus(Scanning);
-  storage_log("ANCS scan start (%s)", why);
+  alog("ANCS scan start (%s)", why);
 }
 
 bool connectTo(const char* addr, bool random, const char* why) {
   if (!addr || !addr[0]) {
-    storage_log("ANCS connect: no target (%s)", why);
+    alog("ANCS connect: no target (%s)", why);
     return false;
   }
   if (connecting) {
-    storage_log("ANCS connect: attempt in flight");
+    alog("ANCS connect: attempt in flight");
     return false;
   }
   const NimBLEAddress target(addr, random ? BLE_ADDR_RANDOM : BLE_ADDR_PUBLIC);
@@ -1255,7 +1286,7 @@ bool connectTo(const char* addr, bool random, const char* why) {
   if (!cli) cli = NimBLEDevice::getDisconnectedClient();
   if (!cli) {
     if (NimBLEDevice::getCreatedClientCount() >= NIMBLE_MAX_CONNECTIONS) {
-      storage_log("ANCS connect: no free client");
+      alog("ANCS connect: no free client");
       return false;
     }
     cli = NimBLEDevice::createClient();
@@ -1270,18 +1301,18 @@ bool connectTo(const char* addr, bool random, const char* why) {
   nameRead = false;
   clearGatt();
   // Колбэки принадлежат тому, кто создал объект клиента. Объект переиспользуется
-  // между ANCS и ELM (getDisconnectedClient()), поэтому если он достался нам от
-  // ELM, его onDisconnect указывает в elm327.cpp — в журнале это выглядело как
+  // разными модулями (getDisconnectedClient()), поэтому если он достался нам от
+  // хоста, его onDisconnect указывает в чужой код — в журнале это выглядело как
   // `GATT onDisconnect reason=520` вместо разбора ANCS, а `linkLost` не
   // поднимался вовсе. Ставим свои колбэки на КАЖДОМ подключении и тем самым
   // гарантируем, что обрыв разберёт ancs_loop(), а не чужая задача.
   cli->setClientCallbacks(&ancsClientCB, false);
   connectStartedAt = millis();
   setStatus(Connecting);
-  storage_log("ANCS connect addr=%s type=%d (%s)", addr, (int)(random ? 1 : 0), why);
+  alog("ANCS connect addr=%s type=%d (%s)", addr, (int)(random ? 1 : 0), why);
   if (!cli->connect(target, true, true, true)) {
     connecting = false;
-    storage_log("ANCS connect rejected by NimBLE addr=%s", addr);
+    alog("ANCS connect rejected by NimBLE addr=%s", addr);
     setStatus(Advertising);
     return false;
   }
@@ -1313,7 +1344,7 @@ void finishConnect() {
   // добавляет блокировку), и не считаем 23 проблемой — значение в строке
   // «link up» означает «на момент подписки», а не предел.
   const uint16_t mtu = cli->getMTU();
-  storage_log("ANCS link up addr=%s mtu=%u via=%s", addr, (unsigned)mtu,
+  alog("ANCS link up addr=%s mtu=%u via=%s", addr, (unsigned)mtu,
               cliFromServer ? "iphone" : "scan");
   if (advertising) {
     NimBLEDevice::stopAdvertising();
@@ -1327,7 +1358,7 @@ void markLinked(const char* addr, bool rnd, uint16_t mtu) {
   // Чтение NVS и String делаем до мьютекса: callback скана в задаче хоста не
   // должен ждать, пока LittleFS/NVS отдаст сохранённое имя телефона.
   String saved;
-  if (!nameRead) saved = storage_get_last_phone_name();
+  if (!nameRead) saved = host->lastPhoneName();
 
   lockState();
   copyText(linked.address, sizeof(linked.address), addr);
@@ -1352,11 +1383,11 @@ void markLinked(const char* addr, bool rnd, uint16_t mtu) {
   unlockState();
 
   setStatus(Linked);
-  storage_log("ANCS SUBSCRIBED name=%s addr=%s", linked.name, addr);
+  alog("ANCS SUBSCRIBED name=%s addr=%s", linked.name, addr);
   const String name = String(linked.name);
-  if (name != "<unknown>" && name.length()) storage_save_last_phone_name(name);
-  storage_save_last_phone(String(addr));
-  storage_save_last_phone_type(rnd ? BLE_ADDR_RANDOM : BLE_ADDR_PUBLIC);
+  if (name != "<unknown>" && name.length()) host->saveLastPhoneName(name);
+  host->saveLastPhone(String(addr));
+  host->saveLastPhoneType(rnd ? BLE_ADDR_RANDOM : BLE_ADDR_PUBLIC);
 }
 
 // Имя телефона iPhone в рекламе не шлёт, поэтому на входящем линке его берём
@@ -1375,8 +1406,8 @@ void readPeerName() {
         lockState();
         copyText(linked.name, sizeof(linked.name), nm);
         unlockState();
-        storage_log("ANCS PHONE NAME name=%s", nm);
-        storage_save_last_phone_name(String(nm));
+        alog("ANCS PHONE NAME name=%s", nm);
+        host->saveLastPhoneName(String(nm));
         nameRead = true;  // прочитали — запоминаем на всё соединение
       }
     }
@@ -1399,7 +1430,7 @@ void requestSecurity(uint32_t now) {
   // себя подключённым, телефон — нет.
   int rc = 0;
   const bool ok = NimBLEDevice::startSecurity(peerConn, &rc);
-  storage_log("ANCS security=%d handle=%u rc=%d", ok ? 1 : 0, (unsigned)peerConn, rc);
+  alog("ANCS security=%d handle=%u rc=%d", ok ? 1 : 0, (unsigned)peerConn, rc);
 }
 
 void pumpGatt() {
@@ -1411,7 +1442,7 @@ void pumpGatt() {
   // уже считал устройство отключённым. Рвём сами и уходим на переподключение —
   // иначе это состояние не лечится ничем, кроме перезагрузки.
   if ((int32_t)(now - linkUpAt) > (int32_t)ANCS_GATT_DEADLINE_MS) {
-    storage_log("ANCS gatt deadline: no ANCS chars in %lu ms, dropping link",
+    alog("ANCS gatt deadline: no ANCS chars in %lu ms, dropping link",
                 (unsigned long)(now - linkUpAt));
     teardownLink("gatt deadline");
     setStatus(Advertising);
@@ -1422,7 +1453,7 @@ void pumpGatt() {
 
   if (!chrNotif || !chrControl || !chrData) {
     if (!pickAncsChars(cli)) {
-      storage_log("ANCS pump: ANCS нет, security request");
+      alog("ANCS pump: ANCS нет, security request");
       requestSecurity(now);
       return;
     }
@@ -1439,7 +1470,7 @@ void pumpGatt() {
     markLinked(addr, rnd, cli->getMTU());
     return;
   }
-  storage_log("ANCS pump: subscribe fail, security request");
+  alog("ANCS pump: subscribe fail, security request");
   requestSecurity(now);
 }
 
@@ -1465,7 +1496,7 @@ void checkLinkAlive() {
   // Наш объект клиента мог разойтись с реальным состоянием стека: сверяемся с
   // NimBLE, а не только со своим флагом.
   if (!cli->isConnected()) {
-    storage_log("ANCS alive: client not connected, dropping link");
+    alog("ANCS alive: client not connected, dropping link");
     teardownLink("alive");
     setStatus(Advertising);
     return;
@@ -1473,7 +1504,7 @@ void checkLinkAlive() {
   // Соединение есть по флагу клиента, но контроллер мог его уже не знать.
   ble_gap_conn_desc desc = {};
   if (ble_gap_conn_find(handle, &desc) != 0) {
-    storage_log("ANCS alive: conn handle %u unknown to stack, dropping link", (unsigned)handle);
+    alog("ANCS alive: conn handle %u unknown to stack, dropping link", (unsigned)handle);
     teardownLink("alive");
     setStatus(Advertising);
     return;
@@ -1487,7 +1518,7 @@ void checkLinkAlive() {
   int8_t rssi = 0;
   const int rc = ble_gap_conn_rssi(handle, &rssi);
   if (rc != 0) {
-    storage_log("ANCS alive: rssi query failed rc=%d, dropping link", rc);
+    alog("ANCS alive: rssi query failed rc=%d, dropping link", rc);
     teardownLink("alive rssi");
     setStatus(Advertising);
     return;
@@ -1497,7 +1528,7 @@ void checkLinkAlive() {
 
 void handleLinkLost() {
   linkLost = false;
-  storage_log("ANCS link lost reason=%d", linkLostReason);
+  alog("ANCS link lost reason=%d", linkLostReason);
   connected = false;
   connecting = false;
   gattSubscribed = false;
@@ -1527,10 +1558,10 @@ void handlePeerUp() {
   copyText(targetAddr, sizeof(targetAddr), peerAddr);
   targetRandom = peerAddrType == BLE_ADDR_RANDOM;
   unlockState();
-  storage_log("ANCS peer connected addr=%s type=%d", peerAddr, (int)peerAddrType);
+  alog("ANCS peer connected addr=%s type=%d", peerAddr, (int)peerAddrType);
   if (!autoConn || connected || connecting) return;
   if (!srv) {
-    storage_log("ANCS peer: no server");
+    alog("ANCS peer: no server");
     return;
   }
   const uint16_t handle = peerConn;
@@ -1540,7 +1571,7 @@ void handlePeerUp() {
   // сейчас не рекламируется как подключаемый peripheral.
   cli = srv->getClient(handle);
   if (!cli) {
-    storage_log("ANCS peer: getClient failed");
+    alog("ANCS peer: getClient failed");
     return;
   }
   cliFromServer = true;
@@ -1559,7 +1590,7 @@ void handlePeerUp() {
   NimBLEDevice::getScan()->stop();
   req.scanRunning = false;
   setStatus(Connecting);
-  storage_log("ANCS using incoming link handle=%u", (unsigned)handle);
+  alog("ANCS using incoming link handle=%u", (unsigned)handle);
 }
 
 // Сколько новых слотов за один вызов drainNs() запрашиваем у Control Point.
@@ -1608,14 +1639,14 @@ void drainNs() {
     nsRead = (nsRead + 1) % ANCS_NS_RING;
     unlockNs();
 
-    storage_log("NAVS raw=%02X %02X %02X %02X %02X %02X %02X %02X", (unsigned)ev[0],
+    alog("NAVS raw=%02X %02X %02X %02X %02X %02X %02X %02X", (unsigned)ev[0],
                 (unsigned)ev[1], (unsigned)ev[2], (unsigned)ev[3], (unsigned)ev[4], (unsigned)ev[5],
                 (unsigned)ev[6], (unsigned)ev[7]);
     // Событие в /nav.log — в момент прихода, а не в момент сбора атрибутов:
     // для датасета важен именно интервал между уведомлениями (как часто
     // приложение обновляет расстояние до манёвра). UID — тот же ключ, что в
     // NAVD-строке (старший байт первым).
-    storage_nav_log("NAVS uid=%lu ev=%u cat=%u cnt=%u flags=%02X",
+    nlog("NAVS uid=%lu ev=%u cat=%u cnt=%u flags=%02X",
                     (unsigned long)uidOf(uid4), (unsigned)eventId, (unsigned)category,
                     (unsigned)categoryCount, (unsigned)eventFlags);
 
@@ -1626,7 +1657,7 @@ void drainNs() {
       // кольцо. Транспортного слота к этому моменту обычно уже нет — он
       // освобождается сразу после сборки атрибутов.
       if (p) {
-        storage_log("NAVS removed uid=%lu", (unsigned long)p->uidKey);
+        alog("NAVS removed uid=%lu", (unsigned long)p->uidKey);
         p->event = EVENT_REMOVED;
         p->flags = eventFlags;
         applyNote(*p);
@@ -1699,7 +1730,7 @@ void drainDs() {
     // Data Source: [0] commandID, [1..4] UID, дальше — блоки атрибутов.
     constexpr size_t DS_HDR = 5;
     if (c.len < 2) {
-      storage_log("ANCS DS short len=%u", (unsigned)c.len);
+      alog("ANCS DS short len=%u", (unsigned)c.len);
       continue;
     }
 
@@ -1747,7 +1778,7 @@ void drainDs() {
       if (cont->lastAttr != ATTR_NONE) {
         appendAttr(*cont, cont->lastAttr, c.data, used, cont->attrLeft == 0);
       }
-      storage_log("NAVD cont uid=%lu n=%u left=%u", (unsigned long)cont->uidKey, (unsigned)used,
+      alog("NAVD cont uid=%lu n=%u left=%u", (unsigned long)cont->uidKey, (unsigned)used,
                   (unsigned)cont->attrLeft);
       if ((cont->got & GOT_ALL) == GOT_ALL) {
         applyNote(*cont);
@@ -1757,7 +1788,7 @@ void drainDs() {
     }
 
     if (!p) {
-      storage_log("ANCS DS skip len=%u (no slot)", (unsigned)c.len);
+      alog("ANCS DS skip len=%u (no slot)", (unsigned)c.len);
       continue;
     }
 
@@ -1769,7 +1800,7 @@ void drainDs() {
     if (!uidOrderKnown) {
       uidOrderKnown = true;
       uidFlip = order == 1;
-      storage_log("ANCS UID order=%s", order == 1 ? "reversed" : "as-sent");
+      alog("ANCS UID order=%s", order == 1 ? "reversed" : "as-sent");
     }
 
     size_t pos = DS_HDR;
@@ -1783,7 +1814,7 @@ void drainDs() {
         appendAttr(*p, p->lastAttr, c.data + pos, take, p->attrLeft == 0);
       }
       pos += take;
-      storage_log("NAVD cont uid=%lu n=%u left=%u", (unsigned long)p->uidKey, (unsigned)take,
+      alog("NAVD cont uid=%lu n=%u left=%u", (unsigned long)p->uidKey, (unsigned)take,
                   (unsigned)p->attrLeft);
     }
     while (pos < c.len) {
@@ -1799,7 +1830,7 @@ void drainDs() {
       pos += 3;
       // Защита от мусорного заголовка: больше запрошенного вернуться не может.
       if (declared > ANCS_ATTR_LEN + 64) {
-        storage_log("ANCS DS badlen uid=%lu attr=%u len=%u", (unsigned long)p->uidKey,
+        alog("ANCS DS badlen uid=%lu attr=%u len=%u", (unsigned long)p->uidKey,
                     (unsigned)attrId, (unsigned)declared);
         break;
       }
@@ -1811,7 +1842,7 @@ void drainDs() {
         avail = c.len - pos;
         truncated = true;
       }
-      storage_log("NAVD uid=%lu attr=%u len=%u real=%u", (unsigned long)p->uidKey,
+      alog("NAVD uid=%lu attr=%u len=%u real=%u", (unsigned long)p->uidKey,
                   (unsigned)attrId, (unsigned)declared, (unsigned)avail);
       // Остаток в 1–3 байта не придёт: iOS объявляет длину запроса, но текст
       // обрезает по границе UTF-8 (см. ANCS_ATTR_TAIL_SLACK). Такие байты уже
@@ -1870,7 +1901,7 @@ void checkPendingTimeouts() {
       continue;
     }
     if (p.attrLeft > 0) {
-      storage_log("ANCS ATTR partial uid=%lu left=%u", (unsigned long)p.uidKey,
+      alog("ANCS ATTR partial uid=%lu left=%u", (unsigned long)p.uidKey,
                   (unsigned)p.attrLeft);
       p.attrLeft = 0;
     }
@@ -1881,7 +1912,7 @@ void checkPendingTimeouts() {
     if (!uidOrderKnown && !uidFlip && p.attempts == 1 && p.wroteOk) {
       uidFlip = true;
       p.requested = false;
-      storage_log("ANCS UID order flipped (try reversed bytes)");
+      alog("ANCS UID order flipped (try reversed bytes)");
       requestAttrs(p);
       continue;
     }
@@ -1892,12 +1923,12 @@ void checkPendingTimeouts() {
     // pairing поднимался на 1-2 с позже.
     if (p.attempts < 3) {
       p.requested = false;
-      storage_log("ANCS ATTR retry uid=%lu got=%02X attempts=%u",
+      alog("ANCS ATTR retry uid=%lu got=%02X attempts=%u",
                   (unsigned long)p.uidKey, (unsigned)p.got, (unsigned)p.attempts);
       requestAttrs(p);
       continue;
     }
-    storage_log("ANCS ATTR timeout uid=%lu got=%02X attempts=%u", (unsigned long)p.uidKey,
+    alog("ANCS ATTR timeout uid=%lu got=%02X attempts=%u", (unsigned long)p.uidKey,
                 (unsigned)p.got, (unsigned)p.attempts);
     applyNote(p);
     releasePending(p);
@@ -1920,20 +1951,20 @@ void printInfo() {
   for (size_t i = 0; i < n; i++) list[i] = found[i];
   unlockState();
 
-  Serial.printf("ANCS: state=%d on=%d linked=%d sub=%d conn=%d adv=%d scan=%d auto=%d uid=%s\r\n",
+  console("ANCS: state=%d on=%d linked=%d sub=%d conn=%d adv=%d scan=%d auto=%d uid=%s\r\n",
                 (int)status, (int)enabled, (int)connected, (int)gattSubscribed, (int)connecting,
                 (int)advertising, (int)req.scanRunning, (int)autoConn,
                 uidFlip ? "reversed" : "as-sent");
-  Serial.printf("     ns=%lu ds=%lu drop=%lu/%lu cmd=%lu notes=%lu radioPaused=%d\r\n",
+  console("     ns=%lu ds=%lu drop=%lu/%lu cmd=%lu notes=%lu radioPaused=%d\r\n",
                 (unsigned long)nsTotal, (unsigned long)dsTotal, (unsigned long)nsDropped,
                 (unsigned long)dsDropped, (unsigned long)cmdSent, (unsigned long)noteTotal,
-                (int)elm_is_paused());
+                (int)host->radioReady());
   if (hasLink) {
-    Serial.printf("  phone: %s  %s  mtu=%u  %lu s\r\n", name, addr, (unsigned)mtu,
+    console("  phone: %s  %s  mtu=%u  %lu s\r\n", name, addr, (unsigned)mtu,
                   (unsigned long)((millis() - linked.sinceMs) / 1000));
   }
   for (size_t i = 0; i < n; i++) {
-    Serial.printf("  %-22s %-20s rssi=%d ancs=%d\r\n", list[i].name, list[i].address,
+    console("  %-22s %-20s rssi=%d ancs=%d\r\n", list[i].name, list[i].address,
                   (int)list[i].rssi, list[i].ancs ? 1 : 0);
   }
 }
@@ -1963,13 +1994,13 @@ void rebuildOrderLocked() {
   noteActive = n;
 }
 
-// Выгрузка собирается в локальную копию по одному уведомлению: Serial.printf
-// через USB CDC блокируется на сотни миллисекунд, и держать stateMutex столько
+// Выгрузка собирается в локальную копию по одному уведомлению: host->console()
+// (в SmartDash — Serial через USB CDC) блокируется на сотни миллисекунд, и держать stateMutex столько
 // нельзя — BLE-задача всё это время ждала бы публикации заметок.
 void printNotes() {
   // Без PSRAM-кольца печатать нечего: nav не запускался, массив не выделен.
   if (!notes) {
-    Serial.printf("ANCS notes: storage unavailable\r\n");
+    console("ANCS notes: buffer unavailable\r\n");
     return;
   }
   size_t total = 0;
@@ -1981,7 +2012,7 @@ void printNotes() {
   // В кольце лежат все разобранные записи, а на экране — только активные:
   // погашенные печатаются отдельной строкой-счётчиком, чтобы дамп объяснял
   // разницу.
-  Serial.printf("ANCS notes: %u (%u active)\r\n", (unsigned)total, (unsigned)active);
+  console("ANCS notes: %u (%u active)\r\n", (unsigned)total, (unsigned)active);
   // Порядок печати — как на экране: по номеру прихода события. Кольцо хранит
   // записи в порядке готовности атрибутов, и дамп в этом порядке не совпадал
   // с тем, что видит пользователь (живой iPhone 2026-12-03).
@@ -2000,13 +2031,13 @@ void printNotes() {
     lockState();
     if (i < noteActive) memcpy(&n, &notes[noteOrder[i]], sizeof(AncsNote));
     unlockState();
-    Serial.printf("  uid=%lu ev=%u cat=%u cnt=%u flags=%02X %s%s\r\n", (unsigned long)n.uid,
+    console("  uid=%lu ev=%u cat=%u cnt=%u flags=%02X %s%s\r\n", (unsigned long)n.uid,
                   (unsigned)n.event, (unsigned)n.category, (unsigned)n.count, (unsigned)n.flags,
                   n.complete ? "" : "(partial) ", n.active ? "" : "(closed)");
-    Serial.printf("    app=%s\r\n    title=%s\r\n    msg=%s\r\n", n.app, n.title,
+    console("    app=%s\r\n    title=%s\r\n    msg=%s\r\n", n.app, n.title,
                   n.message);
   }
-  if (total > active) Serial.printf("  + %u closed (not on screen)\r\n", (unsigned)(total - active));
+  if (total > active) console("  + %u closed (not on screen)\r\n", (unsigned)(total - active));
 }
 
 // Итоги скана пишутся в журнал из ancs_loop(): колбэк хост-задачи не имеет права
@@ -2023,11 +2054,11 @@ void logFoundMatches() {
   for (size_t i = 0; i < n; i++) {
     if (!list[i].ancs) continue;
     ancs++;
-    if (ancs <= 3) storage_log("ANCS MATCH %s %s rssi=%d", list[i].name, list[i].address,
+    if (ancs <= 3) alog("ANCS MATCH %s %s rssi=%d", list[i].name, list[i].address,
                                (int)list[i].rssi);
   }
   // %zu в newlib-nano не поддержан, поэтому размер приводим к unsigned int.
-  storage_log("ANCS SCAN end seen=%u ancs=%u", (unsigned)n, (unsigned)ancs);
+  alog("ANCS SCAN end seen=%u ancs=%u", (unsigned)n, (unsigned)ancs);
 }
 
 void ancs_loop_once() {
@@ -2048,9 +2079,9 @@ void ancs_loop_once() {
       timer.adv = 0;
       timer.scan = 0;
       timer.stat = 0;
-      elm_set_paused(true);
+      host->radioAcquire();
       setStatus(AncsStatus::WaitRadio);
-      storage_log("ANCS mode on: request radio from ELM");
+      alog("ANCS mode on: request radio from ELM");
     } else {
       if (advertising) {
         NimBLEDevice::stopAdvertising();
@@ -2067,9 +2098,9 @@ void ancs_loop_once() {
       foundCount = 0;
       ancsFound = 0;
       unlockState();
-      elm_set_paused(false);
+      host->radioRelease();
       setStatus(AncsStatus::Off);
-      storage_log("ANCS mode off: radio back to ELM");
+      alog("ANCS mode off: radio back to ELM");
     }
   }
 
@@ -2095,7 +2126,7 @@ void ancs_loop_once() {
     // Без PSRAM-памяти симуляция не публикуется: applyNote() пишет в кольцо,
     // которого нет. Флаг уже снят, чтобы команда не повторялась вечно.
     if (!ancs_available()) {
-      storage_log("ANCS sim skipped: no PSRAM storage");
+      alog("ANCS sim skipped: no PSRAM storage");
     } else {
       Pending p;
       resetPending(p);
@@ -2114,7 +2145,7 @@ void ancs_loop_once() {
       copyText(p.subtitle, sizeof(p.subtitle), simNote.subtitle);
       copyText(p.message, sizeof(p.message), simNote.message);
       unlockState();
-      storage_nav_log("NAVS uid=%lu ev=%u cat=%u cnt=%u flags=%02X sim=1",
+      nlog("NAVS uid=%lu ev=%u cat=%u cnt=%u flags=%02X sim=1",
                       (unsigned long)p.uidKey, (unsigned)p.event, 0u, 0u, 0u);
       applyNote(p);
     }
@@ -2122,10 +2153,10 @@ void ancs_loop_once() {
 
   if (!enabled) return;
 
-  if (!elm_is_paused()) {
+  if (!host->radioReady()) {
     if (!radioWaitLogged) {
       radioWaitLogged = true;
-      storage_log("ANCS waiting: ELM still holds radio");
+      alog("ANCS waiting: ELM still holds radio");
     }
     return;
   }
@@ -2136,7 +2167,7 @@ void ancs_loop_once() {
 
   if (linkFailed) {
     linkFailed = false;
-    storage_log("ANCS connect failed reason=%d", linkFailedReason);
+    alog("ANCS connect failed reason=%d", linkFailedReason);
     connecting = false;
     setStatus(Advertising);
   }
@@ -2144,7 +2175,7 @@ void ancs_loop_once() {
   if (peerUp) handlePeerUp();
   if (peerDown) {
     peerDown = false;
-    storage_log("ANCS peer closed (iOS disconnected our server)");
+    alog("ANCS peer closed (iOS disconnected our server)");
   }
 
   if (req.advertise) {
@@ -2161,8 +2192,8 @@ void ancs_loop_once() {
 
   if (req.saved) {
     req.saved = false;
-    const String saved = storage_get_last_phone();
-    const int type = storage_get_last_phone_type();
+    const String saved = host->lastPhone();
+    const int type = host->lastPhoneType();
     if (saved.length()) {
       lockState();
       copyText(targetAddr, sizeof(targetAddr), saved.c_str());
@@ -2170,7 +2201,7 @@ void ancs_loop_once() {
       unlockState();
       connectTo(saved.c_str(), type == 1, "saved");
     } else {
-      storage_log("ANCS no saved phone");
+      alog("ANCS no saved phone");
     }
   }
 
@@ -2201,7 +2232,7 @@ void ancs_loop_once() {
     for (size_t i = 0; i < ANCS_MAX_PENDING; i++) {
       if (pend[i].used) performAction(pend[i], ACTION_HIDE);
     }
-    storage_log("ANCS hide sent");
+    alog("ANCS hide sent");
   }
 
   // Асинхронное подключение: завершение и таймаут разбираем здесь, а не в
@@ -2212,7 +2243,7 @@ void ancs_loop_once() {
     } else if (millis() - connectStartedAt > ANCS_CONNECT_TIMEOUT_MS) {
       cli->cancelConnect();
       connecting = false;
-      storage_log("ANCS connect timeout");
+      alog("ANCS connect timeout");
       setStatus(Advertising);
     }
   }
@@ -2243,7 +2274,7 @@ void ancs_loop_once() {
 
   if (millis() - timer.stat >= ANCS_STAT_MS) {
     timer.stat = millis();
-    storage_log("ANCSSTAT state=%d ns=%lu ds=%lu drop=%lu/%lu cmd=%lu notes=%lu uid=%s",
+    alog("ANCSSTAT state=%d ns=%lu ds=%lu drop=%lu/%lu cmd=%lu notes=%lu uid=%s",
                 (int)status, (unsigned long)nsTotal, (unsigned long)dsTotal,
                 (unsigned long)nsDropped, (unsigned long)dsDropped, (unsigned long)cmdSent,
                 (unsigned long)noteTotal, uidFlip ? "reversed" : "as-sent");
@@ -2255,7 +2286,7 @@ void ancs_loop_once() {
     if (connected && cli) {
       ble_gap_conn_desc d = {};
       if (ble_gap_conn_find(cli->getConnHandle(), &d) == 0) {
-        storage_log("ANCSLINK itvl=%u lat=%u sup=%u enc=%d bonded=%d mtu=%u", (unsigned)d.conn_itvl,
+        alog("ANCSLINK itvl=%u lat=%u sup=%u enc=%d bonded=%d mtu=%u", (unsigned)d.conn_itvl,
                     (unsigned)d.conn_latency, (unsigned)d.supervision_timeout,
                     (int)d.sec_state.encrypted, (int)d.sec_state.bonded,
                     (unsigned)cli->getMTU());
@@ -2275,7 +2306,8 @@ void ancsTask(void*) {
 
 // ---------- Публичный API ----------
 
-void ancs_init() {
+void ancs_init(AncsHost* h) {
+  host = h;
   // Мьютексы создаются до первой задачи/колбэка: обычный portMUX отключал бы
   // прерывания на всё время копирования AncsNote и списков скана.
   stateMutex = xSemaphoreCreateMutex();
@@ -2290,7 +2322,7 @@ void ancs_init() {
       heap_caps_calloc(ANCS_MAX_NOTES, sizeof(AncsNote), MALLOC_CAP_SPIRAM));
   pend = static_cast<Pending*>(
       heap_caps_calloc(ANCS_MAX_PENDING, sizeof(Pending), MALLOC_CAP_SPIRAM));
-  storage_log("ANCS mem notes=%d pend=%d (%u+%u B PSRAM)", notes ? 1 : 0, pend ? 1 : 0,
+  alog("ANCS mem notes=%d pend=%d (%u+%u B PSRAM)", notes ? 1 : 0, pend ? 1 : 0,
               (unsigned)(ANCS_MAX_NOTES * sizeof(AncsNote)),
               (unsigned)(ANCS_MAX_PENDING * sizeof(Pending)));
   if (!notes || !pend) {
@@ -2308,7 +2340,7 @@ void ancs_init() {
   // показывает запрос на разрешение уведомлений.
   NimBLEDevice::setSecurityAuth(true, false, true);
   NimBLEDevice::setSecurityIOCap(BLE_HS_IO_NO_INPUT_OUTPUT);
-  storage_log("ANCS roles peripheral=%d central=%d",
+  alog("ANCS roles peripheral=%d central=%d",
               (int)CONFIG_BT_NIMBLE_ROLE_PERIPHERAL, (int)CONFIG_BT_NIMBLE_ROLE_CENTRAL);
 
   // Сервер создаётся сразу (пока не идёт ни скан, ни реклама), но стартует
@@ -2316,11 +2348,11 @@ void ancs_init() {
   // взять клиента поверх входящего линка будет не у кого, а ANCS-клиентом надо
   // быть именно на этом линке.
   srv = NimBLEDevice::createServer();
-  storage_log("ANCS server obj=%d", srv ? 1 : 0);
+  alog("ANCS server obj=%d", srv ? 1 : 0);
 
   // Стек 6144, как у elmTask: конвейер уведомления держит Pending (~470 байт) +
   // AncsNote (~470) + буферы строк журналов (line[256] + esc[260] в navLogNote,
-  // полные буферы storage_log/nav_log), и на 4096 это переполняло стек
+  // полные буферы журналов хоста), и на 4096 это переполняло стек
   // (Double exception в _WindowOverflow8, проверено симуляцией 2026-12-02).
   xTaskCreatePinnedToCore(ancsTask, "ancs", 6144, nullptr, 1, nullptr, 0);
 }
@@ -2470,7 +2502,8 @@ uint32_t ancs_notes_version() {
   return v;
 }
 
-// 'nav <команда>' из потока USB Serial. Разбирается в UI-задаче, поэтому только
+// 'nav <команда>' — CLI приложения (в SmartDash поток USB Serial). Разбирается
+// в задаче приложения, поэтому только
 // флаги и копирование адреса.
 bool ancs_handle_line(const char* line) {
   if (!line) return false;
@@ -2480,34 +2513,34 @@ bool ancs_handle_line(const char* line) {
   while (*arg == ' ' || *arg == '\t') arg++;
 
   if (*arg == '\0' || strcmp(arg, "help") == 0) {
-    Serial.println("nav on|off | adv | scan | phone | connect <MAC> [r] | info | dump | dismiss | "
-                   "note [uid=<n> ev=<0|1|2>] app=<s> title=<s> msg=<s> | notelog [all] | "
-                   "noteclear | auto <0|1>");
+    console("nav on|off | adv | scan | phone | connect <MAC> [r] | info | dump | dismiss | "
+            "note [uid=<n> ev=<0|1|2>] app=<s> title=<s> msg=<s> | notelog [all] | "
+            "noteclear | auto <0|1>\r\n");
     return true;
   }
   if (strcmp(arg, "on") == 0) {
     ancs_set_enabled(true);
-    Serial.println("ANCS: mode on (waiting for radio)");
+    console("%s\r\n", "ANCS: mode on (waiting for radio)");
     return true;
   }
   if (strcmp(arg, "off") == 0) {
     ancs_set_enabled(false);
-    Serial.println("ANCS: mode off, radio back to ELM");
+    console("%s\r\n", "ANCS: mode off, radio back to ELM");
     return true;
   }
   if (strcmp(arg, "adv") == 0) {
     ancs_start_advertise();
-    Serial.println("ANCS: advertising requested");
+    console("%s\r\n", "ANCS: advertising requested");
     return true;
   }
   if (strcmp(arg, "scan") == 0) {
     ancs_start_scan();
-    Serial.println("ANCS: scan requested");
+    console("%s\r\n", "ANCS: scan requested");
     return true;
   }
   if (strcmp(arg, "phone") == 0) {
     ancs_connect_saved();
-    Serial.println("ANCS: connect to saved phone requested");
+    console("%s\r\n", "ANCS: connect to saved phone requested");
     return true;
   }
   if (strcmp(arg, "info") == 0) {
@@ -2521,12 +2554,12 @@ bool ancs_handle_line(const char* line) {
   if (strncmp(arg, "notelog", 7) == 0) {
     const char* rest = arg + 7;
     while (*rest == ' ' || *rest == '\t') rest++;
-    storage_dump_nav_log_serial(strcmp(rest, "all") == 0);
+    host->dumpNoteLog(strcmp(rest, "all") == 0);
     return true;
   }
   if (strcmp(arg, "noteclear") == 0) {
-    storage_clear_nav_log();
-    Serial.println("ANCS: nav log cleared");
+    host->clearNoteLog();
+    console("%s\r\n", "ANCS: nav log cleared");
     return true;
   }
   if (strcmp(arg, "dismiss") == 0) {
@@ -2537,7 +2570,7 @@ bool ancs_handle_line(const char* line) {
     const char* v = arg + 4;
     while (*v == ' ' || *v == '\t') v++;
     ancs_set_auto_connect(*v != '0');
-    Serial.printf("ANCS: auto connect %d\r\n", ancs_auto_connect() ? 1 : 0);
+    console("ANCS: auto connect %d\r\n", ancs_auto_connect() ? 1 : 0);
     return true;
   }
   if (strncmp(arg, "connect", 7) == 0) {
@@ -2553,11 +2586,11 @@ bool ancs_handle_line(const char* line) {
     const bool rnd = j > 0 && (clean[j - 1] == 'R');
     if (rnd) clean[j - 1] = '\0';
     if (strlen(clean) < 12) {
-      Serial.println("usage: nav connect AA:BB:CC:DD:EE:FF [r]   (r = random address)");
+      console("%s\r\n", "usage: nav connect AA:BB:CC:DD:EE:FF [r]   (r = random address)");
       return true;
     }
     ancs_connect(String(clean));
-    Serial.printf("ANCS: connect %s type=%s\r\n", clean, rnd ? "random" : "public");
+    console("ANCS: connect %s type=%s\r\n", clean, rnd ? "random" : "public");
     return true;
   }
   // Симуляция уведомления без телефона: проверка экрана Nav и /nav.log.
@@ -2615,16 +2648,16 @@ bool ancs_handle_line(const char* line) {
       }
     }
     if (!ok || (!app[0] && !title[0] && !msg[0])) {
-      Serial.println("usage: nav note [uid=<n> ev=<0|1|2>] app=<str> title=<str> msg=<str>");
+      console("%s\r\n", "usage: nav note [uid=<n> ev=<0|1|2>] app=<str> title=<str> msg=<str>");
       return true;
     }
     if (!ancs_sim_event(uid, ev, app, title, msg)) {
-      Serial.println("ANCS: previous note not consumed yet");
+      console("%s\r\n", "ANCS: previous note not consumed yet");
     } else {
-      Serial.println("ANCS: note queued");
+      console("%s\r\n", "ANCS: note queued");
     }
     return true;
   }
-  Serial.println("Unknown nav command. Type 'nav help'.");
+  console("%s\r\n", "Unknown nav command. Type 'nav help'.");
   return true;
 }

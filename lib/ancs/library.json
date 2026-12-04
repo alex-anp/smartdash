@@ -1,0 +1,15 @@
+{
+  "name": "ancs",
+  "version": "1.0.0",
+  "description": "Apple Notification Center Service (ANCS) client for ESP32 + NimBLE: advertises as an iOS accessory, connects to iPhone, collects notifications",
+  "keywords": ["ancs", "ble", "nimble", "esp32", "ios", "notifications"],
+  "frameworks": "arduino",
+  "platforms": "espressif32",
+  "build": {
+    "srcDir": "src",
+    "includeDir": "include"
+  },
+  "dependencies": {
+    "h2zero/NimBLE-Arduino": "^2.1.0"
+  }
+}

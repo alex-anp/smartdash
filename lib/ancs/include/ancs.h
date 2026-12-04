@@ -3,25 +3,26 @@
 
 #include <Arduino.h>
 
-// Транспорт ANCS (Apple Notification Center Service) — этап P0 плюс каркас P1.
+class AncsHost;
+
+// Транспорт ANCS (Apple Notification Center Service) для ESP32 + NimBLE.
 //
-// Режим выключен, пока его не включит пользователь командой 'nav on' по USB
-// Serial: радио держит ELM327, штатная работа прибора не меняется. Публичные
-// ancs_*() только выставляют volatile-флаги и копируют цель — все операции над
-// NimBLE и разбор уведомлений делает ancs_loop() в своей задаче на core 0
-// (см. src/ancs.cpp), как в elm327.cpp.
+// Режим выключен, пока его не включит приложение через ancs_set_enabled(true):
+// радио принадлежит хосту (в SmartDash — ELM327), пока приложение не отдаст его.
+// Публичные ancs_*() только выставляют volatile-флаги и копируют цель — все
+// операции над NimBLE и разбор уведомлений делает ancs_loop() в своей задаче
+// на core 0 (см. src/ancs.cpp в этой библиотеке).
 enum class AncsStatus {
   Off,          // режим выключен, радио не используется
-  WaitRadio,    // ждём, пока elmTask отпустит сканер и клиента
+  WaitRadio,    // ждём, пока хост отпустит сканер и клиента
   Advertising,  // реклама для спаривания с iPhone
   Scanning,     // поиск телефонов с ANCS в рекламе
   Connecting,   // подключение отправлено, ждём ответа
   Linked        // ANCS-характеристики найдены, подписки подняты
 };
 
-// Строка списка найденных телефонов: копируется под мьютексом снимком, как
-// ElmScanEntry. Экран Phone Monitor появится на этапе P2, сейчас список читается
-// командой 'nav scan' + 'nav info'.
+// Строка списка найденных телефонов: копируется под мьютексом снимком.
+// Список читают ancs_get_found() и команда 'nav info'.
 struct AncsScanEntry {
   char address[24];  // BLE MAC вида "AA:BB:CC:DD:EE:FF"
   char name[40];     // широковещательное имя или "<unknown>"
@@ -41,8 +42,8 @@ struct AncsPhoneInfo {
 };
 
 // Одно собранное уведомление. Тексты оставляются как пришли (UTF-8 из iPhone):
-// экран и парсер разбираются с ними сами, на этапе P4. Хранится до 99 записей
-// (кольцевой буфер в src/ancs.cpp, ANCS_MAX_NOTES), новые вытесняют старые.
+// приложение разбирает их само. Хранится до 99 записей
+// (кольцевой буфер библиотеки), новые вытесняют старые.
 //
 // Запись — это состояние уведомления в шторке телефона, а не строка истории:
 // повторный Added/Modified с тем же uid обновляет её на месте, Removed гасит
@@ -66,28 +67,32 @@ struct AncsNote {
   bool active;      // висит в шторке (для наружу не отдаётся, нужен дампу)
   char app[64];
   char title[128];
-  // subtitle здесь намеренно нет: экран его не показывает, а /nav.log и строка
-  // ANCS SUB пишутся из Pending, где текст ещё лежит. На 99 записей поле
-  // стоило 12.6 КБ статической DRAM.
+  // subtitle здесь намеренно нет: приложение его не показывает, а журнал
+  // уведомлений и строка ANCS SUB пишутся из Pending, где текст ещё лежит.
+  // На 99 записей поле стоило 12.6 КБ статической DRAM.
   char message[256];
 };
 
-void ancs_init();                  // запустить BLE-задачу NimBLE уже поднят в elm_init()
+// Запустить BLE-задачу. NimBLE должен быть уже инициализирован хостом
+// (NimBLEDevice::init()): второй раз его инициализировать нельзя. host может
+// быть nullptr — тогда радио никто не отдаст и режим не включится, но объекты
+// будут созданы. Хост обязан жить всё время работы библиотеки.
+void ancs_init(AncsHost* host);
 bool ancs_is_enabled();
-void ancs_set_enabled(bool on);    // 'nav on' / 'nav off'
-void ancs_start_advertise();       // 'nav adv' — реклама для спаривания с iPhone
-void ancs_start_scan();            // 'nav scan' — поиск телефонов с ANCS
+void ancs_set_enabled(bool on);    // включить/выключить режим (радио берётся у хоста)
+void ancs_start_advertise();       // реклама для спаривания с iPhone
+void ancs_start_scan();            // поиск телефонов с ANCS в рекламе
 void ancs_connect(const String& addr);
-void ancs_connect_saved();         // 'nav phone' — подключиться к сохранённому телефону
+void ancs_connect_saved();         // подключиться к сохранённому телефону
 void ancs_disconnect();
 void ancs_dismiss();               // PerformNotificationAction на все известные UID
-void ancs_request_info();          // 'nav info' — состояние в USB Serial
-void ancs_request_dump();          // 'nav dump' — выписать собранные уведомления
+void ancs_request_info();          // состояние в host->console()
+void ancs_request_dump();          // выписать собранные уведомления в host->console()
 void ancs_set_auto_connect(bool on);  // подключать ли найденный телефон без тапа
 bool ancs_auto_connect();
-// Симуляция одного уведомления без телефона: 'nav note app=... title=... msg=...'
-// (этап P3, проверка экрана Nav и /nav.log). Очередь однолитровая: пока
-// ancs_loop() не разобрал предыдущее, новое отвергается.
+// Симуляция одного уведомления без телефона: 'nav note app=... title=... msg=...'.
+// Очередь однолитровая: пока ancs_loop() не разобрал предыдущее, новое
+// отвергается. Проверяет экран и журнал без живого iPhone.
 bool ancs_sim_note(const char* app, const char* title, const char* msg);
 // Событие по известному UID: ev 1 — modified (текст обновился на месте),
 // ev 2 — removed (уведомление убрали из шторки). Проверяет, что экран Nav
@@ -102,12 +107,12 @@ size_t ancs_get_notes(AncsNote* out, size_t max);
 // Одно сообщение по позиции от конца: 0 — самое свежее. Буфер держит до 99
 // записей, и листание экраном Nav читает его по одному, а не копией целиком.
 bool ancs_get_note(AncsNote& out, size_t posFromEnd);
-// Позиция активного уведомления по UID (0 — самое свежее). Нужна экрану Nav:
+// Позиция активного уведомления по UID (0 — самое свежее). Нужна экрану:
 // при удалении из середины списка позиции сдвигаются, и открытое сообщение
 // иначе «переехало» бы на соседнее.
 bool ancs_note_pos(uint32_t uid, size_t& posFromEnd);
-// Дешёвые счётчики для UI: экран перерисовывает список при изменении, а не
-// каждый такт.
+// Дешёвые счётчики: экран перерисовывает список при изменении, а не каждый
+// такт.
 size_t ancs_found_count();
 size_t ancs_note_count();
 // Версия списка: меняется на любом добавлении, обновлении текста и удалении.
@@ -115,8 +120,9 @@ size_t ancs_note_count();
 // не меняя число активных уведомлений.
 uint32_t ancs_notes_version();
 
-// Команды 'nav ...' приходят из того же потока USB Serial, что 'log' и 'sim'.
-// Возвращает true, если строка наша — обычный разбор её тогда пропускает.
+// Команды 'nav ...'. Приложение подаёт сюда строки своего CLI (в SmartDash —
+// из USB Serial). Возвращает true, если строка наша — обычный разбор её тогда
+// пропускает. Команды notelog/noteclear уходят в хост (dumpNoteLog/clearNoteLog).
 bool ancs_handle_line(const char* line);
 
 #endif

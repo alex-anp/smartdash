@@ -3,6 +3,7 @@
 
 #include <Arduino.h>
 #include <Preferences.h>
+#include <stdarg.h>
 
 // Тонкая обёртка над Arduino Preferences (NVS) и LittleFS.
 // В NVS лежит адрес последнего успешного ELM и счётчик загрузок;
@@ -43,6 +44,8 @@ void storage_save_drag_best(uint16_t target, const String& line);
 
 // Одна строка: "b<boot> t<секунды>.<мс> <сообщение>".
 void storage_log(const char* fmt, ...);
+// То же для обёрток с va_list (мост к библиотеке ANCS).
+void storage_log_v(const char* fmt, va_list args);
 
 // Чтение журнала порциями: prev + current без лишней копии в флэше.
 size_t storage_log_size();
@@ -57,6 +60,7 @@ void storage_clear_log();
 // (+ /nav.prev.log при 512 КБ), механика та же, что у /elm.log. Отдельный
 // мьютекс и дескриптор: журналы независимы, запись одного не ждёт другого.
 void storage_nav_log(const char* fmt, ...);
+void storage_nav_log_v(const char* fmt, va_list args);
 size_t storage_nav_log_size();
 size_t storage_read_nav_log(char* buf, size_t len, size_t offset);
 void storage_hold_nav_rotation(bool hold);

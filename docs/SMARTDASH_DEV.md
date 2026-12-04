@@ -20,7 +20,7 @@
   unless `-DSMARTDASH_SERIAL_DEBUG=1` is added to `build_flags`
 - BLE scan/connect/AT state machine runs on core 0; UI + web run on core 1
 - The NimBLE radio has a single owner: `elm_set_paused(true)` releases the ELM client and
-  the shared scan object so `src/ancs.cpp` can use them, and ANCS issues its first BLE call
+  the shared scan object so `lib/ancs` can use them, and ANCS issues its first BLE call
   only after `elm_is_paused()`. `useOwnScan()` in `src/elm327.cpp` restores the ELM scan
   callbacks before every scan start, because `NimBLEDevice::getScan()` is device-wide
 - `src/perf.cpp` writes `PERF` lines every `PERF_REPORT_MS` (5 s): average/max for

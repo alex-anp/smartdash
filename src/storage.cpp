@@ -271,13 +271,13 @@ void storage_save_drag_best(uint16_t target, const String& line) {
 }
 
 // Одна строка журнала. Переносы строк из ответов ELM заменяются на '|'.
-void storage_log(const char* fmt, ...) {
+void storage_log_v(const char* fmt, va_list ap) {
   if (!logMutex || !fsReady) return;
   char line[168];  // 192 с учётом префикса "bN tS.mmm "
-  va_list ap;
-  va_start(ap, fmt);
-  vsnprintf(line, sizeof(line), fmt, ap);
-  va_end(ap);
+  va_list ap2;
+  va_copy(ap2, ap);
+  vsnprintf(line, sizeof(line), fmt, ap2);
+  va_end(ap2);
   for (size_t i = 0; i < sizeof(line); i++) {
     if (line[i] == '\r' || line[i] == '\n' || line[i] == '\t') line[i] = '|';
     if (line[i] == '\0') break;
@@ -294,6 +294,13 @@ void storage_log(const char* fmt, ...) {
     logFile.println(full);
   }
   xSemaphoreGive(logMutex);
+}
+
+void storage_log(const char* fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  storage_log_v(fmt, ap);
+  va_end(ap);
 }
 
 static size_t fileSize(const char* path) {
@@ -395,16 +402,16 @@ void storage_clear_log() {
 
 // --- Функции журнала навигации (объявления механики выше, у rotate) ----------
 
-void storage_nav_log(const char* fmt, ...) {
+void storage_nav_log_v(const char* fmt, va_list ap) {
   if (!navLogMutex || !fsReady) return;
   // 512 байт, а не 168 как у /elm.log: NAVD-строка несёт до ~250 байт текста
   // уведомления, и обрезка на 167 рвала многобайтовый UTF-8 посреди символа
   // (живой лог 2026-12-02: «...на Тверс»). Стек ancsTask (6144) это держит.
   char line[512];
-  va_list ap;
-  va_start(ap, fmt);
-  vsnprintf(line, sizeof(line), fmt, ap);
-  va_end(ap);
+  va_list ap2;
+  va_copy(ap2, ap);
+  vsnprintf(line, sizeof(line), fmt, ap2);
+  va_end(ap2);
   for (size_t i = 0; i < sizeof(line); i++) {
     if (line[i] == '\r' || line[i] == '\n' || line[i] == '\t') line[i] = '|';
     if (line[i] == '\0') break;
@@ -421,6 +428,13 @@ void storage_nav_log(const char* fmt, ...) {
     navLogFile.println(full);
   }
   xSemaphoreGive(navLogMutex);
+}
+
+void storage_nav_log(const char* fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  storage_nav_log_v(fmt, ap);
+  va_end(ap);
 }
 
 static size_t navFileSize(const char* path) {

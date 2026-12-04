@@ -36,7 +36,7 @@ ESP32-S3 прибор Honda Dunk AF78 на PlatformIO/Arduino. Один env: `jc
   строки под `portENTER_CRITICAL`.
 - Ответы адаптера идут в кольцо `rxRing[512]` (без аллокаций), `rxBuf` наполняет
   и разбирает только `elmTask` через `drainRxRing()`.
-- Радио NimBLE имеет одного владельца. `src/ancs.cpp` (режим телефона) работает только
+- Радио NimBLE имеет одного владельца. `lib/ancs` (режим телефона) работает только
   после `elm_set_paused(true)` и проверяет это через `elm_is_paused()`: на паузе
   `elm_loop()` не создаёт клиентов, не планирует повторы и не трогает скан.
   Объект `NimBLEDevice::getScan()` на устройство один, поэтому `useOwnScan()` возвращает
@@ -56,7 +56,7 @@ ESP32-S3 прибор Honda Dunk AF78 на PlatformIO/Arduino. Один env: `jc
   `/elm-log` (`?all=1` — весь файл). Очистка — только `POST /elm-log` с полем
   `action=clear` и CSRF-токеном, после неё редирект на `/log?cleared=1`;
   `GET ?clear=1` ничего не делает.
-- ANCS-режим (`src/ancs.cpp`, этапы P0–P3) выключен по умолчанию и включается командой
+- ANCS-режим (`lib/ancs`, этапы P0–P3) выключен по умолчанию и включается командой
   `nav on` в USB Serial:
   `nav on|off|adv|scan|phone|connect <MAC> [r]|info|dump|dismiss|auto <0|1>|note [uid=<n> ev=<0|1|2>] app=<s> title=<s> msg=<s>|notelog [all]|noteclear`.
   `nav info` и `nav dump` печатают из BLE-задачи, поэтому на время вывода обмен с
