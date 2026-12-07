@@ -350,6 +350,9 @@ bool settingsRedrawPending = false;
 // Радио WEB переключается в своей задаче; по этому флагу About перерисовывает
 // кнопку, когда состояние действительно изменилось.
 bool aboutRedrawPending = false;
+// Состояние карты, которое уже нарисовано на About: смена флага sdReady должна
+// перерисовать строку STORAGE, не дожидаясь действий пользователя.
+bool aboutSdShown = false;
 int appliedRotation = -1;  // уже применённый к панели поворот, градусы
 
 // Линейное преобразование RPM в угол с ограничением по текущей шкале.
@@ -2223,17 +2226,21 @@ void draw_about_screen() {
   d.drawString(gSettings.model, SCREEN_CENTER_X, 96, 2);
   d.drawFastHLine(40, 120, 280, 0x2104);
 
-  static const char* labels[] = {"BOARD", "DISPLAY", "BUILD"};
-  static const char* values[] = {"JC3636W518C", "360x360 ST77916", __DATE__ " " __TIME__};
-  for (int i = 0; i < 3; i++) {
-    const int y = 144 + i * 32;
-    d.setTextDatum(middle_left);
-    d.setTextColor(0xC618, TFT_BLACK);
-    d.drawString(labels[i], 58, y, 1);
-    d.setTextDatum(middle_right);
-    d.setTextColor(TFT_WHITE, TFT_BLACK);
-    d.drawString(values[i], 302, y, 1);
-  }
+  static const char* labels[] = {"BOARD", "DISPLAY", "BUILD", "STORAGE"};
+  d.setTextDatum(middle_left);
+  d.setTextColor(0xC618, TFT_BLACK);
+  for (int i = 0; i < 4; i++) d.drawString(labels[i], 58, 136 + i * 28, 1);
+  d.setTextDatum(middle_right);
+  d.setTextColor(TFT_WHITE, TFT_BLACK);
+  d.drawString("JC3636W518C", 302, 136, 1);
+  d.drawString("360x360 ST77916", 302, 164, 1);
+  d.drawString(__DATE__ " " __TIME__, 302, 192, 1);
+  // Строка карты: без неё непонятно, почему журналы пустые. NO CARD — красный,
+  // как и признак проблемы; рабочая карта — обычный белый.
+  const bool sdOn = storage_sd_ready();
+  d.setTextColor(sdOn ? TFT_WHITE : 0xF800, TFT_BLACK);
+  d.drawString(storage_sd_label().c_str(), 302, 220, 1);
+  aboutSdShown = sdOn;
 
   d.drawFastHLine(40, 244, 280, 0x2104);
   d.setTextDatum(middle_center);
@@ -3014,8 +3021,11 @@ void ui_loop() {
   {
     // Статическая: draw_about_screen() вызывается при входе и смене настроек.
     // Кнопка WEB оживает отдельно — радио поднимается в своей задаче.
-    if (aboutRedrawPending) {
+    // Строка STORAGE меняется сама, когда карту вставили или вынули: storage_loop()
+    // перемонтирует её в фоне, поэтому сравниваем с тем, что нарисовано.
+    if (aboutRedrawPending || storage_sd_ready() != aboutSdShown) {
       aboutRedrawPending = false;
+      aboutSdShown = storage_sd_ready();
       draw_about_screen();
     }
   }

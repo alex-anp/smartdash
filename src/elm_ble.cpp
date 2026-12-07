@@ -289,8 +289,8 @@ class ScanCB : public NimBLEScanCallbacks {
     if (!match && !wanted[0] && compatible) match = true;
     if (match) {
       SD_LOG("[ELM] match %s %s\n", addr.c_str(), name.c_str());
-      // Строку MATCH пишет connectToAdv(): storage_log() берёт мьютекс и пишет в
-      // LittleFS, а этот колбэк выполняется в задаче NimBLE-хоста.
+      // Строку MATCH пишет connectToAdv(): storage_log() берёт мьютекс и пишет
+      // на карту, а этот колбэк выполняется в задаче NimBLE-хоста.
       NimBLEDevice::getScan()->stop();
       portENTER_CRITICAL(&pendingAdvMux);
       pendingAdv.valid = true;
@@ -307,7 +307,7 @@ class ScanCB : public NimBLEScanCallbacks {
   }
 
   void onScanEnd(const NimBLEScanResults&, int) override {
-    // scheduleRetry() пишет retryAt/reconnectGap/directConnectNext и тянет LittleFS:
+    // scheduleRetry() пишет retryAt/reconnectGap/directConnectNext и тянет диск:
     // всё это делает elm_loop() по флагу, а не колбэк хост-задачи.
     if (!connected && !connecting && !doConnect) scanEndedNoMatch = true;
   }

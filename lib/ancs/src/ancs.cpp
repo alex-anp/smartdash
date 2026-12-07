@@ -1347,7 +1347,7 @@ void finishConnect() {
 // Подписки поднялись: с этого момента приходят Notification Source и Data Source.
 void markLinked(const char* addr, bool rnd, uint16_t mtu) {
   // Чтение NVS и String делаем до мьютекса: callback скана в задаче хоста не
-  // должен ждать, пока LittleFS/NVS отдаст сохранённое имя телефона.
+  // должен ждать, пока диск/NVS отдаст сохранённое имя телефона.
   String saved;
   if (!nameRead) saved = host->lastPhoneName();
 
@@ -2034,7 +2034,7 @@ void printNotes() {
 }
 
 // Итоги скана пишутся в журнал из ancs_loop(): колбэк хост-задачи не имеет права
-// трогать LittleFS.
+// трогать диск.
 void logFoundMatches() {
   req.scanDone = false;
   size_t n = 0;

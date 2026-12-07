@@ -5,10 +5,19 @@
 #include <Preferences.h>
 #include <stdarg.h>
 
-// Тонкая обёртка над Arduino Preferences (NVS) и LittleFS.
+// Тонкая обёртка над Arduino Preferences (NVS) и microSD.
 // В NVS лежит адрес последнего успешного ELM и счётчик загрузок;
-// журнал подключений пишется в файл на флэше и живёт между поездками.
+// журналы и CSV заездов пишутся на внешнюю карту (SDMMC) и живут между поездками.
+// Без карты прибор работает, но ничего не пишет: все функции журналов и заездов
+// молча возвращаются, пока карта не появится.
 void storage_init();
+// Раз в такт loop(): забрать результат фонового монтирования карты, заметить
+// пропажу и запустить следующую попытку по таймеру.
+void storage_loop();
+// Карта смонтирована и доступна на запись.
+bool storage_sd_ready();
+// Короткая подпись состояния карты для About/веба: «32 GB» или «NO CARD».
+String storage_sd_label();
 String storage_get_last_elm();
 void storage_save_last_elm(const String &addr);
 // Тип BLE-адреса: -1 = не сохранён (старая прошивка), 0 = public, 1 = random.
@@ -47,7 +56,13 @@ void storage_log(const char* fmt, ...);
 // То же для обёрток с va_list (мост к библиотеке ANCS).
 void storage_log_v(const char* fmt, va_list args);
 
-// Чтение журнала порциями: prev + current без лишней копии в флэше.
+// Включение записи журналов. Выключенный канал не пишет новые строки и сразу
+// закрывает свой файл (данные не теряются — они уже на карте); чтение, очистка
+// и ротация остаются рабочими. Флаги приходят из настроек, поэтому состояние
+// переживает перезагрузку. CSV заездов от них не зависит.
+void storage_set_log_flags(bool elm, bool nav);
+
+// Чтение журнала порциями: prev + current без лишней копии в памяти.
 size_t storage_log_size();
 size_t storage_read_log(char* buf, size_t len, size_t offset);
 // Запретить ротацию на время выгрузки журнала, чтобы границы файлов не сдвинулись.
@@ -67,8 +82,8 @@ void storage_hold_nav_rotation(bool hold);
 size_t storage_nav_log_tail_start(size_t tailBytes);
 void storage_clear_nav_log();
 
-// Подробные данные заезда: по одному CSV-файлу на заезд в каталоге /drag.
-// Имя вида "0001_t60_b52.csv" кодирует номер, цель и номер загрузки.
+// Подробные данные заезда: по одному CSV-файлу на заезд в каталоге /drag
+// на карте. Имя вида "0001_t60_b52.csv" кодирует номер, цель и номер загрузки.
 void storage_drag_begin(uint16_t target, uint32_t startMs);
 void storage_drag_sample(uint32_t tMs, uint32_t txMs, uint32_t rxMs,
                          int rpm, int speed, const char* event);

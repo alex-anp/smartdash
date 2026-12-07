@@ -26,7 +26,7 @@
 #include "storage.h"
 #include "web.h"
 
-// Мост библиотеки ANCS к проекту: радио у ELM327, журналы в LittleFS, NVS.
+// Мост библиотеки ANCS к проекту: радио у ELM327, журналы на microSD, NVS.
 static AncsHostImpl ancsHost;
 
 // Глубина кольца уведомлений на экране Nav. Дальше неё новые записи вытесняют
@@ -42,8 +42,9 @@ void setup() {
 
   storage_init();   // Открыть NVS до первого чтения сохранённого адреса ELM
   settings_init();  // Загрузить настройки из того же NVS до отрисовки UI
-  storage_log("BOOT");
-  Serial.println("SmartDash: 'log', 'log all', 'clear', 'sim rpm=... spd=... coolant=... volt=...', 'nav help', 'scr'");
+  // Строку BOOT пишет storage_loop(), когда карта реально смонтирована: в
+  // setup() карты ещё нет, монтирование идёт в фоновой задаче.
+  Serial.println("SmartDash: 'log', 'log all', 'clear', 'sd', 'sim rpm=... spd=... coolant=... volt=...', 'nav help', 'scr'");
   display_init();  // ST77916 + подсветка + CST816S
   ui_init();       // Выделить спрайт и сбросить кэши отрисовки
   // Заставки больше нет: первый кадр дашборда рисуется в первом же loop(), а BLE
@@ -79,6 +80,7 @@ void loop() {
   t = micros();
   storage_serial_loop();  // Команды 'log' / 'clear' / 'scr' через USB Serial
   screenshot_loop();      // Порционная передача кадра, если запрошен скриншот
+  storage_loop();         // Монтирование/пропажа карты: только UI-задача трогает mount
   perf_add(PERF_SERIAL, micros() - t);
 
   delay(2);     // Отдать управление планировщику; опрос OBD идёт в elmTask

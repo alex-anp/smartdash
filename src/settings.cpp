@@ -6,8 +6,13 @@
  * в Preferences. После загрузки и после каждого изменения вызывается
  * settings_normalize(): она восстанавливает шаги значений и порядок порогов,
  * чтобы сохранённая вручную или старой прошивкой комбинация не сломала рендер.
+ *
+ * Настройки пишутся и применяются только из UI-задачи (веб-форма, About,
+ * Serial), поэтому флаги журналов сразу доезжают до писателей через
+ * settings_apply_logs().
  */
 #include "settings.h"
+#include "storage.h"
 
 #include <Preferences.h>
 #include <math.h>
@@ -57,6 +62,9 @@ void settings_normalize() {
 
   gSettings.bootAnim = gSettings.bootAnim ? true : false;
   gSettings.webEnabled = gSettings.webEnabled ? true : false;
+  gSettings.logsEnabled = gSettings.logsEnabled ? true : false;
+  gSettings.logElm = gSettings.logElm ? true : false;
+  gSettings.logNav = gSettings.logNav ? true : false;
   gSettings.rotation = snapInt(gSettings.rotation, 0, 270, 90);
   gSettings.model[SETTINGS_MODEL_LEN - 1] = '\0';
 }
@@ -72,6 +80,11 @@ void settings_init() {
   gSettings.bootAnim = true;
   // По умолчанию AP выключен: радио и HTTP не тратят ресурсы, пока они не нужны.
   gSettings.webEnabled = false;
+  // Журналы включены по умолчанию — они и раньше писались всегда. Подканалы
+  // сохранены раздельно, чтобы можно было выключить только личный nav-журнал.
+  gSettings.logsEnabled = true;
+  gSettings.logElm = true;
+  gSettings.logNav = true;
   gSettings.rotation = DISPLAY_ROTATION;
   snprintf(gSettings.model, sizeof(gSettings.model), "%s", VEHICLE_NAME);
 
@@ -86,12 +99,18 @@ void settings_init() {
   gSettings.voltHigh = p.getUInt("cfg_volt_hi", (uint32_t)lroundf(gSettings.voltHigh * 10.0f)) / 10.0f;
   gSettings.bootAnim = p.getUInt("cfg_boot_anim", 1) != 0;
   gSettings.webEnabled = p.getUInt("cfg_web_enabled", 0) != 0;
+  // Ключ cfg_logs=0 означает «мастер выключен». Отдельного cfg_logs_enabled
+  // нет: старое значение 0 и отсутствие ключа должны читаться по-разному.
+  gSettings.logsEnabled = p.getUInt("cfg_logs", 1) != 0;
+  gSettings.logElm = p.getUInt("cfg_log_elm", 1) != 0;
+  gSettings.logNav = p.getUInt("cfg_log_nav", 1) != 0;
   gSettings.rotation = (int)p.getUInt("cfg_rotation", (uint32_t)gSettings.rotation);
   String savedModel = p.getString("cfg_model", gSettings.model);
   p.end();
 
   snprintf(gSettings.model, sizeof(gSettings.model), "%s", savedModel.c_str());
   settings_normalize();
+  settings_apply_logs();  // применить сохранённые флаги до первой строки журнала
 }
 
 void settings_save() {
@@ -106,7 +125,30 @@ void settings_save() {
   p.putUInt("cfg_volt_hi", (uint32_t)lroundf(gSettings.voltHigh * 10.0f));
   p.putUInt("cfg_boot_anim", gSettings.bootAnim ? 1u : 0u);
   p.putUInt("cfg_web_enabled", gSettings.webEnabled ? 1u : 0u);
+  p.putUInt("cfg_logs", gSettings.logsEnabled ? 1u : 0u);
+  p.putUInt("cfg_log_elm", gSettings.logElm ? 1u : 0u);
+  p.putUInt("cfg_log_nav", gSettings.logNav ? 1u : 0u);
   p.putUInt("cfg_rotation", (uint32_t)gSettings.rotation);
   p.putString("cfg_model", gSettings.model);
   p.end();
+  settings_apply_logs();
+}
+
+// Мастер выключает оба канала, не трогая их собственные флаги: при обратном
+// включении восстанавливается прежняя комбинация.
+void settings_apply_logs() {
+  const bool on = gSettings.logsEnabled;
+  storage_set_log_flags(on && gSettings.logElm, on && gSettings.logNav);
+}
+
+void settings_set_logs_enabled(bool on) {
+  gSettings.logsEnabled = on;
+  settings_save();
+}
+
+void settings_set_log_channel(bool* flag, bool on) {
+  if (!flag) return;
+  *flag = on;
+  if (on) gSettings.logsEnabled = true;
+  settings_save();
 }

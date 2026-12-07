@@ -3,7 +3,7 @@
 
 #include "ancs_host.h"
 
-// Реализация AncsHost для SmartDash: радио у ELM327, журналы в LittleFS,
+// Реализация AncsHost для SmartDash: радио у ELM327, журналы на microSD,
 // адрес телефона в NVS. Живёт всё время работы прошивки.
 class AncsHostImpl : public AncsHost {
  public:

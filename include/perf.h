@@ -14,7 +14,7 @@ enum PerfLane : uint8_t {
   PERF_WEB,
   PERF_SERIAL,
   PERF_ELM,        // elm_loop() в задаче на core 0
-  PERF_LOG,        // запись сводки в LittleFS (стоимость прошлого отчёта)
+  PERF_LOG,        // запись сводки в журнал на microSD (стоимость прошлого отчёта)
   PERF_PERIOD,
   PERF_LANES
 };
