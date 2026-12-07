@@ -139,7 +139,10 @@ uint16_t* partialBuf = nullptr;
 
 // Отложенные области спрайта, которые нужно вывести на панель. Обычно их 1–3:
 // дуга RPM, блок скорости, нижняя строка. Полный кадр — только при смене экрана.
-constexpr uint8_t DIRTY_RECT_MAX = 8;
+// Худший кадр экрана Diag — 8 блоков, 8 дуг и две строки подсказок: 18
+// прямоугольников. При переполнении addDirtyRect() включает полный кадр (252 КБ
+// по QSPI), поэтому запас должен покрывать все элементы разом.
+constexpr uint8_t DIRTY_RECT_MAX = 24;
 struct DirtyRect { int16_t x, y, w, h; };
 DirtyRect dirtyRects[DIRTY_RECT_MAX];
 uint8_t dirtyRectCount = 0;
@@ -453,7 +456,11 @@ void flushDirty() {
   // направо в логических координатах — для поворота это ровно то, что ждёт
   // контроллер. Отличие от полного кадра — только размер окна, поэтому при
   // 0/90/180/270 работает один и тот же путь.
-  if (needFullFlush || !sweep_done || !partialBuf) { flush(); return; }
+  // Экран диагностики тоже отдаётся кусками: у него своя статика и он никогда
+  // не рисует стартовую анимацию, а полный кадр на каждый снимок OBD — это
+  // 252 КБ по QSPI вместо нескольких КБ изменившихся секторов.
+  const bool partialOk = sweep_done || screen() == Screen::Diag;
+  if (needFullFlush || !partialOk || !partialBuf) { flush(); return; }
   if (dirtyRectCount == 0) return;
 
   for (uint8_t i = 0; i < dirtyRectCount; i++) partialFlushRect(dirtyRects[i]);
@@ -2091,8 +2098,74 @@ void draw_drag_screen() {
 }
 
 // --- Экран диагностики -----------------------------------------------------
-// Первый этап: уже поддерживаемые OBD-значения + статус DTC из Mode 03.
-// Профиль опроса включается только пока экран открыт (см. switchScreen).
+// Компоновка повторяет приборную панель:
+//   - в центре окружность диаметром в половину экрана (r=90) — статус DTC;
+//   - вокруг неё 7 секторов с показателями; в каждом блок «подпись / значение»
+//     стоит горизонтально, подпись мелкая серая сверху, значение крупнее и
+//     цветное под ней;
+//   - по внешнему периметру сектора — толстая дуга, длина которой соответствует
+//     значению в своём диапазоне;
+//   - нижний слот кольца (60° внизу, между VOLT и ADV) отдан подсказкам:
+//     состояние связи с ELM и напоминание про свайп.
+// Подсказкам нужен более широкий слот, чем показателю: две строки текста не
+// влезают в узкий сектор. Поэтому нижний слот занимает 60°, а оставшиеся 300°
+// делятся поровну между семью метриками (по 42.857°). Сумма ровно 360°, так что
+// кольцо стыкуется без зазора и сдвига.
+// Статика (окружность и приглушённые дуги) рисуется один раз; при изменении
+// значения перерисовываются только его блок и его дуга. Полный кадр 252 КБ по
+// QSPI на каждый такт опроса не нужен: блок — это прямоугольник, дуга — сектор.
+// Профиль опроса включается только пока экран открыт (см. switchScreen), а сам
+// DTC приходит раз в 5 с из elmTask.
+
+constexpr int DIAG_SECTOR_COUNT = 8;
+constexpr float DIAG_HINT_DEG = 60.0f;    // широкий нижний слот под подсказки
+constexpr float DIAG_SEG_DEG =
+    (360.0f - DIAG_HINT_DEG) / (float)DIAG_SECTOR_COUNT;   // 37.5°
+constexpr int DIAG_HINT_FROM = 4;         // после скольких метрик начинается слот
+// Поворот всего кольца на полшага: слот подсказок встаёт ровно вниз, а метрики
+// расходятся от верха симметрично. Без него верхний блок прижат к краю экрана,
+// а VOLT/LOAD задевают текст подсказок.
+constexpr float DIAG_ROT_OFFSET = DIAG_SEG_DEG * 0.5f;  // полшага
+constexpr float DIAG_SEG_GAP = 6.0f;      // промежуток между дугами соседей
+constexpr int DIAG_CENTER_R = 90;         // диаметр центральной окружности = 1/2 экрана
+// Блок «подпись + значение» одного сектора. Значение — Font4 (26 px), подпись —
+// Font0 (8 px). Высота 38 px = 8 + зазор 4 + 26, плюс 1 px стирания по краям.
+// Ширина у каждого сектора своя: Font4 заметно шире Font2 (цифра 14 px против 8),
+// и общая ширина по худшему случаю (`12000` — 70 px) вытолкнула бы узкие блоки
+// за пределы сектора и в дугу. Поэтому берётся худшее содержимое своего сектора:
+// значение по максимуму шкалы или подпись, если она длиннее, плюс 4 px запаса.
+// Проверено расчётом: при R=125 углы блоков с запасом 1 px лежат в 91.3…158.5 от
+// центра — ни круг r=90, ни дуга с r=162 не задеваются, блоки не пересекаются.
+constexpr int DIAG_BLOCK_R = 125;
+constexpr int DIAG_BLOCK_W[DIAG_SECTOR_COUNT] = {
+    74,  // RPM      «12000» — 70 px
+    46,  // SPEED    «100» / подпись SPEED
+    46,  // COOLANT  «215» / подпись COOLANT
+    53,  // VOLT     «19.9» — 49 px
+    46,  // LOAD     «100»
+    61,  // ADV      «-10.5» — 57 px
+    40,  // INTAKE   «-40» / подпись INTAKE
+    46,  // TPS      «100»
+};
+constexpr int DIAG_BLOCK_H = 38;
+constexpr int DIAG_LABEL_DY = -15;        // подпись — над значением
+constexpr int DIAG_VALUE_DY = 6;
+// Дуга значения — по внешнему периметру. Радиусы подобраны так, чтобы отступ
+// от края экрана и зазор до блоков были примерно равны: 180 − 175 = 5 px до
+// края, а 162 − 1 − 158.5 ≈ 2.5 px от блока.
+constexpr int DIAG_ARC_R_IN = 162;
+constexpr int DIAG_ARC_R_OUT = 175;
+constexpr int DIAG_ARC_CAP = (DIAG_ARC_R_OUT - DIAG_ARC_R_IN) / 2;  // скругление концов
+constexpr uint8_t DIAG_ARC_DIM = 22;      // яркость незаполненной части, %
+constexpr uint16_t DIAG_DIM = 0x2104;     // обводка центрального круга
+constexpr uint16_t DIAG_LABEL_COLOR = 0x8410;
+// Подсказки в нижнем слоте: две строки по центру круга. Статус связи — Font2,
+// он главнее; напоминание про свайп — Font0, оно служебное.
+// Опущены ниже центра circle (r=90): строка статуса начинается через 22 px под
+// его нижней точкой, а между ней и блоками VOLT/LOAD остаётся 16 px. Ниже
+// свайпа до края экрана ещё 28 px, поэтому слот не выглядит поджатым к верху.
+constexpr int DIAG_HINT_Y1 = 120;         // смещение от центра: состояние связи
+constexpr int DIAG_HINT_Y2 = 150;         // и напоминание про свайп
 
 // Два байта DTC по SAE J2012: биты 15-14 — категория P/C/B/U, биты 13-12 —
 // старший разряд номера, затем младшая полубайта старшего байта (биты 11-8) и
@@ -2103,108 +2176,429 @@ void formatDtcCode(uint16_t code, char* out, size_t len) {
            (code >> 12) & 3, (code >> 8) & 0xF, code & 0xFF);
 }
 
-void draw_diag_screen() {
+// Угол центра сектора показателя i. Верхний сектор отдан оборотам, дальше по
+// часовой стрелке остальные; нижний широкий слот пропускается целиком, поэтому
+// после DIAG_HINT_FROM к углу добавляется его ширина.
+// Кольцо дополнительно повёрнуто на полшага (DIAG_ROT_OFFSET). Без этого
+// верхний блок упирался бы в верх экрана, а при восьми метриках VOLT и LOAD
+// вставали вплотную к тексту подсказок и затирали его. С полшага слот подсказок
+// оказывается ровно снизу (60°…120°), а сверху стоят две метрики симметрично.
+float diagSectorCenter(int i) {
+  return -90.0f + (float)i * DIAG_SEG_DEG + (i >= DIAG_HINT_FROM ? DIAG_HINT_DEG : 0.0f) +
+         DIAG_ROT_OFFSET;
+}
+float diagSectorFrom(int i) {
+  return diagSectorCenter(i) - (DIAG_SEG_DEG - DIAG_SEG_GAP) * 0.5f;
+}
+float diagSectorTo(int i) {
+  return diagSectorCenter(i) + (DIAG_SEG_DEG - DIAG_SEG_GAP) * 0.5f;
+}
+
+void diagPos(float deg, int r, int& x, int& y) {
+  const float a = deg * (float)M_PI / 180.0f;
+  x = SCREEN_CENTER_X + (int)lroundf(cosf(a) * (float)r);
+  y = SCREEN_CENTER_Y + (int)lroundf(sinf(a) * (float)r);
+}
+
+const char* diagSectorLabel(int i) {
+  static const char* const labels[DIAG_SECTOR_COUNT] = {
+      "RPM", "SPEED", "COOLANT", "VOLT", "LOAD", "ADV", "INTAKE", "TPS"};
+  return labels[i];
+}
+
+// Ограничивающий прямоугольник участка кольца rIn..rOut между двумя углами.
+// Учитываются оба радиуса: по одному наружному внутренняя дуга выходит за
+// границы и на панели остаются старые пиксели.
+//
+// padPx — запас в пикселях по всем сторонам. Кружки на концах дуги ( радиус
+// DIAG_ARC_CAP) лежат перпендикулярно радиусу, поэтому расширять углы
+// бесполезно: диск всё равно выходит за крайние точки выборки. Проще и
+// надёжнее раздуть готовый прямоугольник на этот радиус.
+void markRingDirty(float fromDeg, float toDeg, int rIn, int rOut, int padPx = 1) {
+  if (toDeg < fromDeg) { const float t = fromDeg; fromDeg = toDeg; toDeg = t; }
+  int minX = SCREEN_WIDTH, minY = SCREEN_HEIGHT, maxX = 0, maxY = 0;
+  auto add = [&](float deg, int r) {
+    const float a = deg * (float)M_PI / 180.0f;
+    const int x = SCREEN_CENTER_X + (int)lroundf(cosf(a) * (float)r);
+    const int y = SCREEN_CENTER_Y + (int)lroundf(sinf(a) * (float)r);
+    if (x < minX) minX = x;
+    if (y < minY) minY = y;
+    if (x > maxX) maxX = x;
+    if (y > maxY) maxY = y;
+  };
+  for (int r : {rIn, rOut}) {
+    add(fromDeg, r);
+    add(toDeg, r);
+    for (float a = ceilf(fromDeg / 3.0f) * 3.0f; a < toDeg; a += 3.0f) add(a, r);
+  }
+  addDirtyRect(minX - padPx, minY - padPx,
+               maxX - minX + 2 * padPx + 1, maxY - minY + 2 * padPx + 1);
+}
+
+// Что уже нарисовано в секторах и в центре. Сравнение идёт по готовой строке,
+// проценту дуги и цвету: перерисовка нужна только когда картинка действительно
+// меняется, а не на каждый снимок OBD.
+struct DiagCache {
+  bool valid = false;   // false — нарисовать всё заново
+  char text[DIAG_SECTOR_COUNT][12] = {};
+  uint16_t color[DIAG_SECTOR_COUNT] = {};   // цвет значения (у температуры/вольт — по порогам)
+  uint8_t pct[DIAG_SECTOR_COUNT] = {};
+  bool centerValid = false;
+  bool hintValid = false;
+  uint8_t hintLink = 0;   // состояние связи, для которого нарисованы подсказки
+  uint8_t dtcKey = 0;   // 0 — не рисовалось, дальше diagDtcKind
+  uint8_t dtcCount = 0;
+  uint16_t dtcCodes[4] = {};
+};
+DiagCache diagCache;
+bool diagStaticDrawn = false;
+
+// Сброс кэша: экран перерисовать целиком. Нужен при входе на экран (в спрайте
+// ещё лежит предыдущий экран) и после правки настроек — от них зависят цвета.
+void diagInvalidate() {
+  diagStaticDrawn = false;
+  diagCache = DiagCache();
+}
+
+// Дуга сектора со скруглёнными концами. fillArc сам концы не скругляет, а
+// кружки по краям дают «каплю», как на приборной панели, и убирают срез на
+// стыке яркой и приглушённой частей.
+// Сектор COOLANT переходит через 0°, и углы приходят как 352°…33°; fillArc
+// заливает меньший клин между двумя лучами, а сектор всегда уже 180°, поэтому
+// обёртка через ноль ничего не ломает.
+void diagArcSpan(float fromDeg, float toDeg, uint16_t color) {
   auto& d = g();
-  const bool simMode = sim_is_active();
-  const bool linked = elm_is_connected();
-  const bool live = simMode || linked;
+  if (toDeg <= fromDeg) return;
+  d.fillArc(SCREEN_CENTER_X, SCREEN_CENTER_Y, DIAG_ARC_R_OUT, DIAG_ARC_R_IN,
+            fromDeg, toDeg, color);
+  const int rMid = (DIAG_ARC_R_IN + DIAG_ARC_R_OUT) / 2;
+  int x, y;
+  diagPos(fromDeg, rMid, x, y);
+  d.fillCircle(x, y, DIAG_ARC_CAP, color);
+  diagPos(toDeg, rMid, x, y);
+  d.fillCircle(x, y, DIAG_ARC_CAP, color);
+}
 
-  ElmConnectedInfo info;
-  const bool haveInfo = linked && elm_get_connected(info);
-  ElmDtcInfo dtc;
-  const bool haveDtc = elm_get_dtc(dtc);
+// Приглушённая дуга на весь сектор — фон для яркой части значения. Рисуется в
+// статике; при смене значения её перерисовывают, чтобы стереть старую яркую
+// часть, когда показатель уменьшился.
+//
+// Перед заливкой кольцо сектора стирается чёрным на 1 px шире с обеих сторон.
+// Это не перестраховка: fillArc красит с допуском ±0.5 px, а кружки-капли по
+// концам дуги достают до rIn − 0.5, поэтому яркая часть оставляет за пределами
+// базы кайму в 1 px. База с теми же радиусами её не перекрывает, и на панели
+// остаётся цветная точка (наблюдалось на COOLANT: 2 красных пикселя на
+// r = 157.3 после уменьшения значения). Стирание идёт точно в угле сектора,
+// капли соседей лежат за зазором DIAG_SEG_GAP, поэтому их не задевает.
+void diagArcBase(int i) {
+  auto& d = g();
+  const float from = diagSectorFrom(i);
+  const float to = diagSectorTo(i);
+  d.fillArc(SCREEN_CENTER_X, SCREEN_CENTER_Y, DIAG_ARC_R_OUT + 1, DIAG_ARC_R_IN - 1,
+            from, to, TFT_BLACK);
+  diagArcSpan(from, to, rpmColor(TFT_WHITE, DIAG_ARC_DIM));
+}
 
+// Статичный фон: чёрный экран, обводка центрального круга и приглушённые дуги
+// всех секторов. Полностью покрывает экран, поэтому нужен полный кадр.
+void draw_diag_static() {
+  auto& d = g();
   d.fillScreen(TFT_BLACK);
+  d.drawCircle(SCREEN_CENTER_X, SCREEN_CENTER_Y, DIAG_CENTER_R, DIAG_DIM);
+  for (int i = 0; i < DIAG_SECTOR_COUNT; i++) diagArcBase(i);
+  needFullFlush = true;
+}
+
+// Значение одного сектора: строка, доля для дуги и цвет. Диапазоны подобраны
+// по рабочим значениям Honda Dunk; неподдерживаемый PID даёт прочерк и пустую
+// дугу, а не ноль.
+void diagSectorValue(int i, bool live, char* out, size_t len, float& frac,
+                     uint16_t& color) {
+  auto spans = [&](float v, float lo, float hi) {
+    const float f = (v - lo) / (hi - lo);
+    frac = f <= 0.0f ? 0.0f : (f >= 1.0f ? 1.0f : f);
+  };
+  frac = 0.0f;
+  bool hasData = live;
+  switch (i) {
+    case 0:  // обороты
+      color = TFT_ORANGE;
+      if (!live) break;
+      snprintf(out, len, "%d", cur.rpm);
+      spans((float)cur.rpm, 0.0f, (float)gSettings.rpmMax);
+      break;
+    case 1:  // скорость
+      color = TFT_GREEN;
+      if (!live) break;
+      snprintf(out, len, "%d", cur.speed_kmh);
+      spans((float)cur.speed_kmh, 0.0f, 100.0f);
+      break;
+    case 2:  // температура ОЖ
+      color = temp_status_color(cur.coolant_c);
+      hasData = live && cur.coolant_c > COOLANT_NO_DATA;
+      if (!hasData) break;
+      snprintf(out, len, "%d", cur.coolant_c);
+      spans((float)cur.coolant_c, 0.0f, 120.0f);
+      break;
+    case 3:  // напряжение
+      color = volt_status_color(cur.volt);
+      hasData = live && cur.volt > 0.0f;
+      if (!hasData) break;
+      snprintf(out, len, "%.1f", cur.volt);
+      spans(cur.volt, 8.0f, 16.0f);
+      break;
+    case 4:  // расчётная нагрузка на двигатель
+      color = TFT_ORANGE;
+      hasData = live && cur.hasLoad;
+      if (!hasData) break;
+      snprintf(out, len, "%d", (int)lroundf(cur.engine_load));
+      spans(cur.engine_load, 0.0f, 100.0f);
+      break;
+    case 5:  // угол опережения зажигания
+      color = TFT_SKYBLUE;
+      hasData = live && cur.hasTiming;
+      if (!hasData) break;
+      snprintf(out, len, "%.1f", cur.timing_adv);
+      spans(cur.timing_adv, -10.0f, 45.0f);
+      break;
+    case 6:  // температура воздуха на входе
+      color = TFT_VIOLET;
+      hasData = live && cur.hasIntake;
+      if (!hasData) break;
+      snprintf(out, len, "%d", cur.intake_c);
+      spans((float)cur.intake_c, -20.0f, 80.0f);
+      break;
+    default:  // положение дроссельной заслонки
+      color = TFT_GREENYELLOW;
+      hasData = live && cur.hasThrottle;
+      if (!hasData) break;
+      snprintf(out, len, "%d", (int)lroundf(cur.throttle));
+      spans(cur.throttle, 0.0f, 100.0f);
+      break;
+  }
+  if (!hasData) {
+    snprintf(out, len, "--");
+    color = DIAG_LABEL_COLOR;
+  }
+}
+
+// Центральный блок: статус сохранённых кодов (Mode 03) и состояние связи.
+// Возвращает ключ картинки, чтобы вызывающий сравнил его с нарисованным.
+// dtcLive = есть реальный адаптер: симуляция Mode 03 не эмулирует, поэтому в ней
+// центр честно показывает DTC N/A, а не вечное «ждём ответ».
+uint8_t diagDtcKind(bool dtcLive, bool haveDtc, const ElmDtcInfo& dtc) {
+  if (!dtcLive) return 1;                                       // DTC N/A
+  if (!haveDtc || dtc.state == ElmDtcState::Unknown) return 2;  // ждём первый ответ
+  if (dtc.state == ElmDtcState::NoData ||
+      (dtc.state == ElmDtcState::Ok && dtc.count == 0))
+    return 3;                                                   // кодов нет
+  if (dtc.state == ElmDtcState::Ok) return 4;                   // коды найдены
+  return 5;                                                     // адаптер не ответил
+}
+
+// Источник DTC для центра. В симуляции Mode 03 ответить нечем, поэтому
+// подменённый снимок важнее реального; вне неё работает обычный путь.
+bool diagTakeDtc(ElmDtcInfo& out) {
+  if (sim_is_dtc_overridden()) return sim_get_dtc(out);
+  return elm_get_dtc(out);
+}
+
+void draw_diag_center(bool dtcLive) {
+  auto& d = g();
+  ElmDtcInfo dtc;
+  const bool haveDtc = diagTakeDtc(dtc);
+  const uint8_t kind = diagDtcKind(dtcLive, haveDtc, dtc);
+
+  d.fillCircle(SCREEN_CENTER_X, SCREEN_CENTER_Y, DIAG_CENTER_R - 1, TFT_BLACK);
+  d.drawCircle(SCREEN_CENTER_X, SCREEN_CENTER_Y, DIAG_CENTER_R, DIAG_DIM);
+  addDirtyRect(SCREEN_CENTER_X - DIAG_CENTER_R, SCREEN_CENTER_Y - DIAG_CENTER_R,
+               DIAG_CENTER_R * 2 + 1, DIAG_CENTER_R * 2 + 1);
   d.setTextDatum(middle_center);
 
-  d.setTextColor(TFT_WHITE, TFT_BLACK);
-  d.drawString("DIAG", SCREEN_CENTER_X, 24, 2);
-  if (simMode) {
-    d.setTextColor(TFT_ORANGE, TFT_BLACK);
-    d.drawString("SIMULATION", SCREEN_CENTER_X, 48, 1);
-  } else if (linked) {
-    d.setTextColor(TFT_GREEN, TFT_BLACK);
-    d.drawString(haveInfo ? info.proto : "ELM OK", SCREEN_CENTER_X, 48, 1);
-  } else {
-    d.setTextColor(0x8410, TFT_BLACK);
-    d.drawString("ELM OFFLINE", SCREEN_CENTER_X, 48, 1);
-  }
+  d.setTextColor(DIAG_LABEL_COLOR, TFT_BLACK);
+  d.drawString("STORED DTC", SCREEN_CENTER_X, SCREEN_CENTER_Y - 46, 1);
 
-  // Значения берём из того же снимка cur, что и дашборд: отдельный опрос здесь
-  // не нужен. Без адаптера и симуляции показываем прочерки, а не старые данные.
-  char buf[48];
-  d.setTextColor(0x8410, TFT_BLACK);
-  d.drawString("RPM", 100, 72, 1);
-  d.drawString("SPEED KM/H", 260, 72, 1);
-  d.drawString("COOLANT C", 100, 128, 1);
-  d.drawString("VOLT", 260, 128, 1);
-
-  d.setTextColor(live ? TFT_WHITE : 0x8410, TFT_BLACK);
-  if (live) snprintf(buf, sizeof(buf), "%d", cur.rpm);
-  else snprintf(buf, sizeof(buf), "%s", "--");
-  d.drawString(buf, 100, 94, 2);
-  if (live) snprintf(buf, sizeof(buf), "%d", cur.speed_kmh);
-  else snprintf(buf, sizeof(buf), "%s", "--");
-  d.drawString(buf, 260, 94, 2);
-  if (live) {
-    snprintf(buf, sizeof(buf), "%d", cur.coolant_c <= COOLANT_NO_DATA ? 0 : cur.coolant_c);
-  } else {
-    snprintf(buf, sizeof(buf), "%s", "--");
-  }
-  d.drawString(buf, 100, 150, 2);
-  if (live && cur.volt > 0.0f) {
-    snprintf(buf, sizeof(buf), "%.1f", cur.volt);
-  } else {
-    snprintf(buf, sizeof(buf), "%s", live ? "0.0" : "--");
-  }
-  d.drawString(buf, 260, 150, 2);
-
-  d.drawFastHLine(40, 178, 280, 0x2104);
-  d.setTextColor(0x8410, TFT_BLACK);
-  d.drawString("STORED DTC - MODE 03", SCREEN_CENTER_X, 195, 1);
-
+  // Строки короткие намеренно: в круг r=90 длинная фраза в Font2 не влезает —
+  // 10 символов дают ~85 px при доступных 171, а вместе с двумя рядами кодов
+  // (y=14 и y=36) центр становится тесным. Состояние связи вынесено в нижний
+  // слот кольца, поэтому здесь его больше нет.
   const char* dtcText;
   uint16_t dtcColor;
-  if (!live) {
-    dtcText = "DTC N/A";
-    dtcColor = 0x8410;
-  } else if (!haveDtc || dtc.state == ElmDtcState::Unknown) {
-    dtcText = "DTC WAIT...";
-    dtcColor = TFT_ORANGE;
-  } else if (dtc.state == ElmDtcState::NoData ||
-             (dtc.state == ElmDtcState::Ok && dtc.count == 0)) {
-    dtcText = "NO STORED DTC";
-    dtcColor = TFT_GREEN;
-  } else if (dtc.state == ElmDtcState::Ok) {
-    dtcText = "DTC FOUND";
-    dtcColor = TFT_RED;
-  } else {
-    dtcText = "DTC NO ANSWER";
-    dtcColor = TFT_ORANGE;
+  switch (kind) {
+    case 1:  dtcText = "DTC N/A";    dtcColor = DIAG_LABEL_COLOR; break;
+    case 2:  dtcText = "WAIT...";    dtcColor = TFT_ORANGE;       break;
+    case 3:  dtcText = "NO CODES";   dtcColor = TFT_GREEN;        break;
+    case 4:  dtcText = "DTC FOUND";  dtcColor = TFT_RED;          break;
+    default: dtcText = "NO ANSWER";  dtcColor = TFT_ORANGE;       break;
   }
   d.setTextColor(dtcColor, TFT_BLACK);
-  d.drawString(dtcText, SCREEN_CENTER_X, 218, 2);
+  d.drawString(dtcText, SCREEN_CENTER_X, SCREEN_CENTER_Y - 20, 2);
 
-  // Коды показываем списком; на экране помещается пять строк.
-  const uint8_t shown =
-      (live && haveDtc && dtc.state == ElmDtcState::Ok && dtc.count > 0)
-          ? (dtc.count > 5 ? 5 : dtc.count) : 0;
-  d.setTextColor(TFT_WHITE, TFT_BLACK);
+  // Коды — сеткой 2×2 под статусом, тем же шрифтом Font2, что и статус: пять
+  // символов занимают 39 px, а между колонками остаётся 29 px при допуске круга
+  // ±82 px на этой высоте. Что не влезло, показывает счётчик.
+  // Непарный последний код центрируется: иначе единственный код рисовался бы
+  // в левой колонке (x = центр - 34) и выглядел прижатым к краю круга.
+  const uint8_t shown = (kind == 4) ? (dtc.count > 4 ? 4 : dtc.count) : 0;
   for (uint8_t i = 0; i < shown; i++) {
     char code[8];
     formatDtcCode(dtc.codes[i], code, sizeof(code));
-    snprintf(buf, sizeof(buf), "%u  %s", (unsigned)(i + 1), code);
-    d.drawString(buf, SCREEN_CENTER_X, 242 + i * 17, 2);
+    const bool rowEnds = (i + 1 >= shown);           // последний код в наборе
+    const bool oddRow = ((i / 2) * 2 + 2 > shown);   // в его ряду только один
+    int x;
+    if (rowEnds && oddRow) x = SCREEN_CENTER_X;      // одинокий — по центру
+    else x = (i % 2 == 0) ? SCREEN_CENTER_X - 34 : SCREEN_CENTER_X + 34;
+    const int y = SCREEN_CENTER_Y + (i < 2 ? 14 : 36);
+    d.setTextColor(TFT_WHITE, TFT_BLACK);
+    d.drawString(code, x, y, 2);
   }
   if (shown && dtc.count > shown) {
+    char buf[16];
     snprintf(buf, sizeof(buf), "+%u MORE", (unsigned)(dtc.count - shown));
-    d.setTextColor(0x8410, TFT_BLACK);
-    d.drawString(buf, SCREEN_CENTER_X, 327, 1);
+    d.setTextColor(DIAG_LABEL_COLOR, TFT_BLACK);
+    // Отступ от нижнего ряда кодов увеличен: при y=+54 (было) счётчик стоял
+    // вплотную к нему — 6 px по краям глифов. При +62 зазор 14 px, а нижняя
+    // точка строки (+66) остаётся внутри круга r=90 (радиус угла ~69).
+    d.drawString(buf, SCREEN_CENTER_X, SCREEN_CENTER_Y + 62, 1);
+  }
+}
+
+// Блок одного сектора: подпись сверху, значение под ней. Позиция фиксирована,
+// поэтому при смене значения достаточно стереть прямоугольник целиком — так не
+// остаётся хвостов от более длинного прошлого числа.
+void draw_diag_block(int i, const char* text, uint16_t color) {
+  auto& d = g();
+  int x, y;
+  diagPos(diagSectorCenter(i), DIAG_BLOCK_R, x, y);
+  const int w = DIAG_BLOCK_W[i];
+  const int bx = x - w / 2;
+  const int by = y - DIAG_BLOCK_H / 2;
+  d.fillRect(bx - 1, by - 1, w + 2, DIAG_BLOCK_H + 2, TFT_BLACK);
+  addDirtyRect(bx - 1, by - 1, w + 2, DIAG_BLOCK_H + 2);
+  d.setTextDatum(middle_center);
+  d.setTextColor(DIAG_LABEL_COLOR, TFT_BLACK);
+  d.drawString(diagSectorLabel(i), x, y + DIAG_LABEL_DY, 1);
+  d.setTextColor(color, TFT_BLACK);
+  // Font4 (26 px): крупнее встроенного Font2 (16 px). Font2 ×2 не подходит —
+  // «12000» в нём занимает 80 px и не влезает между кругом и дугой.
+  d.drawString(text, x, y + DIAG_VALUE_DY, 4);
+}
+
+// Нижний слот кольца: состояние связи с адаптером и напоминание про свайп.
+// Слот широкий (60°), но дуги у него нет — здесь текст, поэтому он и не входит
+// в цикл показателей. Стирается только прямоугольник самого текста: полную
+// ширину слота брать нельзя, по её краям стоят блоки VOLT/LOAD, и заливка во
+// всю ширину срезала бы им значения.
+void draw_diag_hints(uint8_t link) {
+  auto& d = g();
+  const int y1 = SCREEN_CENTER_Y + DIAG_HINT_Y1;
+  const int y2 = SCREEN_CENTER_Y + DIAG_HINT_Y2;
+
+  const char* linkText = link == 2 ? "SIMULATION" : (link == 1 ? "ELM OK" : "ELM OFFLINE");
+  const uint16_t linkColor =
+      link == 2 ? TFT_ORANGE : (link == 1 ? TFT_GREEN : DIAG_LABEL_COLOR);
+  static const char* const swipeText = "SWIPE L/R - DASH";
+
+  // Ширины считаются по худшему случаю: статус меняется ("ELM OK" короче
+  // "ELM OFFLINE"), и стирать надо по самой длинной строке, иначе останется хвост.
+  const int wStatus = d.textWidth("ELM OFFLINE", &fonts::Font2);
+  const int hStatus = d.fontHeight(&fonts::Font2);
+  const int wSwipe = d.textWidth(swipeText, &fonts::Font0);
+  const int hSwipe = d.fontHeight(&fonts::Font0);
+
+  auto erase = [&](int centerX, int centerY, int w, int h) {
+    const int x = centerX - w / 2 - 2;
+    const int y = centerY - h / 2 - 2;
+    d.fillRect(x, y, w + 4, h + 4, TFT_BLACK);
+    addDirtyRect(x, y, w + 4, h + 4);
+  };
+  erase(SCREEN_CENTER_X, y1, wStatus, hStatus);
+  erase(SCREEN_CENTER_X, y2, wSwipe, hSwipe);
+
+  d.setTextDatum(middle_center);
+  d.setTextColor(linkColor, TFT_BLACK);
+  d.drawString(linkText, SCREEN_CENTER_X, y1, &fonts::Font2);
+  d.setTextColor(DIAG_LABEL_COLOR, TFT_BLACK);
+  d.drawString(swipeText, SCREEN_CENTER_X, y2, &fonts::Font0);
+}
+
+void draw_diag_screen() {
+  if (!diagStaticDrawn) {
+    draw_diag_static();
+    diagStaticDrawn = true;
+    diagCache = DiagCache();
   }
 
-  d.setTextColor(0x8410, TFT_BLACK);
-  d.drawString("SWIPE L/R - DASH", SCREEN_CENTER_X, 344, 1);
-  flush();
+  const bool simMode = sim_is_active();
+  const bool linked = elm_is_connected();
+  const bool live = simMode || linked;
+  const uint8_t link = simMode ? 2 : (linked ? 1 : 0);
+  // DTC приходит только от реального адаптера (Mode 03). В симуляции ответа
+  // нет, поэтому центр показывает "DTC N/A" — если только состояние не задано
+  // вручную командой "sim dtc ...", тогда оно считается живым.
+  const bool dtcLive = linked || sim_is_dtc_overridden();
+
+  for (int i = 0; i < DIAG_SECTOR_COUNT; i++) {
+    char text[12];
+    uint16_t color;
+    float frac;
+    diagSectorValue(i, live, text, sizeof(text), frac, color);
+    const uint8_t pct = (uint8_t)lroundf(frac * 100.0f);
+    const float a0 = diagSectorFrom(i);
+    const float a1 = diagSectorTo(i);
+
+    if (!diagCache.valid || strcmp(text, diagCache.text[i]) != 0 ||
+        color != diagCache.color[i]) {
+      draw_diag_block(i, text, color);
+      snprintf(diagCache.text[i], sizeof(diagCache.text[i]), "%s", text);
+      diagCache.color[i] = color;
+    }
+
+    if (!diagCache.valid || pct != diagCache.pct[i]) {
+      // Сначала приглушённая дуга на весь сектор, затем яркая на долю значения:
+      // так уменьшение значения не оставляет старых пикселей.
+      diagArcBase(i);
+      diagArcSpan(a0, a0 + (a1 - a0) * ((float)pct / 100.0f), color);
+      // Дуга с каплями выходит за углы сектора на радиус капли, поэтому
+      // «грязный» прямоугольник раздувается на него по всем сторонам.
+      markRingDirty(a0, a1, DIAG_ARC_R_IN - DIAG_ARC_CAP, DIAG_ARC_R_OUT + DIAG_ARC_CAP,
+                    DIAG_ARC_CAP + 1);
+      diagCache.pct[i] = pct;
+    }
+  }
+
+  // Подсказки в нижнем слоте зависят только от состояния связи, поэтому
+  // перерисовываются при его смене и при полной перерисовке экрана.
+  if (!diagCache.hintValid || diagCache.hintLink != link) {
+    draw_diag_hints(link);
+    diagCache.hintValid = true;
+    diagCache.hintLink = link;
+  }
+
+  // Центр обновляется по «ключу картинки»: статус, число кодов, сами коды и
+  // состояние связи. Обновление раз в 250 мс снимок не меняет, поэтому лишних
+  // перерисовок круга не будет.
+  ElmDtcInfo dtc;
+  const bool haveDtc = diagTakeDtc(dtc);
+  const uint8_t kind = diagDtcKind(dtcLive, haveDtc, dtc);
+  const uint8_t count = kind == 4 ? dtc.count : 0;
+  bool centerChanged = !diagCache.centerValid || diagCache.dtcKey != kind ||
+                       diagCache.dtcCount != count;
+  if (!centerChanged) {
+    for (uint8_t i = 0; i < 4 && i < count; i++)
+      if (diagCache.dtcCodes[i] != dtc.codes[i]) centerChanged = true;
+  }
+  if (centerChanged) {
+    draw_diag_center(dtcLive);
+    diagCache.centerValid = true;
+    diagCache.dtcKey = kind;
+    diagCache.dtcCount = count;
+    for (uint8_t i = 0; i < 4; i++)
+      diagCache.dtcCodes[i] = i < count ? dtc.codes[i] : (uint16_t)0;
+  }
+
+  diagCache.valid = true;
+  flushDirty();
 }
 
 // --- Экран «Об устройстве» -------------------------------------------------
@@ -2609,6 +3003,9 @@ void switchScreen(Screen next) {
     elm_set_diag_mode(true);
     diagScreenDirty = false;
     lastDiagDraw = millis();
+    // В спрайте лежит предыдущий экран, поэтому статика и кэш значений
+    // сбрасываются: иначе первый кадр Diag будет собран из чужих пикселей.
+    diagInvalidate();
     draw_diag_screen();
   } else if (screen() == Screen::About) {
     draw_about_screen();
@@ -2684,6 +3081,7 @@ void ui_init() {
   dragSampleSeen = false;
   lastDiagDraw = 0;
   diagScreenDirty = true;
+  diagInvalidate();
 }
 
 // Вызывается из BLE-задачи. Только сохраняет снимок под мьютексом; сама отрисовка
@@ -2799,7 +3197,11 @@ void ui_loop() {
     else if (screen() == Screen::PhoneConnect)
       phoneScreenDirty = true;
     else if (screen() == Screen::Drag) dragScreenDirty = true;
-    else if (screen() == Screen::Diag) diagScreenDirty = true;
+    else if (screen() == Screen::Diag) {
+      // От настроек зависят цвета и шкала RPM: экран собирается заново.
+      diagInvalidate();
+      diagScreenDirty = true;
+    }
   }
   perf_add(PERF_UI_SETUP, micros() - t);
 

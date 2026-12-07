@@ -99,12 +99,14 @@ static void resetWriteFails() {
   sdFullUntil = 0;
 }
 
-// ok = запись прошла полностью. Только считаем сбои: ни FAT, ни мьютексы здесь
-// не трогаем — писатель живёт в elmTask/ancsTask, и любое ожидание тома на
-// сбойной карте стоит до таймаута FatFs (10 с). Три сбоя подряд — флаг sdLost,
-// а разбирается с ним UI-задача (там же решается, карта пропала или заполнена).
-static void noteWrite(bool ok) {
-  const int err = ok ? 0 : errno;
+// ok = запись прошла полностью, err = errno, снятый сразу после неудачной
+// записи. errno нужно читать до close(): закрытие файла само обращается к
+// карте и может перезаписать errno (например, ENOSPC → EIO), из-за чего
+// заполненная карта выглядела бы вынутой, и mount снимался бы зря.
+// Ни FAT, ни мьютексы здесь не трогаем — писатель живёт в elmTask/ancsTask,
+// и любое ожидание тома на сбойной карте стоит до таймаута FatFs (10 с).
+// Три сбоя подряд — флаг sdLost, а разбирается с ним UI-задача.
+static void noteWrite(bool ok, int err = 0) {
   portENTER_CRITICAL(&sdFailMux);
   if (ok) {
     sdWriteFails = 0;
@@ -194,12 +196,14 @@ static void ensureLogOpen() {
   const uint32_t now = millis();
   if ((int32_t)(now - logOpenRetryAt) < 0) return;  // open() на FAT — миллисекунды
   logFile = SD_MMC.open(LOG_PATH, "a");
+  // errno снимаем сразу после open(): причина отказа важна, пока она свежая.
+  const int err = logFile ? 0 : errno;
   logFileOpen = (bool)logFile;
   if (!logFileOpen) {
     logOpenRetryAt = now + SD_OPEN_RETRY_MS;
     // Не смогли открыть файл на смонтированной карте — это тоже признак, что
     // карты уже нет (или она сбойная): три таких отказа подряд снимут mount.
-    noteWrite(false);
+    noteWrite(false, err);
     return;
   }
   // Размер существующего файла нужен, чтобы ротация сработала на уже большом
@@ -226,10 +230,11 @@ static void ensureNavLogOpen() {
   const uint32_t now = millis();
   if ((int32_t)(now - navOpenRetryAt) < 0) return;
   navLogFile = SD_MMC.open(NAV_LOG_PATH, "a");
+  const int err = navLogFile ? 0 : errno;
   navLogFileOpen = (bool)navLogFile;
   if (!navLogFileOpen) {
     navOpenRetryAt = now + SD_OPEN_RETRY_MS;
-    noteWrite(false);
+    noteWrite(false, err);
     return;
   }
   navLogFileBytes = navLogFile.size();
@@ -705,10 +710,13 @@ void storage_log_v(const char* fmt, va_list ap) {
     // println() возвращает число записанных байт, поэтому ловим и обрезанную
     // запись: диск заполнен или карта пропала посреди строки.
     const size_t wrote = logFile.println(full);
+    // errno читаем только при оборванной записи: при сбое самого snprintf
+    // причина не в карте, и старый errno классифицировал бы её неверно.
+    const int err = (n > 0 && wrote < (size_t)n) ? errno : 0;
     if (n <= 0 || wrote < (size_t)n) {
       logFile.close();
       logFileOpen = false;
-      noteWrite(false);
+      noteWrite(false, err);
     } else {
       logFileBytes += wrote;
       noteWrite(true);
@@ -862,10 +870,11 @@ void storage_nav_log_v(const char* fmt, va_list ap) {
     const int n = snprintf(full, sizeof(full), "b%lu t%lu.%03lu %s", (unsigned long)bootCount,
                            (unsigned long)(t / 1000), (unsigned long)(t % 1000), line);
     const size_t wrote = navLogFile.println(full);
+    const int err = (n > 0 && wrote < (size_t)n) ? errno : 0;
     if (n <= 0 || wrote < (size_t)n) {
       navLogFile.close();
       navLogFileOpen = false;
-      noteWrite(false);
+      noteWrite(false, err);
     } else {
       navLogFileBytes += wrote;
       noteWrite(true);
@@ -1008,6 +1017,7 @@ void storage_drag_begin(uint16_t target, uint32_t startMs) {
            (unsigned)target, (unsigned long)bootCount);
   dragFile = SD_MMC.open(dragPath(name).c_str(), "w");
   bool opened = false;
+  int dragOpenErr = dragFile ? 0 : errno;  // причина отказа open(), пока свежая
   if (dragFile) {
     char meta[96];
     snprintf(meta, sizeof(meta), "# target=%u boot=%lu start_ms=%lu", (unsigned)target,
@@ -1017,8 +1027,10 @@ void storage_drag_begin(uint16_t target, uint32_t startMs) {
     // строки, запись оборвалась — карта пропала или заполнена.
     const bool metaOk = dragFile.println(meta) >= strlen(meta);
     const bool headOk = dragFile.println(header) >= strlen(header);
-    dragFile.flush();  // метаданные должны пережить выдёргивание питания
     opened = metaOk && headOk;
+    // errno до close(): причина отказа нужна до того, как файл закроют.
+    dragOpenErr = opened ? 0 : errno;
+    dragFile.flush();  // метаданные должны пережить выдёргивание питания
     if (!opened) {
       dragFile.close();
       dragFile = File();
@@ -1027,7 +1039,7 @@ void storage_drag_begin(uint16_t target, uint32_t startMs) {
   }
   // open() на исправной карте тоже может не удаться (нет места, битый каталог):
   // это такая же потеря карты, как и неудачная запись.
-  noteWrite(opened);
+  noteWrite(opened, dragOpenErr);
 
   // Оставляем только последние заезды: список в вебе не должен расти, а
   // старые CSV на карте всё равно никому не нужны. Каталог не перечисляем —
@@ -1055,10 +1067,12 @@ void storage_drag_sample(uint32_t tMs, uint32_t txMs, uint32_t rxMs,
                            event ? event : "S");
     // Как и в журналах: неудачная запись значит, что карты больше нет.
     // Закрываем дескриптор, разбор пропажи делает storage_loop().
-    if (n <= 0 || dragFile.println(line) < (size_t)n) {
+    const size_t wrote = dragFile.println(line);
+    const int err = (n > 0 && wrote < (size_t)n) ? errno : 0;
+    if (n <= 0 || wrote < (size_t)n) {
       dragFile.close();
       dragFile = File();
-      noteWrite(false);
+      noteWrite(false, err);
     } else {
       noteWrite(true);
     }
@@ -1078,10 +1092,11 @@ void storage_drag_finish(uint32_t totalCs, const char* splits,
     const int n = snprintf(line, sizeof(line), "0,0,0,0,0,%s,%lu,%s", event,
                            (unsigned long)totalCs, splits ? splits : "");
     const size_t wrote = dragFile.println(line);
+    const int err = (n > 0 && wrote < (size_t)n) ? errno : 0;
     dragFile.flush();
     dragFile.close();
     dragFile = File();
-    noteWrite(n > 0 && wrote >= (size_t)n);
+    noteWrite(n > 0 && wrote >= (size_t)n, err);
   }
   xSemaphoreGive(dragMutex);
 }

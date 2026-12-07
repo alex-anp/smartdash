@@ -14,6 +14,17 @@ struct DashData {
   int rpm = 0;                // 0..RPM_MAX
   int coolant_c = COOLANT_NO_DATA;  // °C, COOLANT_NO_DATA = нет данных
   float volt = 0.0f;   // В, нет данных → 0.0
+  // Расширенные PID для экрана диагностики (0104/010E/010F/0111). Флаги has*
+  // отделяют реальный ноль от «адаптер не ответил»: на неподдерживаемый PID
+  // экран показывает прочерк, а не нулевое значение.
+  float engine_load = 0.0f;  // расчётная нагрузка на двигатель, %
+  float timing_adv = 0.0f;  // угол опережения зажигания, ° до ВМТ
+  int intake_c = 0;         // температура воздуха на входе, °C
+  float throttle = 0.0f;    // положение дроссельной заслонки, %
+  bool hasLoad = false;
+  bool hasTiming = false;
+  bool hasIntake = false;
+  bool hasThrottle = false;
   bool connected = false;
   // Время ответа OBD: t_ms — середина интервала запрос→ответ, tx/rx — его границы.
   // Для служебных снимков (сброс/статус) tx/rx = 0, t_ms = момент отправки.

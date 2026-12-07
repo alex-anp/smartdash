@@ -44,6 +44,10 @@ constexpr uint32_t POLL_GAP_STEP_MS = 8;
 constexpr uint32_t POLL_GAP_MAX_MS = 120;
 constexpr uint8_t POLL_GOOD_TO_RELAX = 12;  // ~2 с удачных ответов перед уменьшением паузы
 constexpr uint32_t SLOW_POLL_MS = 1000;     // 0105 и ATRV по очереди: каждый раз в 2 с
+// На экране диагностики медленных PID пять (0105, ATRV, 010E, 010F, 0111), поэтому
+// слот идёт чаще: иначе положение дросселя обновлялось бы раз в 5 с и выглядело
+// замершим. Быстрые обороты/скорость всё равно получают больше половины тактов.
+constexpr uint32_t DIAG_SLOW_POLL_MS = 400;
 constexpr uint8_t MULTI_FAIL_LIMIT = 3;     // Столько ответов без 41 0C — и уходим на раздельные PID
 constexpr uint32_t DTC_POLL_MS = 5000;      // DTC опрашиваем раз в 5 с, только на экране диагностики
 constexpr uint32_t DTC_TIMEOUT_MS = 2000;   // ответ Mode 03 длиннее обычного PID
@@ -54,6 +58,7 @@ uint32_t pollGap = POLL_GAP_MS;       // адаптивная пауза: рас
 uint8_t pollGoodStreak = 0;           // подряд удачных ответов перед уменьшением паузы
 uint32_t lastSlowPoll = 0;            // когда последний раз отправляли медленный запрос
 bool slowVoltageNext = false;         // false = следующий медленный запрос 0105, true = ATRV
+uint8_t diagSlowStep = 0;             // какой расширенный PID спросить на экране Diag
 
 // Счётчики отката на раздельные PID и журнальные бюджеты внутренние: автомату
 // они не нужны.
@@ -459,6 +464,20 @@ const char* nextFastCmd() {
   return cmd;
 }
 
+// Медленные PID экрана Diag идут по кругу. За полный оборот обновляются оба
+// значения дашборда (0105, ATRV) и четыре расширенных: расчётная нагрузка на
+// двигатель (0104), угол опережения (010E), температура на входе (010F) и
+// положение дросселя (0111). Значения берутся из ELMduino: A·100/255, A/2−64,
+// A−40 и A·100/255 соответственно.
+const char* nextDiagSlowCmd() {
+  static const char* const cmds[] = {"0105", "ATRV", "0104", "010E", "010F", "0111"};
+  constexpr uint8_t n = sizeof(cmds) / sizeof(cmds[0]);
+  const char* cmd = cmds[diagSlowStep % n];
+  diagSlowStep++;
+  lastSlowPoll = millis();
+  return cmd;
+}
+
 void handlePoll() {
   if (!connected || initState != INIT_DONE) return;
   static const char* legacyCmds[] = {"010C", "010D", "0105", "ATRV"};
@@ -491,7 +510,7 @@ void handlePoll() {
     if (fast) {
       push = handleFastReply(cmdResp, fresh);
     } else {
-      // Медленные PID есть только на основном экране.
+      // Медленные PID: 0105/ATRV на всех экранах, 010E/010F/0111 — только на Diag.
       int bytes[8];
       size_t nbytes = 0;
       if (cmdPending == "0105") {
@@ -500,6 +519,31 @@ void handlePoll() {
       } else if (cmdPending == "ATRV") {
         float v;
         if (parseVoltage(cmdResp, v)) dash.volt = v;
+      } else if (cmdPending == "0104") {
+        // Расчётная нагрузка на двигатель: A · 100 / 255.
+        if (parsePid(cmdResp, 0x01, 0x04, bytes, nbytes) && nbytes >= 1) {
+          dash.engine_load = bytes[0] * 100.0f / 255.0f;
+          dash.hasLoad = true;
+        }
+      } else if (cmdPending == "010E") {
+        // Угол опережения: (A / 2) − 64. Флаг взводим только по реальному
+        // ответу: неподдерживаемый PID оставляет прочерк на экране Diag.
+        if (parsePid(cmdResp, 0x01, 0x0E, bytes, nbytes) && nbytes >= 1) {
+          dash.timing_adv = bytes[0] / 2.0f - 64.0f;
+          dash.hasTiming = true;
+        }
+      } else if (cmdPending == "010F") {
+        // Температура на входе: A − 40.
+        if (parsePid(cmdResp, 0x01, 0x0F, bytes, nbytes) && nbytes >= 1) {
+          dash.intake_c = bytes[0] - 40;
+          dash.hasIntake = true;
+        }
+      } else if (cmdPending == "0111") {
+        // Положение дросселя: A · 100 / 255.
+        if (parsePid(cmdResp, 0x01, 0x11, bytes, nbytes) && nbytes >= 1) {
+          dash.throttle = bytes[0] * 100.0f / 255.0f;
+          dash.hasThrottle = true;
+        }
       }
       // Для медленных запросов проверяем только таймаут: NO DATA у 0105 нормальна.
       notePollResult(fresh);
@@ -530,7 +574,8 @@ void handlePoll() {
   uint32_t tmo = 900;  // локальный: elm::cmdTimeout — таймаут уже отправленной команды
   // DTC занимает уже существующий медленный слот: число команд в секунду не
   // растёт, температура/напряжение получают одно обновление позже.
-  const bool slowDue = !raceMode && (now - lastSlowPoll >= SLOW_POLL_MS);
+  const uint32_t slowPeriod = diagMode ? DIAG_SLOW_POLL_MS : SLOW_POLL_MS;
+  const bool slowDue = !raceMode && (now - lastSlowPoll >= slowPeriod);
   if (diagMode && slowDue && (requestDtcSoon || now - lastDtcPoll >= DTC_POLL_MS)) {
     cmd = "03";
     tmo = DTC_TIMEOUT_MS;
@@ -540,6 +585,15 @@ void handlePoll() {
   } else if (raceMode) {
     // Экран замера: только обороты и скорость.
     cmd = nextFastCmd();
+  } else if (diagMode) {
+    // Экран диагностики: расширенный набор медленных PID по кругу, быстрые —
+    // между ними. 0110 (MAF) здесь не нужен, но профиль тот же, что у Dash,
+    // поэтому дашборд получает те же значения и не «замирает» на этом экране.
+    if (slowDue) {
+      cmd = nextDiagSlowCmd();
+    } else {
+      cmd = nextFastCmd();
+    }
   } else if (useMultiPid) {
     // Медленные параметры не вытесняют быстрые: между ними хотя бы секунда.
     // Температура и напряжение чередуются, поэтому каждый приходит раз в 2 с.
@@ -601,6 +655,7 @@ void obdOnConnectStart() { fastPairHasRpm = false; }
 // показываем; при входе первый DTC уходит на ближайшем такте.
 void obdOnDiagChanged(bool diag) {
   requestDtcSoon = diag;
+  diagSlowStep = 0;
   if (diag) {
     lastSlowPoll = 0;
   } else {

@@ -24,14 +24,83 @@ bool active = false;
 DashData simData;   // последние заданные значения
 bool pending = false;
 
+// Подменённый ответ Mode 03 для экрана Diag. В симуляции нечем ответить на
+// запрос кодов, поэтому центр берёт этот снимок вместо реального.
+bool dtcOverride = false;
+ElmDtcInfo simDtc;
+
+// Сколько кодов влезет в снимок — столько же, сколько принимает parseDtcReply().
+constexpr uint8_t SIM_DTC_MAX = 8;
+
 int clampInt(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
 float clampFloat(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+// Разбор одного кода DTC. Принимается обычная запись (P0133) и голая
+// hex-форма (0133). Код хранится как два байта: старшие два бита — категория
+// P/C/B/U, дальше 14 бит номера. Печатается обратно formatDtcCode().
+bool parseDtcCode(const char* s, uint16_t& out) {
+  while (*s == ' ' || *s == '\t') ++s;
+  uint16_t category = 0;
+  switch (toupper((unsigned char)*s)) {
+    case 'P': category = 0x0000; ++s; break;
+    case 'C': category = 0x4000; ++s; break;
+    case 'B': category = 0x8000; ++s; break;
+    case 'U': category = 0xC000; ++s; break;
+    default: break;  // без буквы — считаем hex-записью
+  }
+
+  uint16_t hex = 0;
+  int digits = 0;
+  while (digits < 4) {
+    const char c = *s;
+    int v;
+    if (c >= '0' && c <= '9') v = c - '0';
+    else if (c >= 'a' && c <= 'f') v = c - 'a' + 10;
+    else if (c >= 'A' && c <= 'F') v = c - 'A' + 10;
+    else break;
+    hex = (uint16_t)((hex << 4) | (uint16_t)v);
+    ++s;
+    ++digits;
+  }
+  if (digits == 0 || *s != '\0') return false;  // мусор после кода
+
+  // Номер занимает 14 бит: биты 13-12 — старший разряд, как в ISO 14230.
+  out = (uint16_t)(category | (hex & 0x3FFF));
+  return true;
+}
+
+// Разбор списка кодов через запятую. Возвращает число принятых кодов.
+uint8_t parseDtcList(const char* list, ElmDtcInfo& out) {
+  out = ElmDtcInfo();
+  out.state = ElmDtcState::Ok;
+  out.updatedAtMs = millis();
+  char buf[96];
+  strncpy(buf, list, sizeof(buf) - 1);
+  buf[sizeof(buf) - 1] = '\0';
+  out.count = 0;
+  for (char* t = strtok(buf, ","); t && out.count < SIM_DTC_MAX; t = strtok(NULL, ",")) {
+    uint16_t code;
+    if (parseDtcCode(t, code) && code != 0x0000 && code != 0xFFFF)
+      out.codes[out.count++] = code;
+  }
+  if (out.count == 0) out.state = ElmDtcState::NoData;
+  return out.count;
+}
 
 void defaults() {
   simData.speed_kmh = 0;
   simData.rpm = 1500;   // холостые
   simData.coolant_c = 85;
   simData.volt = 13.8f;
+  // Расширенные PID экрана Diag.
+  simData.engine_load = 20.0f;
+  simData.timing_adv = 12.5f;
+  simData.intake_c = 28;
+  simData.throttle = 0.0f;
+  simData.hasLoad = true;
+  simData.hasTiming = true;
+  simData.hasIntake = true;
+  simData.hasThrottle = true;
 }
 
 // Отправить очередной снимок. Таймштампы такой же формы, как у ответа ELM:
@@ -43,8 +112,10 @@ void publish() {
   simData.t_rx_ms = t + 20;
   simData.t_ms = t + 10;
   pending = true;
-  Serial.printf("SIM rpm=%d spd=%d coolant=%d volt=%.1f\n",
-                simData.rpm, simData.speed_kmh, simData.coolant_c, simData.volt);
+  Serial.printf("SIM rpm=%d spd=%d coolant=%d volt=%.1f load=%d adv=%.1f air=%d thr=%d\n",
+                simData.rpm, simData.speed_kmh, simData.coolant_c, simData.volt,
+                (int)lroundf(simData.engine_load), simData.timing_adv, simData.intake_c,
+                (int)lroundf(simData.throttle));
 }
 
 bool lowerEq(const char* a, const char* b) {
@@ -83,6 +154,18 @@ bool setField(const char* tok) {
     simData.coolant_c = clampInt(atoi(val), -40, 199);
   } else if (strcmp(key, "volt") == 0) {
     simData.volt = clampFloat((float)atof(val), 0.0f, 20.0f);
+  } else if (strcmp(key, "load") == 0) {
+    simData.engine_load = clampFloat((float)atof(val), 0.0f, 100.0f);
+    simData.hasLoad = true;
+  } else if (strcmp(key, "adv") == 0 || strcmp(key, "timing") == 0) {
+    simData.timing_adv = clampFloat((float)atof(val), -64.0f, 63.5f);
+    simData.hasTiming = true;
+  } else if (strcmp(key, "air") == 0 || strcmp(key, "intake") == 0) {
+    simData.intake_c = clampInt(atoi(val), -40, 199);
+    simData.hasIntake = true;
+  } else if (strcmp(key, "thr") == 0 || strcmp(key, "throttle") == 0) {
+    simData.throttle = clampFloat((float)atof(val), 0.0f, 100.0f);
+    simData.hasThrottle = true;
   } else {
     return false;
   }
@@ -90,8 +173,10 @@ bool setField(const char* tok) {
 }
 
 void help() {
-  Serial.println("SIM: sim [rpm=3500 spd=60 coolant=88 volt=14.1] | sim 3500 60 88 14.1");
-  Serial.println("SIM: sim on|off|reset|status");
+  Serial.println("SIM: sim [rpm=3500 spd=60 coolant=88 volt=14.1 load=35 adv=12.5 air=28 thr=21]");
+  Serial.println("SIM: sim 3500 60 88 14.1   (rpm spd coolant volt)");
+  Serial.println("SIM: sim on|off|reset|status|help");
+  Serial.println("SIM: sim dtc [wait|none|nodata|error|P0133,P0171,...]");
 }
 
 }  // namespace
@@ -121,6 +206,18 @@ bool sim_handle_line(const char* line) {
 
   if (n == 1 || (n == 2 && lowerEq(tok[1], "on"))) {
     active = true;
+    // Первое включение без reset: расширенные PID должны быть «живыми», иначе
+    // на экране Diag останутся прочерки при поданных основных значениях.
+    if (!simData.hasTiming && !simData.hasIntake && !simData.hasThrottle) {
+      simData.engine_load = 20.0f;
+      simData.hasLoad = true;
+      simData.timing_adv = 12.5f;
+      simData.intake_c = 28;
+      simData.throttle = 0.0f;
+      simData.hasTiming = true;
+      simData.hasIntake = true;
+      simData.hasThrottle = true;
+    }
     publish();
     return true;
   }
@@ -136,18 +233,86 @@ bool sim_handle_line(const char* line) {
   }
   if (n == 2 && lowerEq(tok[1], "reset")) {
     defaults();
+    // reset возвращает и центр Diag: подмена DTC снимается, иначе после
+    // "sim dtc error" экран оставался бы в этом состоянии непонятно почему.
+    dtcOverride = false;
+    simDtc = ElmDtcInfo();
     active = true;
     publish();
     return true;
   }
   if (n == 2 && lowerEq(tok[1], "status")) {
-    Serial.printf("SIM %s rpm=%d spd=%d coolant=%d volt=%.1f\n",
+    Serial.printf("SIM %s rpm=%d spd=%d coolant=%d volt=%.1f load=%d adv=%.1f air=%d thr=%d\n",
                   active ? "on" : "off", simData.rpm, simData.speed_kmh,
-                  simData.coolant_c, simData.volt);
+                  simData.coolant_c, simData.volt, (int)lroundf(simData.engine_load),
+                  simData.timing_adv, simData.intake_c, (int)lroundf(simData.throttle));
+    Serial.printf("SIM dtc override=%d state=%d n=%u\n", dtcOverride ? 1 : 0,
+                  (int)simDtc.state, (unsigned)simDtc.count);
     return true;
   }
   if (n == 2 && lowerEq(tok[1], "help")) {
     help();
+    return true;
+  }
+
+  // Состояние Mode 03 для центра экрана Diag.
+  if (n >= 2 && lowerEq(tok[1], "dtc")) {
+    if (n == 2) {  // без аргумента — показать текущее
+      const char* st = simDtc.state == ElmDtcState::Unknown ? "wait"
+                       : simDtc.state == ElmDtcState::NoData ? "nodata"
+                       : simDtc.state == ElmDtcState::Error  ? "error"
+                                                            : "codes";
+      if (!dtcOverride) {
+        Serial.println("SIM dtc не задан (центр покажет DTC N/A)");
+        return true;
+      }
+      Serial.printf("SIM dtc %s n=%u", st, (unsigned)simDtc.count);
+      for (uint8_t i = 0; i < simDtc.count; i++) {
+        char code[8];
+        const char kind[4] = {'P', 'C', 'B', 'U'};
+        snprintf(code, sizeof(code), " %c%X%X%02X", kind[(simDtc.codes[i] >> 14) & 3],
+                 (simDtc.codes[i] >> 12) & 3, (simDtc.codes[i] >> 8) & 0xF,
+                 simDtc.codes[i] & 0xFF);
+        Serial.print(code);
+      }
+      Serial.println();
+      return true;
+    }
+    const char* arg = tok[2];
+    if (lowerEq(arg, "wait") || lowerEq(arg, "unknown")) {
+      simDtc = ElmDtcInfo();  // состояние Unknown -> "WAIT..."
+    } else if (lowerEq(arg, "none") || lowerEq(arg, "nods")) {
+      simDtc = ElmDtcInfo();
+      simDtc.state = ElmDtcState::NoData;
+      simDtc.updatedAtMs = millis();
+    } else if (lowerEq(arg, "nodata")) {
+      // Отдельно от "none": оба дают NO CODES, но это разные ответы адаптера
+      // (43 без кодов против NO DATA). На экране выглядят одинаково.
+      simDtc = ElmDtcInfo();
+      simDtc.state = ElmDtcState::NoData;
+      simDtc.updatedAtMs = millis();
+    } else if (lowerEq(arg, "error")) {
+      simDtc = ElmDtcInfo();
+      simDtc.state = ElmDtcState::Error;
+      simDtc.updatedAtMs = millis();
+    } else {
+      // Всё остальное — список кодов. Несколько аргументов тоже склеиваем,
+      // чтобы работало и "sim dtc P0133 P0171".
+      char list[96] = {0};
+      for (int i = 2; i < n; i++) {
+        if (i > 2) strncat(list, ",", sizeof(list) - strlen(list) - 1);
+        strncat(list, tok[i], sizeof(list) - strlen(list) - 1);
+      }
+      const uint8_t got = parseDtcList(list, simDtc);
+      if (got == 0) {
+        Serial.println("SIM: no valid DTC in list");
+        dtcOverride = false;
+        return true;
+      }
+    }
+    dtcOverride = true;
+    active = true;  // чтобы значения секторов тоже были живыми
+    publish();
     return true;
   }
 
@@ -161,6 +326,10 @@ bool sim_handle_line(const char* line) {
     simData.speed_kmh = clampInt(atoi(tok[2]), 0, 99);
     simData.coolant_c = clampInt(atoi(tok[3]), -40, 199);
     simData.volt = clampFloat((float)atof(tok[4]), 0.0f, 20.0f);
+    if (!simData.hasLoad) { simData.engine_load = 20.0f; simData.hasLoad = true; }
+    if (!simData.hasTiming) { simData.timing_adv = 12.5f; simData.hasTiming = true; }
+    if (!simData.hasIntake) { simData.intake_c = 28; simData.hasIntake = true; }
+    if (!simData.hasThrottle) { simData.throttle = 0.0f; simData.hasThrottle = true; }
     active = true;
     publish();
     return true;
@@ -175,12 +344,24 @@ bool sim_handle_line(const char* line) {
     help();
     return true;
   }
+  if (!simData.hasLoad) { simData.engine_load = 20.0f; simData.hasLoad = true; }
+  if (!simData.hasTiming) { simData.timing_adv = 12.5f; simData.hasTiming = true; }
+  if (!simData.hasIntake) { simData.intake_c = 28; simData.hasIntake = true; }
+  if (!simData.hasThrottle) { simData.throttle = 0.0f; simData.hasThrottle = true; }
   active = true;
   publish();
   return true;
 }
 
 bool sim_is_active() { return active; }
+
+bool sim_is_dtc_overridden() { return active && dtcOverride; }
+
+bool sim_get_dtc(ElmDtcInfo& out) {
+  if (!active || !dtcOverride) return false;
+  out = simDtc;
+  return true;
+}
 
 bool sim_get_data(DashData& out) {
   if (!pending) return false;
