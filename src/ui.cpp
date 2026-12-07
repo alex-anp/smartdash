@@ -197,6 +197,15 @@ ScreenState screenState;
 
 Screen screen() { return screenState.cur; }
 
+// Радио держит телефон: `elm_set_paused(true)` от ANCS, на дашборде это индикатор
+// «ELM OFF». Смотрим именно на паузу, а не на AncsStatus::Linked: пока телефон
+// переподключается (ANCS уходит в Advertising/Connecting), линка ещё нет, а
+// радио по-прежнему не у адаптера. С Linked экраны Drag/Diag на время такого
+// реконнекта снова становились доступны — без данных и с пустым экраном.
+// Тестовый режим `sim` радио не паузит, но если телефон уже занял его, сценарии
+// drag/dash всё равно должны уметь открыть свои экраны.
+bool radioHeldByPhone() { return elm_is_paused() && !sim_is_active(); }
+
 // Навигация разделена по осям и по текущему экрану (ELM/About/Phone — модальные):
 //   с Dash: вверх — ELM Monitor, вниз — About;
 //   с Nav: вверх — Phone Monitor, вниз игнорируется;
@@ -207,7 +216,15 @@ Screen screen() { return screenState.cur; }
 //   с About: вверх — Dash;
 //   на Drag/Diag/Nav вертикальные свайпы игнорируются: на Drag это прервало бы
 //   замер, на Diag и Nav открывать по вертикали нечего.
+// Пока радио у телефона (индикатор «ELM OFF»), карусель сжимается до Dash ↔ Nav:
+// Drag и Diag без OBD показывать нечего.
 Screen carouselMainScreen(Screen s, bool forward) {
+  if (radioHeldByPhone()) {
+    // Из Dash в любую сторону — Nav, из Nav назад — Dash. Со «лишнего» экрана
+    // (Drag/Diag) уводим на Dash: он не должен оставаться доступным.
+    if (s == Screen::Dash) return Screen::Nav;
+    return Screen::Dash;
+  }
   if (s == Screen::Dash)
     return forward ? Screen::Drag : Screen::Nav;
   if (s == Screen::Drag) return forward ? Screen::Diag : Screen::Dash;
@@ -2805,6 +2822,15 @@ void ui_loop() {
   const Screen screenBeforeInput = screen();
   poll_touch();
   poll_button();
+  // Радио у телефона («ELM OFF»): Drag и Diag без OBD бессмысленны, а свайпами
+  // обратно на них уже не попасть (carouselMainScreen()). Если экран открыт в
+  // этот момент, уводим его на Dash. switchScreen() на том же экране сразу
+  // выходит, поэтому проверка на каждом такте ничего не стоит.
+  if (radioHeldByPhone() && (screen() == Screen::Drag || screen() == Screen::Diag)) {
+    storage_log("UI screen: phone holds radio, leave %s",
+                screen() == Screen::Drag ? "drag" : "diag");
+    switchScreen(Screen::Dash);
+  }
   perf_add(PERF_UI_INPUT, micros() - t);
 
   t = micros();
