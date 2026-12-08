@@ -97,10 +97,12 @@ void defaults() {
   simData.timing_adv = 12.5f;
   simData.intake_c = 28;
   simData.throttle = 0.0f;
+  simData.throttle_rel = 0.0f;
   simData.hasLoad = true;
   simData.hasTiming = true;
   simData.hasIntake = true;
   simData.hasThrottle = true;
+  simData.hasThrottleRel = true;
 }
 
 // Отправить очередной снимок. Таймштампы такой же формы, как у ответа ELM:
@@ -112,10 +114,10 @@ void publish() {
   simData.t_rx_ms = t + 20;
   simData.t_ms = t + 10;
   pending = true;
-  Serial.printf("SIM rpm=%d spd=%d coolant=%d volt=%.1f load=%d adv=%.1f air=%d thr=%d\n",
+  Serial.printf("SIM rpm=%d spd=%d coolant=%d volt=%.1f load=%d adv=%.1f air=%d thr=%d rthr=%d\n",
                 simData.rpm, simData.speed_kmh, simData.coolant_c, simData.volt,
                 (int)lroundf(simData.engine_load), simData.timing_adv, simData.intake_c,
-                (int)lroundf(simData.throttle));
+                (int)lroundf(simData.throttle), (int)lroundf(simData.throttle_rel));
 }
 
 bool lowerEq(const char* a, const char* b) {
@@ -166,6 +168,11 @@ bool setField(const char* tok) {
   } else if (strcmp(key, "thr") == 0 || strcmp(key, "throttle") == 0) {
     simData.throttle = clampFloat((float)atof(val), 0.0f, 100.0f);
     simData.hasThrottle = true;
+  } else if (strcmp(key, "rthr") == 0) {
+    // Относительное положение дросселя (PID 0145) — отдельное поле, чтобы
+    // на экране были видны оба канала одновременно.
+    simData.throttle_rel = clampFloat((float)atof(val), 0.0f, 100.0f);
+    simData.hasThrottleRel = true;
   } else {
     return false;
   }
@@ -173,7 +180,7 @@ bool setField(const char* tok) {
 }
 
 void help() {
-  Serial.println("SIM: sim [rpm=3500 spd=60 coolant=88 volt=14.1 load=35 adv=12.5 air=28 thr=21]");
+  Serial.println("SIM: sim [rpm=3500 spd=60 coolant=88 volt=14.1 load=35 adv=12.5 air=28 thr=21 rthr=15]");
   Serial.println("SIM: sim 3500 60 88 14.1   (rpm spd coolant volt)");
   Serial.println("SIM: sim on|off|reset|status|help");
   Serial.println("SIM: sim dtc [wait|none|nodata|error|P0133,P0171,...]");
@@ -214,9 +221,11 @@ bool sim_handle_line(const char* line) {
       simData.timing_adv = 12.5f;
       simData.intake_c = 28;
       simData.throttle = 0.0f;
+      simData.throttle_rel = 0.0f;
       simData.hasTiming = true;
       simData.hasIntake = true;
       simData.hasThrottle = true;
+      simData.hasThrottleRel = true;
     }
     publish();
     return true;
@@ -242,10 +251,11 @@ bool sim_handle_line(const char* line) {
     return true;
   }
   if (n == 2 && lowerEq(tok[1], "status")) {
-    Serial.printf("SIM %s rpm=%d spd=%d coolant=%d volt=%.1f load=%d adv=%.1f air=%d thr=%d\n",
+    Serial.printf("SIM %s rpm=%d spd=%d coolant=%d volt=%.1f load=%d adv=%.1f air=%d thr=%d rthr=%d\n",
                   active ? "on" : "off", simData.rpm, simData.speed_kmh,
                   simData.coolant_c, simData.volt, (int)lroundf(simData.engine_load),
-                  simData.timing_adv, simData.intake_c, (int)lroundf(simData.throttle));
+                  simData.timing_adv, simData.intake_c, (int)lroundf(simData.throttle),
+                  (int)lroundf(simData.throttle_rel));
     Serial.printf("SIM dtc override=%d state=%d n=%u\n", dtcOverride ? 1 : 0,
                   (int)simDtc.state, (unsigned)simDtc.count);
     return true;
@@ -330,6 +340,7 @@ bool sim_handle_line(const char* line) {
     if (!simData.hasTiming) { simData.timing_adv = 12.5f; simData.hasTiming = true; }
     if (!simData.hasIntake) { simData.intake_c = 28; simData.hasIntake = true; }
     if (!simData.hasThrottle) { simData.throttle = 0.0f; simData.hasThrottle = true; }
+    if (!simData.hasThrottleRel) { simData.throttle_rel = 0.0f; simData.hasThrottleRel = true; }
     active = true;
     publish();
     return true;
@@ -348,6 +359,7 @@ bool sim_handle_line(const char* line) {
   if (!simData.hasTiming) { simData.timing_adv = 12.5f; simData.hasTiming = true; }
   if (!simData.hasIntake) { simData.intake_c = 28; simData.hasIntake = true; }
   if (!simData.hasThrottle) { simData.throttle = 0.0f; simData.hasThrottle = true; }
+  if (!simData.hasThrottleRel) { simData.throttle_rel = 0.0f; simData.hasThrottleRel = true; }
   active = true;
   publish();
   return true;

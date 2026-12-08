@@ -139,8 +139,8 @@ uint16_t* partialBuf = nullptr;
 
 // Отложенные области спрайта, которые нужно вывести на панель. Обычно их 1–3:
 // дуга RPM, блок скорости, нижняя строка. Полный кадр — только при смене экрана.
-// Худший кадр экрана Diag — 8 блоков, 8 дуг и две строки подсказок: 18
-// прямоугольников. При переполнении addDirtyRect() включает полный кадр (252 КБ
+// Худший кадр экрана Diag — 9 блоков, 9 дуг, центр и две строки подсказок:
+// 21 прямоугольник. При переполнении addDirtyRect() включает полный кадр (252 КБ
 // по QSPI), поэтому запас должен покрывать все элементы разом.
 constexpr uint8_t DIRTY_RECT_MAX = 24;
 struct DirtyRect { int16_t x, y, w, h; };
@@ -2100,32 +2100,34 @@ void draw_drag_screen() {
 // --- Экран диагностики -----------------------------------------------------
 // Компоновка повторяет приборную панель:
 //   - в центре окружность диаметром в половину экрана (r=90) — статус DTC;
-//   - вокруг неё 7 секторов с показателями; в каждом блок «подпись / значение»
+//   - вокруг неё 9 секторов с показателями; в каждом блок «подпись / значение»
 //     стоит горизонтально, подпись мелкая серая сверху, значение крупнее и
 //     цветное под ней;
 //   - по внешнему периметру сектора — толстая дуга, длина которой соответствует
 //     значению в своём диапазоне;
-//   - нижний слот кольца (60° внизу, между VOLT и ADV) отдан подсказкам:
+//   - нижний слот кольца (52° внизу, между COOLANT и VOLT) отдан подсказкам:
 //     состояние связи с ELM и напоминание про свайп.
-// Подсказкам нужен более широкий слот, чем показателю: две строки текста не
-// влезают в узкий сектор. Поэтому нижний слот занимает 60°, а оставшиеся 300°
-// делятся поровну между семью метриками (по 42.857°). Сумма ровно 360°, так что
-// кольцо стыкуется без зазора и сдвига.
+// Кольцо неравномерное: верхний сектор оборотов шире остальных (44°), чтобы
+// пятизначное «12000» в Font4 влезало между кругом и дугой. Подсказкам нужен
+// ещё более широкий слот: две строки текста не помещаются в узкий сектор.
+// Поэтому нижний слот занимает 52°, обороты — 44°, а оставшиеся 264° делятся
+// поровну между восемью метриками (по 33°). Сумма 44 + 52 + 8·33 = 360°, так
+// что кольцо стыкуется без зазора и сдвига.
 // Статика (окружность и приглушённые дуги) рисуется один раз; при изменении
 // значения перерисовываются только его блок и его дуга. Полный кадр 252 КБ по
 // QSPI на каждый такт опроса не нужен: блок — это прямоугольник, дуга — сектор.
 // Профиль опроса включается только пока экран открыт (см. switchScreen), а сам
 // DTC приходит раз в 5 с из elmTask.
 
-constexpr int DIAG_SECTOR_COUNT = 8;
-constexpr float DIAG_HINT_DEG = 60.0f;    // широкий нижний слот под подсказки
-constexpr float DIAG_SEG_DEG =
-    (360.0f - DIAG_HINT_DEG) / (float)DIAG_SECTOR_COUNT;   // 37.5°
-constexpr int DIAG_HINT_FROM = 4;         // после скольких метрик начинается слот
-// Поворот всего кольца на полшага: слот подсказок встаёт ровно вниз, а метрики
-// расходятся от верха симметрично. Без него верхний блок прижат к краю экрана,
-// а VOLT/LOAD задевают текст подсказок.
-constexpr float DIAG_ROT_OFFSET = DIAG_SEG_DEG * 0.5f;  // полшага
+constexpr int DIAG_SECTOR_COUNT = 9;
+constexpr float DIAG_HINT_DEG = 52.0f;    // нижний слот под подсказки
+constexpr float DIAG_RPM_DEG = 44.0f;     // верхний сектор оборотов шире прочих
+constexpr float DIAG_SEG_DEG = 33.0f;     // остальные восемь секторов
+constexpr int DIAG_RPM_IDX = 4;           // индекс сектора оборотов в списке
+// Кольцо начинается у левого края нижнего слота и идёт по часовой стрелке:
+// левая половина снизу вверх (COOLANT, INTAKE, TPS, THROTL), сверху RPM,
+// правая половина сверху вниз (SPEED, LOAD, ADV, VOLT), затем снова слот.
+constexpr float DIAG_RING_START = 90.0f + DIAG_HINT_DEG * 0.5f;  // 116°
 constexpr float DIAG_SEG_GAP = 6.0f;      // промежуток между дугами соседей
 constexpr int DIAG_CENTER_R = 90;         // диаметр центральной окружности = 1/2 экрана
 // Блок «подпись + значение» одного сектора. Значение — Font4 (26 px), подпись —
@@ -2133,26 +2135,29 @@ constexpr int DIAG_CENTER_R = 90;         // диаметр центрально
 // Ширина у каждого сектора своя: Font4 заметно шире Font2 (цифра 14 px против 8),
 // и общая ширина по худшему случаю (`12000` — 70 px) вытолкнула бы узкие блоки
 // за пределы сектора и в дугу. Поэтому берётся худшее содержимое своего сектора:
-// значение по максимуму шкалы или подпись, если она длиннее, плюс 4 px запаса.
-// Проверено расчётом: при R=125 углы блоков с запасом 1 px лежат в 91.3…158.5 от
-// центра — ни круг r=90, ни дуга с r=162 не задеваются, блоки не пересекаются.
+// значение по максимуму шкалы или подпись, если она длиннее, плюс 2 px запаса.
+// Проверено расчётом: при R=125 углы блоков (с 1 px стирания) лежат в 91.7…159.4
+// от центра — ни круг r=90, ни дуга с r=162 не задеваются, блоки не пересекаются.
+// Самый тесный — ADV с «-10.5» (57 px): до дуги остаётся 1.6 px, потому что он
+// стоит почти горизонтально и ширина блока ложится поперёк кольца.
 constexpr int DIAG_BLOCK_R = 125;
 constexpr int DIAG_BLOCK_W[DIAG_SECTOR_COUNT] = {
-    74,  // RPM      «12000» — 70 px
-    46,  // SPEED    «100» / подпись SPEED
-    46,  // COOLANT  «215» / подпись COOLANT
-    53,  // VOLT     «19.9» — 49 px
-    46,  // LOAD     «100»
-    61,  // ADV      «-10.5» — 57 px
-    40,  // INTAKE   «-40» / подпись INTAKE
-    46,  // TPS      «100»
+    44,  // COOLANT  «215» / подпись COOLANT — по 42 px
+    38,  // INTAKE   «-40» / подпись INTAKE
+    44,  // TPS      «100» — 42 px
+    44,  // THROTL   «100» — 42 px
+    72,  // RPM      «12000» — 70 px
+    44,  // SPEED    «100» / подпись SPEED
+    44,  // LOAD     «100»
+    59,  // ADV      «-10.5» — 57 px
+    51,  // VOLT     «19.9» — 49 px
 };
 constexpr int DIAG_BLOCK_H = 38;
 constexpr int DIAG_LABEL_DY = -15;        // подпись — над значением
 constexpr int DIAG_VALUE_DY = 6;
 // Дуга значения — по внешнему периметру. Радиусы подобраны так, чтобы отступ
 // от края экрана и зазор до блоков были примерно равны: 180 − 175 = 5 px до
-// края, а 162 − 1 − 158.5 ≈ 2.5 px от блока.
+// края, а 162 − 1 − 159.4 ≈ 1.6 px от самого широкого блока (ADV).
 constexpr int DIAG_ARC_R_IN = 162;
 constexpr int DIAG_ARC_R_OUT = 175;
 constexpr int DIAG_ARC_CAP = (DIAG_ARC_R_OUT - DIAG_ARC_R_IN) / 2;  // скругление концов
@@ -2161,11 +2166,12 @@ constexpr uint16_t DIAG_DIM = 0x2104;     // обводка центрально
 constexpr uint16_t DIAG_LABEL_COLOR = 0x8410;
 // Подсказки в нижнем слоте: две строки по центру круга. Статус связи — Font2,
 // он главнее; напоминание про свайп — Font0, оно служебное.
-// Опущены ниже центра circle (r=90): строка статуса начинается через 22 px под
-// его нижней точкой, а между ней и блоками VOLT/LOAD остаётся 16 px. Ниже
-// свайпа до края экрана ещё 28 px, поэтому слот не выглядит поджатым к верху.
-constexpr int DIAG_HINT_Y1 = 120;         // смещение от центра: состояние связи
-constexpr int DIAG_HINT_Y2 = 150;         // и напоминание про свайп
+// Опущены ниже центра circle (r=90): строка статуса начинается через 26 px под
+// его нижней точкой. Верхняя граница продиктована блоками COOLANT/VOLT: они
+// заканчиваются на y = 292 вместе со стиранием, и до статуса остаётся 4 px.
+// Ниже свайпа до края экрана ещё 18 px, поэтому слот не выглядит поджатым.
+constexpr int DIAG_HINT_Y1 = 126;         // смещение от центра: состояние связи
+constexpr int DIAG_HINT_Y2 = 156;         // и напоминание про свайп
 
 // Два байта DTC по SAE J2012: биты 15-14 — категория P/C/B/U, биты 13-12 —
 // старший разряд номера, затем младшая полубайта старшего байта (биты 11-8) и
@@ -2176,22 +2182,20 @@ void formatDtcCode(uint16_t code, char* out, size_t len) {
            (code >> 12) & 3, (code >> 8) & 0xF, code & 0xFF);
 }
 
-// Угол центра сектора показателя i. Верхний сектор отдан оборотам, дальше по
-// часовой стрелке остальные; нижний широкий слот пропускается целиком, поэтому
-// после DIAG_HINT_FROM к углу добавляется его ширина.
-// Кольцо дополнительно повёрнуто на полшага (DIAG_ROT_OFFSET). Без этого
-// верхний блок упирался бы в верх экрана, а при восьми метриках VOLT и LOAD
-// вставали вплотную к тексту подсказок и затирали его. С полшага слот подсказок
-// оказывается ровно снизу (60°…120°), а сверху стоят две метрики симметрично.
-float diagSectorCenter(int i) {
-  return -90.0f + (float)i * DIAG_SEG_DEG + (i >= DIAG_HINT_FROM ? DIAG_HINT_DEG : 0.0f) +
-         DIAG_ROT_OFFSET;
-}
+// Начало и ширина сектора i. Кольцо идёт по часовой стрелке от левого края
+// нижнего слота (116°): сначала левая половина снизу вверх, затем верхний
+// сектор оборотов, затем правая половина сверху вниз. Сектор оборотов шире
+// остальных, поэтому ширина берётся из DIAG_RPM_DEG, а не из DIAG_SEG_DEG.
 float diagSectorFrom(int i) {
-  return diagSectorCenter(i) - (DIAG_SEG_DEG - DIAG_SEG_GAP) * 0.5f;
+  float a = DIAG_RING_START;
+  for (int k = 0; k < i; k++) a += (k == DIAG_RPM_IDX ? DIAG_RPM_DEG : DIAG_SEG_DEG);
+  return a + DIAG_SEG_GAP * 0.5f;
 }
 float diagSectorTo(int i) {
-  return diagSectorCenter(i) + (DIAG_SEG_DEG - DIAG_SEG_GAP) * 0.5f;
+  return diagSectorFrom(i) + (i == DIAG_RPM_IDX ? DIAG_RPM_DEG : DIAG_SEG_DEG) - DIAG_SEG_GAP;
+}
+float diagSectorCenter(int i) {
+  return (diagSectorFrom(i) + diagSectorTo(i)) * 0.5f;
 }
 
 void diagPos(float deg, int r, int& x, int& y) {
@@ -2202,7 +2206,7 @@ void diagPos(float deg, int r, int& x, int& y) {
 
 const char* diagSectorLabel(int i) {
   static const char* const labels[DIAG_SECTOR_COUNT] = {
-      "RPM", "SPEED", "COOLANT", "VOLT", "LOAD", "ADV", "INTAKE", "TPS"};
+      "COOLANT", "INTAKE", "TPS", "THROTL", "RPM", "SPEED", "LOAD", "ADV", "VOLT"};
   return labels[i];
 }
 
@@ -2263,9 +2267,9 @@ void diagInvalidate() {
 // Дуга сектора со скруглёнными концами. fillArc сам концы не скругляет, а
 // кружки по краям дают «каплю», как на приборной панели, и убирают срез на
 // стыке яркой и приглушённой частей.
-// Сектор COOLANT переходит через 0°, и углы приходят как 352°…33°; fillArc
+// Сектор ADV переходит через 360° (361…388) и VOLT за ним (394…421); fillArc
 // заливает меньший клин между двумя лучами, а сектор всегда уже 180°, поэтому
-// обёртка через ноль ничего не ломает.
+// обёртка через ноль ничего не ломает — fmod внутри fillEllipseArc даёт 1…28.
 void diagArcSpan(float fromDeg, float toDeg, uint16_t color) {
   auto& d = g();
   if (toDeg <= fromDeg) return;
@@ -2290,12 +2294,22 @@ void diagArcSpan(float fromDeg, float toDeg, uint16_t color) {
 // остаётся цветная точка (наблюдалось на COOLANT: 2 красных пикселя на
 // r = 157.3 после уменьшения значения). Стирание идёт точно в угле сектора,
 // капли соседей лежат за зазором DIAG_SEG_GAP, поэтому их не задевает.
+//
+// Стирание расширено по углу на DIAG_ARC_CAP_DEG: капля — круг радиусом 6 px,
+// и её половина выступает за конец дуги (на SPEED после спада с 99 оставался
+// зелёный пиксель на 322.5° при границе сектора 322°). Расширение 2.6° меньше
+// свободной середины зазора (6° − 2.04° капли соседа), поэтому чужие концы
+// не задеваются.
+constexpr float DIAG_ARC_CAP_DEG =
+    DIAG_ARC_CAP * 180.0f / ((float)M_PI * ((DIAG_ARC_R_IN + DIAG_ARC_R_OUT) * 0.5f));
+constexpr float DIAG_ARC_ERASE_PAD_DEG = DIAG_ARC_CAP_DEG + 0.6f;
+
 void diagArcBase(int i) {
   auto& d = g();
   const float from = diagSectorFrom(i);
   const float to = diagSectorTo(i);
   d.fillArc(SCREEN_CENTER_X, SCREEN_CENTER_Y, DIAG_ARC_R_OUT + 1, DIAG_ARC_R_IN - 1,
-            from, to, TFT_BLACK);
+            from - DIAG_ARC_ERASE_PAD_DEG, to + DIAG_ARC_ERASE_PAD_DEG, TFT_BLACK);
   diagArcSpan(from, to, rpmColor(TFT_WHITE, DIAG_ARC_DIM));
 }
 
@@ -2311,7 +2325,7 @@ void draw_diag_static() {
 
 // Значение одного сектора: строка, доля для дуги и цвет. Диапазоны подобраны
 // по рабочим значениям Honda Dunk; неподдерживаемый PID даёт прочерк и пустую
-// дугу, а не ноль.
+// дугу, а не ноль. Порядок case соответствует diagSectorLabel().
 void diagSectorValue(int i, bool live, char* out, size_t len, float& frac,
                      uint16_t& color) {
   auto spans = [&](float v, float lo, float hi) {
@@ -2321,59 +2335,66 @@ void diagSectorValue(int i, bool live, char* out, size_t len, float& frac,
   frac = 0.0f;
   bool hasData = live;
   switch (i) {
-    case 0:  // обороты
-      color = TFT_ORANGE;
-      if (!live) break;
-      snprintf(out, len, "%d", cur.rpm);
-      spans((float)cur.rpm, 0.0f, (float)gSettings.rpmMax);
-      break;
-    case 1:  // скорость
-      color = TFT_GREEN;
-      if (!live) break;
-      snprintf(out, len, "%d", cur.speed_kmh);
-      spans((float)cur.speed_kmh, 0.0f, 100.0f);
-      break;
-    case 2:  // температура ОЖ
+    case 0:  // температура ОЖ
       color = temp_status_color(cur.coolant_c);
       hasData = live && cur.coolant_c > COOLANT_NO_DATA;
       if (!hasData) break;
       snprintf(out, len, "%d", cur.coolant_c);
       spans((float)cur.coolant_c, 0.0f, 120.0f);
       break;
-    case 3:  // напряжение
-      color = volt_status_color(cur.volt);
-      hasData = live && cur.volt > 0.0f;
-      if (!hasData) break;
-      snprintf(out, len, "%.1f", cur.volt);
-      spans(cur.volt, 8.0f, 16.0f);
-      break;
-    case 4:  // расчётная нагрузка на двигатель
-      color = TFT_ORANGE;
-      hasData = live && cur.hasLoad;
-      if (!hasData) break;
-      snprintf(out, len, "%d", (int)lroundf(cur.engine_load));
-      spans(cur.engine_load, 0.0f, 100.0f);
-      break;
-    case 5:  // угол опережения зажигания
-      color = TFT_SKYBLUE;
-      hasData = live && cur.hasTiming;
-      if (!hasData) break;
-      snprintf(out, len, "%.1f", cur.timing_adv);
-      spans(cur.timing_adv, -10.0f, 45.0f);
-      break;
-    case 6:  // температура воздуха на входе
+    case 1:  // температура воздуха на входе
       color = TFT_VIOLET;
       hasData = live && cur.hasIntake;
       if (!hasData) break;
       snprintf(out, len, "%d", cur.intake_c);
       spans((float)cur.intake_c, -20.0f, 80.0f);
       break;
-    default:  // положение дроссельной заслонки
+    case 2:  // абсолютное положение дроссельной заслонки
       color = TFT_GREENYELLOW;
       hasData = live && cur.hasThrottle;
       if (!hasData) break;
       snprintf(out, len, "%d", (int)lroundf(cur.throttle));
       spans(cur.throttle, 0.0f, 100.0f);
+      break;
+    case 3:  // относительное положение дроссельной заслонки
+      color = TFT_MAGENTA;
+      hasData = live && cur.hasThrottleRel;
+      if (!hasData) break;
+      snprintf(out, len, "%d", (int)lroundf(cur.throttle_rel));
+      spans(cur.throttle_rel, 0.0f, 100.0f);
+      break;
+    case 4:  // обороты
+      color = TFT_ORANGE;
+      if (!live) break;
+      snprintf(out, len, "%d", cur.rpm);
+      spans((float)cur.rpm, 0.0f, (float)gSettings.rpmMax);
+      break;
+    case 5:  // скорость
+      color = TFT_GREEN;
+      if (!live) break;
+      snprintf(out, len, "%d", cur.speed_kmh);
+      spans((float)cur.speed_kmh, 0.0f, 100.0f);
+      break;
+    case 6:  // расчётная нагрузка на двигатель
+      color = TFT_ORANGE;
+      hasData = live && cur.hasLoad;
+      if (!hasData) break;
+      snprintf(out, len, "%d", (int)lroundf(cur.engine_load));
+      spans(cur.engine_load, 0.0f, 100.0f);
+      break;
+    case 7:  // угол опережения зажигания
+      color = TFT_SKYBLUE;
+      hasData = live && cur.hasTiming;
+      if (!hasData) break;
+      snprintf(out, len, "%.1f", cur.timing_adv);
+      spans(cur.timing_adv, -10.0f, 45.0f);
+      break;
+    default:  // напряжение
+      color = volt_status_color(cur.volt);
+      hasData = live && cur.volt > 0.0f;
+      if (!hasData) break;
+      snprintf(out, len, "%.1f", cur.volt);
+      spans(cur.volt, 8.0f, 16.0f);
       break;
   }
   if (!hasData) {
@@ -2485,9 +2506,9 @@ void draw_diag_block(int i, const char* text, uint16_t color) {
 }
 
 // Нижний слот кольца: состояние связи с адаптером и напоминание про свайп.
-// Слот широкий (60°), но дуги у него нет — здесь текст, поэтому он и не входит
+// Слот широкий (52°), но дуги у него нет — здесь текст, поэтому он и не входит
 // в цикл показателей. Стирается только прямоугольник самого текста: полную
-// ширину слота брать нельзя, по её краям стоят блоки VOLT/LOAD, и заливка во
+// ширину слота брать нельзя, по её краям стоят блоки COOLANT/VOLT, и заливка во
 // всю ширину срезала бы им значения.
 void draw_diag_hints(uint8_t link) {
   auto& d = g();
@@ -2560,8 +2581,10 @@ void draw_diag_screen() {
       diagArcBase(i);
       diagArcSpan(a0, a0 + (a1 - a0) * ((float)pct / 100.0f), color);
       // Дуга с каплями выходит за углы сектора на радиус капли, поэтому
-      // «грязный» прямоугольник раздувается на него по всем сторонам.
-      markRingDirty(a0, a1, DIAG_ARC_R_IN - DIAG_ARC_CAP, DIAG_ARC_R_OUT + DIAG_ARC_CAP,
+      // «грязный» прямоугольник считается по расширенным границам — ровно тем
+      // же, что и стирание в diagArcBase(), иначе на панели останется кайма.
+      markRingDirty(a0 - DIAG_ARC_ERASE_PAD_DEG, a1 + DIAG_ARC_ERASE_PAD_DEG,
+                    DIAG_ARC_R_IN - DIAG_ARC_CAP, DIAG_ARC_R_OUT + DIAG_ARC_CAP,
                     DIAG_ARC_CAP + 1);
       diagCache.pct[i] = pct;
     }
