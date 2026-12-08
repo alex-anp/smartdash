@@ -613,17 +613,35 @@ constexpr uint16_t rpmColor(uint16_t c, uint8_t percent) {
                     (((c & 0x001F) * percent / 100)));
 }
 
+// Граница оранжевой зоны: на столько об/мин красная начинается после redline.
+int rpm_zone_mid() {
+  return min(gSettings.rpmRedline + SETTINGS_RPM_ZONE_SPAN, gSettings.rpmMax);
+}
+
+// Номер зоны тахометра для текущих оборотов: 0 — зелёная, 1 — оранжевая,
+// 2 — красная. Единственный источник порогов: и главный экран (через
+// getRpmZones), и сектор RPM на Diag берут их отсюда, поэтому смена redline
+// в настройках не может развести экраны.
+int rpm_zone_index(int rpm) {
+  if (rpm <= gSettings.rpmRedline) return 0;
+  if (rpm < rpm_zone_mid()) return 1;
+  return 2;
+}
+
+// Цвет зоны по её номеру в полную яркость.
+uint16_t rpm_zone_color(int zone) {
+  return zone == 0 ? TFT_GREEN : (zone == 1 ? TFT_ORANGE : TFT_RED);
+}
+
 void getRpmZones(RpmZone zones[3]) {
-  const int mid = min(gSettings.rpmRedline + SETTINGS_RPM_ZONE_SPAN, gSettings.rpmMax);
-  const uint16_t green = TFT_GREEN;
-  const uint16_t orange = TFT_ORANGE;
-  const uint16_t red = TFT_RED;
-  zones[0] = {0, gSettings.rpmRedline, rpmColor(green, RPM_ACTIVE_BRIGHTNESS),
-              rpmColor(green, RPM_IDLE_BRIGHTNESS)};
-  zones[1] = {gSettings.rpmRedline, mid, rpmColor(orange, RPM_ACTIVE_BRIGHTNESS),
-              rpmColor(orange, RPM_IDLE_BRIGHTNESS)};
-  zones[2] = {mid, gSettings.rpmMax, rpmColor(red, RPM_ACTIVE_BRIGHTNESS),
-              rpmColor(red, RPM_IDLE_BRIGHTNESS)};
+  zones[0] = {0, gSettings.rpmRedline, rpmColor(rpm_zone_color(0), RPM_ACTIVE_BRIGHTNESS),
+              rpmColor(rpm_zone_color(0), RPM_IDLE_BRIGHTNESS)};
+  zones[1] = {gSettings.rpmRedline, rpm_zone_mid(),
+              rpmColor(rpm_zone_color(1), RPM_ACTIVE_BRIGHTNESS),
+              rpmColor(rpm_zone_color(1), RPM_IDLE_BRIGHTNESS)};
+  zones[2] = {rpm_zone_mid(), gSettings.rpmMax,
+              rpmColor(rpm_zone_color(2), RPM_ACTIVE_BRIGHTNESS),
+              rpmColor(rpm_zone_color(2), RPM_IDLE_BRIGHTNESS)};
 }
 
 // Залить один интервал дуги и пометить только его границы как грязные.
@@ -1019,6 +1037,19 @@ uint16_t volt_status_color(float volt) {
   if (shownVolt < LED_BATT_RED_V) return TFT_RED;
   if (shownVolt < gSettings.voltMid) return TFT_ORANGE;
   if (shownVolt <= gSettings.voltHigh) return TFT_GREEN;
+  return TFT_RED;
+}
+
+// Температура воздуха на входе для сектора Diag. Пороги не пользовательские, а
+// рабочие для впуска Honda Dunk: до 15 °C воздух холодный (синий), 15…25 —
+// норма (зелёный), выше 25 — перегрев впуска (красный). На главном экране этого
+// показателя нет, поэтому границы живут здесь, а не в Settings.
+constexpr int INTAKE_COOL_C = 15;
+constexpr int INTAKE_HOT_C = 25;
+
+uint16_t intake_status_color(int intake_c) {
+  if (intake_c < INTAKE_COOL_C) return TFT_BLUE;
+  if (intake_c <= INTAKE_HOT_C) return TFT_GREEN;
   return TFT_RED;
 }
 
@@ -2137,8 +2168,8 @@ constexpr int DIAG_CENTER_R = 90;         // диаметр центрально
 // за пределы сектора и в дугу. Поэтому берётся худшее содержимое своего сектора:
 // значение по максимуму шкалы или подпись, если она длиннее, плюс 2 px запаса.
 // Проверено расчётом: при R=125 углы блоков (с 1 px стирания) лежат в 91.7…159.4
-// от центра — ни круг r=90, ни дуга с r=162 не задеваются, блоки не пересекаются.
-// Самый тесный — ADV с «-10.5» (57 px): до дуги остаётся 1.6 px, потому что он
+// от центра — ни круг r=90, ни дуга с r=165 не задеваются, блоки не пересекаются.
+// Самый тесный — ADV с «-10.5» (57 px): до дуги остаётся 4.6 px, потому что он
 // стоит почти горизонтально и ширина блока ложится поперёк кольца.
 constexpr int DIAG_BLOCK_R = 125;
 constexpr int DIAG_BLOCK_W[DIAG_SECTOR_COUNT] = {
@@ -2155,12 +2186,13 @@ constexpr int DIAG_BLOCK_W[DIAG_SECTOR_COUNT] = {
 constexpr int DIAG_BLOCK_H = 38;
 constexpr int DIAG_LABEL_DY = -15;        // подпись — над значением
 constexpr int DIAG_VALUE_DY = 6;
-// Дуга значения — по внешнему периметру. Радиусы подобраны так, чтобы отступ
-// от края экрана и зазор до блоков были примерно равны: 180 − 175 = 5 px до
-// края, а 162 − 1 − 159.4 ≈ 1.6 px от самого широкого блока (ADV).
-constexpr int DIAG_ARC_R_IN = 162;
+// Дуга значения — по внешнему периметру. Наружный радиус упирается в край
+// экрана: 180 − 175 = 5 px. Внутренний задаёт толщину: 175 − 165 = 10 px.
+// Толщину снимаем только с внутренней стороны — наружный край остаётся на месте,
+// иначе кольцо съезжает к центру и начинает давить на блоки с текстом.
+constexpr int DIAG_ARC_R_IN = 165;
 constexpr int DIAG_ARC_R_OUT = 175;
-constexpr int DIAG_ARC_CAP = (DIAG_ARC_R_OUT - DIAG_ARC_R_IN) / 2;  // скругление концов
+constexpr int DIAG_ARC_CAP = (DIAG_ARC_R_OUT - DIAG_ARC_R_IN) / 2;  // 5 — скругление концов
 constexpr uint8_t DIAG_ARC_DIM = 22;      // яркость незаполненной части, %
 constexpr uint16_t DIAG_DIM = 0x2104;     // обводка центрального круга
 constexpr uint16_t DIAG_LABEL_COLOR = 0x8410;
@@ -2343,34 +2375,36 @@ void diagSectorValue(int i, bool live, char* out, size_t len, float& frac,
       spans((float)cur.coolant_c, 0.0f, 120.0f);
       break;
     case 1:  // температура воздуха на входе
-      color = TFT_VIOLET;
+      // Пороги Diag, а не дашборда: на впуске норма ниже, чем в системе ОЖ.
+      color = intake_status_color(cur.intake_c);
       hasData = live && cur.hasIntake;
       if (!hasData) break;
       snprintf(out, len, "%d", cur.intake_c);
       spans((float)cur.intake_c, -20.0f, 80.0f);
       break;
     case 2:  // абсолютное положение дроссельной заслонки
-      color = TFT_GREENYELLOW;
+      color = TFT_ORANGE;
       hasData = live && cur.hasThrottle;
       if (!hasData) break;
       snprintf(out, len, "%d", (int)lroundf(cur.throttle));
       spans(cur.throttle, 0.0f, 100.0f);
       break;
     case 3:  // относительное положение дроссельной заслонки
-      color = TFT_MAGENTA;
+      color = TFT_ORANGE;
       hasData = live && cur.hasThrottleRel;
       if (!hasData) break;
       snprintf(out, len, "%d", (int)lroundf(cur.throttle_rel));
       spans(cur.throttle_rel, 0.0f, 100.0f);
       break;
     case 4:  // обороты
-      color = TFT_ORANGE;
+      // Те же зоны, что на главном экране: зелёная, оранжевая, красная.
+      color = rpm_zone_color(rpm_zone_index(cur.rpm));
       if (!live) break;
       snprintf(out, len, "%d", cur.rpm);
       spans((float)cur.rpm, 0.0f, (float)gSettings.rpmMax);
       break;
     case 5:  // скорость
-      color = TFT_GREEN;
+      color = TFT_ORANGE;
       if (!live) break;
       snprintf(out, len, "%d", cur.speed_kmh);
       spans((float)cur.speed_kmh, 0.0f, 100.0f);
@@ -2383,7 +2417,7 @@ void diagSectorValue(int i, bool live, char* out, size_t len, float& frac,
       spans(cur.engine_load, 0.0f, 100.0f);
       break;
     case 7:  // угол опережения зажигания
-      color = TFT_SKYBLUE;
+      color = TFT_ORANGE;
       hasData = live && cur.hasTiming;
       if (!hasData) break;
       snprintf(out, len, "%.1f", cur.timing_adv);

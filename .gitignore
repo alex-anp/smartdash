@@ -15,5 +15,5 @@
 # Python bytecode from tools/generate_digits.py
 __pycache__/
 
-# Отладочные скриншоты (tools/screenshot.py)
-/tmp/scr/
+# Временные файлы
+/tmp/
