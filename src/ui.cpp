@@ -126,10 +126,28 @@ constexpr int STATUS_CLEAR_W = 140;
 constexpr int STATUS_CLEAR_H = 18;
 constexpr int STATUS_Y = 336;  // между нижним краем ЖК (315) и краем экрана (360)
 
-// Полноэкранный back-буфер. PSRAM разгружает внутреннюю ОЗУ от кадра ~252 КБ;
+// Полноэкранные back-буферы. PSRAM разгружает внутреннюю ОЗУ от кадра ~252 КБ;
 // pushSprite() — единственная прямая запись в панель за кадр.
-LGFX_Sprite canvas(&display_get());
+//
+// Буферов два, потому что анимация карусели показывает сразу два экрана —
+// уезжающий и приезжающий. Копировать 252 КБ в момент жеста нельзя: это те же
+// 6–8 мс, которых в кадре нет. Поэтому кадры «пинг-понгуют»: frontSprite — то,
+// что видно на панели, backSprite — куда заранее рисуется следующий экран.
+// Обмен — указателями, а не объектами: у LGFX_Sprite внутри свои буферы, и
+// переставлять их местами значило бы копировать кадр.
+LGFX_Sprite canvasA(&display_get());
+LGFX_Sprite canvasB(&display_get());
+LGFX_Sprite* frontSprite = nullptr;
+LGFX_Sprite* backSprite = nullptr;
 bool canvas_ok = false;
+
+// Спрайт, в который рисует g(). Обычно frontSprite; пока готовится второй экран
+// карусели — backSprite.
+LGFX_Sprite* drawSprite = nullptr;
+
+// Кадр собирается в задний спрайт: flush()/flushDirty() не должны попадать на
+// панель раньше времени, иначе анимация начнётся с мигания.
+bool frameSilent = false;
 
 // Частичный вывод нельзя отдавать построчно из PSRAM: на этой QSPI-панели
 // такой путь даёт битые пиксели. Копируем полосу «грязного» прямоугольника в
@@ -249,6 +267,17 @@ Screen otherMainScreen(Screen s) {
 
 void switchScreen(Screen next);  // определено ниже, после draw_* и saveDragResult
 
+// Анимация карусели: определена ниже вместе с draw_*, но нужна poll_touch()
+// и ui_loop(), которые стоят раньше.
+bool carouselBegin(Screen from, Screen to, int dir);
+void carouselDraw();
+template <typename T> void carouselDrawTo(T& disp);
+void carouselPrepare(Screen to);
+bool carouselStep();
+void applyScreenState(Screen next, bool resetCaches);
+void drawScreenFrame(Screen s);
+void resetDrawCaches();
+
 // Состояние экрана замера разгона. Цель фиксированная: замер завершается по
 // сбросу оборотов, а результат пишется по реально достигнутой скорости.
 uint32_t lastDragDraw = 0;
@@ -353,6 +382,47 @@ struct TouchInput {
 };
 TouchInput touch;
 
+// Переход карусели: экран не тащится за пальцем, а проигрывается анимация
+// фиксированной длительности — событие свайпа уже поймано, и его направление
+// известно. Пока кадр смещён, на панель уходят две обрезанные половины:
+// уезжающий кадр из frontSprite и приезжающий из backSprite. Как только
+// смещение добито до полной ширины, буферы меняются местами, и обычный путь
+// (один спрайт) снова работает без накладных расходов.
+//
+// Состояния:
+//   Idle   — анимации нет, панель показывает frontSprite;
+//   Moving — идёт анимация перехода, offset едет к ±SCREEN_WIDTH.
+struct CarouselAnim {
+  enum class Phase { Idle, Moving };
+  Phase phase = Phase::Idle;
+  Screen from = Screen::Dash;   // экран в frontSprite
+  Screen to = Screen::Dash;     // экран в backSprite
+  // +1 — следующий экран приезжает справа (свайп влево), -1 — слева.
+  int dir = 1;
+  int32_t offset = 0;           // смещение переднего кадра, px
+  int32_t lastDrawn = 0;        // смещение, уже выведенное на панель
+  uint32_t moveStart = 0;
+  // Какой экран сейчас лежит в заднем спрайте. После обмена спрайтами там
+  // остаётся кадр, с которого уехали, поэтому обратный свайп не требует
+  // перерисовки: Dash в спрайт рисуется 41 мс, а Trip — 12.7 мс, и платить
+  // это на старте анимации незачем.
+  bool backValid = false;
+  bool backDrawn = false;      // кэши описывают задний экран (см. carouselPrepare)
+  Screen backScreen = Screen::Dash;
+  uint32_t backAt = 0;          // когда задний кадр снят
+};
+CarouselAnim carousel;
+
+// Длительность перехода. 220 мс — привычный по мобильным ОС темп «смена
+// экрана»: движение читается, но ждать его не приходится. Кадр из двух
+// обрезанных половин стоит ~18 мс, это ~10 кадров.
+constexpr uint32_t CAROUSEL_MOVE_MS = 220;
+// Сколько задний кадр считается свежим. Пока он актуален, обратный свайп
+// обходится без подготовки: у Dash это 41 мс, и на старте анимации они видны
+// как «кадр замер, потом поехал». Дольше держать нельзя: на приезжающем экране
+// видны значения с момента съёмки, а они успевают устареть.
+constexpr uint32_t CAROUSEL_CACHE_MS = 1500;
+
 // Экран About показывает только данные устройства и кнопку WEB; все остальные
 // настройки правятся в веб-форме. web_loop() выставляет флаг, ui_loop()
 // инвалидирует кэши и перерисовывает экран (в частности, новую модель).
@@ -372,7 +442,11 @@ float rpm_angle(int rpm) {
 }
 
 // Цель отрисовки: спрайт, если он создан; иначе панель напрямую.
-lgfx::LGFX_Device& g() { return canvas_ok ? (lgfx::LGFX_Device&)canvas : display_get(); }
+lgfx::LGFX_Device& g() {
+  if (!canvas_ok) return display_get();
+  return drawSprite ? (lgfx::LGFX_Device&)*drawSprite
+                    : (lgfx::LGFX_Device&)*frontSprite;
+}
 
 // Поворот меняет MADCTL панели и адресацию спрайта, поэтому применяется только
 // здесь — в UI-задаче — и всегда сопровождается полной перерисовкой кадра.
@@ -390,8 +464,9 @@ void flush() {
   dirtyRectCount = 0;
   needFullFlush = false;
   if (!canvas_ok) return;
+  if (frameSilent) return;  // кадр собирается для анимации, на панель рано
   display_get().clearClipRect();  // полный кадр не должен попасть под старый clip
-  canvas.pushSprite(0, 0);
+  frontSprite->pushSprite(0, 0);
 }
 
 // Частичный вывод. Прямоугольник задаётся в координатах спрайта; clipRect на
@@ -439,7 +514,7 @@ void addDirtyRect(int x, int y, int w, int h) {
 void partialFlushRect(const DirtyRect& r) {
   if (!partialBuf) { needFullFlush = true; return; }
   auto& disp = display_get();
-  const uint16_t* src = static_cast<const uint16_t*>(canvas.getBuffer());
+  const uint16_t* src = static_cast<const uint16_t*>(frontSprite->getBuffer());
   for (int y = r.y; y < r.y + r.h; y += PARTIAL_SLICE_H) {
     const int rows = min(PARTIAL_SLICE_H, r.y + r.h - y);
     for (int row = 0; row < rows; ++row) {
@@ -452,6 +527,9 @@ void partialFlushRect(const DirtyRect& r) {
 
 void flushDirty() {
   if (!canvas_ok) { dirtyRectCount = 0; needFullFlush = false; return; }
+  // Кадр собирается в задний спрайт для анимации: на панель его выведет
+  // carouselDraw(), когда оба экрана будут готовы.
+  if (frameSilent) { dirtyRectCount = 0; needFullFlush = false; return; }
   // Стартовая анимация меняет за 100 мс сразу дугу, скорость и низ — за 4 с
   // это десятки передач. Выводим её целым кадром: анимация не влияет на опрос.
   //
@@ -3279,7 +3357,10 @@ void poll_touch() {
       int32_t adx = dx < 0 ? -dx : dx;
       int32_t ady = dy < 0 ? -dy : dy;
       uint32_t now = millis();
-      if (now - touch.startedAt < 1000 && now - touch.lastClick > 150) {
+      // Новый переход не начинается, пока кадр едет: задний спрайт сейчас
+      // наполовину виден, и подготовка в него была бы видна глазом.
+      if (now - touch.startedAt < 1000 && now - touch.lastClick > 150 &&
+          carousel.phase == CarouselAnim::Phase::Idle) {
         Screen target = screen();
         bool vertical = ady >= SWIPE_MIN_PX && ady > adx * SWIPE_RATIO;
         bool horizontal = adx >= SWIPE_MIN_PX && adx > ady * SWIPE_RATIO &&
@@ -3317,7 +3398,13 @@ void poll_touch() {
           touch.swipeHandled = true;
           touch.lastClick = now;
           SD_LOG("[UI] swipe %d,%d -> screen %d\n", (int)dx, (int)dy, (int)target);
-          switchScreen(target);
+          // Переход внутри карусели проигрывается анимацией: кадр едет вбок.
+          // Если анимация для этого перехода не положена (модальный экран,
+          // About), экран меняется сразу, как раньше.
+          const int dir = dx < 0 ? 1 : -1;  // влево — следующий приезжает справа
+          if (!carouselBegin(screen(), target, dir)) {
+            switchScreen(target);
+          }
         }
       }
     }
@@ -3405,9 +3492,239 @@ void poll_button() {
   last = level;
 }
 
-// Единая смена экрана. Любой экран перезаписал спрайт целиком, поэтому после
-// перехода принудительно инвалидируем статику и все кэши виджетов дашборда.
-void switchScreen(Screen next) {
+// --- Анимация карусели -----------------------------------------------------
+// Переход проигрывается после того, как свайп распознан: кадр уезжает вбок за
+// 220 мс, следующий приезжает на его место. Пока кадр смещён, панель
+// собирается из двух спрайтов: переднего (уезжающий экран) и заднего
+// (приезжающий). Шов идёт по offset, и каждый спрайт выводится только своей
+// видимой половиной — невидимые пиксели по QSPI не гоняются.
+//
+// Ключевое: задний экран готовится ЦЕЛИКОМ до начала движения. Иначе в момент,
+// когда кадр уже сдвинут, пришлось бы рисовать второй экран на глазах — это
+// десятки миллисекунд, и анимация бы дёрнулась.
+
+// Собрать сдвинутый кадр в произвольную цель. Передний кадр стоит в offset,
+// задний — вплотную к нему с той стороны, откуда он приезжает: при off < 0
+// справа (W+off), при off > 0 слева (off-W). Каждый выводится только своей
+// видимой частью, поэтому за кадр уходят те же ~360 строк, что и у полного
+// кадра, а не 720.
+template <typename T>
+void carouselDrawTo(T& disp) {
+  const int32_t off = constrain(carousel.offset, -(int32_t)SCREEN_WIDTH,
+                                (int32_t)SCREEN_WIDTH);
+  disp.clearClipRect();
+  if (off == 0) {
+    frontSprite->pushSprite(&disp, 0, 0);
+    return;
+  }
+
+  // Передний кадр: видимая часть [max(0,off), min(W, off+W)).
+  const int32_t fx0 = max((int32_t)0, off);
+  const int32_t fx1 = min((int32_t)SCREEN_WIDTH, off + SCREEN_WIDTH);
+  if (fx1 > fx0) {
+    disp.setClipRect(fx0, 0, fx1 - fx0, SCREEN_HEIGHT);
+    frontSprite->pushSprite(&disp, off, 0);
+  }
+
+  // Задний кадр: вплотную к переднему.
+  const int32_t backX = off > 0 ? off - SCREEN_WIDTH : SCREEN_WIDTH + off;
+  const int32_t bx0 = max((int32_t)0, backX);
+  const int32_t bx1 = min((int32_t)SCREEN_WIDTH, backX + SCREEN_WIDTH);
+  if (bx1 > bx0) {
+    disp.setClipRect(bx0, 0, bx1 - bx0, SCREEN_HEIGHT);
+    backSprite->pushSprite(&disp, backX, 0);
+  }
+  disp.clearClipRect();
+}
+
+void carouselDraw() { carouselDrawTo<lgfx::LGFX_Device>(display_get()); }
+
+// Сбросить кэши отрисовки: следующий кадр перерисуется с нуля.
+void resetDrawCaches() {
+  static_drawn = false;
+  drawn.rpm = -999;
+  drawn.speed_kmh = -999;
+  drawn.coolant_c = COOLANT_NO_DATA;
+  drawn.volt = -999;
+  drawn.connected = !cur.connected;
+  drawn_dot_phase = -1;
+  dirty = true;
+  tripScreenDirty = true;
+  drawnTripKeyValid = false;
+}
+
+// Вход на экран кроме отрисовки включает побочные эффекты: Drag начинает замер
+// и включает race-режим, Diag включает опрос DTC. Такие кадры нельзя держать
+// в кэше заднего спрайта: повторный вход обязан выполнить эффекты заново.
+bool screenHasEntryEffects(Screen s) {
+  return s == Screen::Drag || s == Screen::Diag || s == Screen::ElmConnect;
+}
+
+// Подготовить второй экран в заднем спрайте. Состояние экрана не меняется:
+// рисуем «как будто» мы уже на нём. Кэши виджетов при этом портятся (draw_*
+// пишут в них то, что попало в задний спрайт), поэтому перед отрисовкой их
+// сбрасывают, а после — сбрасывают ещё раз, уже под передний.
+void carouselPrepare(Screen to) {
+  if (!canvas_ok) return;
+  carousel.backDrawn = false;
+  // Кадр уже лежит в заднем спрайте (обратный свайп после предыдущего) — он
+  // снят с этого же экрана и не устарел, если прошло немного времени.
+  // Перерисовка Dash стоит 41 мс, и делать её на старте анимации незачем.
+  // Экраны с побочными эффектами входа кэшировать нельзя.
+  if (!screenHasEntryEffects(to) && carousel.backValid && carousel.backScreen == to &&
+      millis() - carousel.backAt <= CAROUSEL_CACHE_MS) {
+    return;
+  }
+  resetDrawCaches();
+
+  drawSprite = backSprite;
+  frameSilent = true;   // flush()/flushDirty() из draw_* не должны лезть на панель
+  drawScreenFrame(to);
+  frameSilent = false;
+  drawSprite = nullptr;
+  // После отрисовки кэши описывают уже задний экран.
+  carousel.backDrawn = true;
+  if (!screenHasEntryEffects(to)) {
+    carousel.backValid = true;
+    carousel.backScreen = to;
+    carousel.backAt = millis();
+  } else {
+    // Готовый кадр есть, но повторно войти на экран без эффектов нельзя.
+    carousel.backValid = false;
+  }
+}
+
+// Начать переход. Возвращает false, если анимация для этого перехода не
+// положена: крутится только карусель (Dash, Trip, Drag, Diag, Nav). Модальные
+// экраны и About участвуют в навигации по вертикали, и ехать вбок им незачем.
+bool carouselBegin(Screen from, Screen to, int dir) {
+  auto inCarousel = [](Screen s) {
+    return s == Screen::Dash || s == Screen::Trip || s == Screen::Drag ||
+           s == Screen::Diag || s == Screen::Nav;
+  };
+  if (!inCarousel(from) || !inCarousel(to) || !canvas_ok) return false;
+
+  // Сначала побочные эффекты ухода со старого экрана, потом отрисовка нового —
+  // тот же порядок, что был в switchScreen(). Иначе, например, drag_cancel()
+  // снял бы режим race уже после того, как Diag его включил.
+  applyScreenState(to, false);
+  carouselPrepare(to);
+  carousel.from = from;
+  carousel.to = to;
+  carousel.dir = dir;
+  carousel.offset = 0;
+  carousel.lastDrawn = 0;
+  carousel.moveStart = millis();
+  carousel.phase = CarouselAnim::Phase::Moving;
+  return true;
+}
+
+// Шаг анимации перехода. Возвращает true, пока кадр ещё едет.
+bool carouselStep() {
+  if (carousel.phase != CarouselAnim::Phase::Moving) return false;
+  const uint32_t now = millis();
+  const uint32_t dt = now - carousel.moveStart;
+  const int32_t target = carousel.dir > 0 ? -SCREEN_WIDTH : SCREEN_WIDTH;
+  if (dt >= CAROUSEL_MOVE_MS) {
+    carousel.offset = target;
+  } else {
+    // ease-in-out: трогается мягко и так же мягко встаёт на место. Линейный
+    // проезд на 360 px читается как рывок в начале и удар в конце.
+    const float t = (float)dt / (float)CAROUSEL_MOVE_MS;
+    const float k = t < 0.5f ? 2.0f * t * t
+                             : 1.0f - 2.0f * (1.0f - t) * (1.0f - t);
+    carousel.offset = (int32_t)lroundf((float)target * k);
+  }
+
+  if (carousel.offset == target) {
+    // Доехали. Меняем спрайты местами: приезжавший экран становится передним,
+    // и обычный путь снова работает без швов.
+    LGFX_Sprite* t = frontSprite;
+    frontSprite = backSprite;
+    backSprite = t;
+    carousel.offset = 0;
+    carouselDraw();          // показать новый экран целиком
+    // В заднем спрайте остался кадр, с которого уехали: обратный свайп
+    // покажет его без подготовки. Свежесть отсчитываем отсюда — на экране
+    // он не показывался, а данные за время анимации почти не меняются.
+    // Экраны с побочными эффектами входа кэшировать нельзя: повторный вход в
+    // Drag обязан снова вызвать drag_begin().
+    carousel.backScreen = carousel.from;
+    carousel.backValid = !screenHasEntryEffects(carousel.from);
+    carousel.backAt = now;
+    // Кэши описывали задний экран, только если его перерисовывали. При
+    // попадании в кэш они всё ещё от уехавшего — а он теперь в заднем
+    // спрайте, значит кэши надо сбросить, чтобы передний перерисовался.
+    if (!carousel.backDrawn) resetDrawCaches();
+    carousel.backDrawn = false;
+    carousel.phase = CarouselAnim::Phase::Idle;
+    return false;
+  }
+
+  // Кадр выводим только при заметном сдвиге, а не каждый такт: два обрезанных
+  // вывода стоят ~18 мс, и на такте 2 мс это съело бы всю UI-задачу.
+  if (carousel.offset != carousel.lastDrawn) {
+    carousel.lastDrawn = carousel.offset;
+    carouselDraw();
+  }
+  return true;
+}
+
+// Нарисовать кадр одного экрана в текущий спрайт вместе с побочными эффектами
+// входа. Вынесено из switchScreen(): анимации карусели нужно нарисовать второй
+// экран заранее, в задний спрайт, ещё до начала движения.
+void drawScreenFrame(Screen s) {
+  if (s == Screen::ElmConnect) {
+    connectTarget = "";
+    elm_screen_dirty = false;
+    last_elm_draw = millis();
+    // Поиск/подключение живут в elmTask и продолжаются при любой навигации:
+    // открытие или закрытие экрана не должно сбрасывать состояние сканера.
+    draw_elm_screen();
+  } else if (s == Screen::Drag) {
+    drag_begin();
+    dragSampleSeen = false;
+    elm_set_race_mode(elm_is_connected());
+    lastDragState = drag_state();
+    dragScreenDirty = false;
+    lastDragDraw = millis();
+    draw_drag_screen();
+  } else if (s == Screen::Trip) {
+    // Экран поездки не меняет профиль опроса: ему нужны те же обороты,
+    // скорость, температура, напряжение и (реже) расход, что и главному экрану.
+    // Кадр рисуется здесь же и оставляет актуальный drawnTripKey, поэтому
+    // флаг valid не сбрасываем: иначе ui_loop() вывел бы второй полный кадр.
+    tripScreenDirty = false;
+    draw_trip_screen();
+  } else if (s == Screen::Diag) {
+    // Race и diag взаимно исключаются в elmTask: race важнее для замера.
+    elm_set_diag_mode(true);
+    diagScreenDirty = false;
+    lastDiagDraw = millis();
+    // В спрайте лежит предыдущий экран, поэтому статика и кэш значений
+    // сбрасываются: иначе первый кадр Diag будет собран из чужих пикселей.
+    diagInvalidate();
+    draw_diag_screen();
+  } else if (s == Screen::About) {
+    draw_about_screen();
+  } else if (s == Screen::Nav) {
+    navScreenDirty = false;
+    last_nav_draw = millis();
+    draw_nav_screen();
+  } else if (s == Screen::PhoneConnect) {
+    phoneScreenDirty = false;
+    last_phone_draw = millis();
+    draw_phone_screen();
+  } else {
+    ui_show_dash();
+  }
+}
+
+// Побочные эффекты перехода и сброс кэшей — без отрисовки. Вынесено, чтобы
+// анимация карусели могла применить состояние отдельно от рисования кадра:
+// второй экран готовится в задний спрайт заранее, а вход на него (drag_begin,
+// режимы ELM) выполняется один раз и в известном порядке.
+void applyScreenState(Screen next, bool resetCaches) {
   if (screen() == next) return;
   Screen prev = screen();
   if (next == Screen::ElmConnect && prev != Screen::ElmConnect) screenState.elmReturn = prev;
@@ -3447,68 +3764,23 @@ void switchScreen(Screen next) {
     diagScreenDirty = true;
   }
 
+  if (!resetCaches) return;
   touch.lastTapAt = 0;  // новая серия тапов после смены экрана
-  static_drawn = false;
-  drawn.rpm = -999;
-  drawn.speed_kmh = -999;
-  drawn.coolant_c = COOLANT_NO_DATA;
-  drawn.volt = -999;
-  drawn.connected = !cur.connected;
-  drawn_dot_phase = -1;
-  dirty = true;
+  resetDrawCaches();
+}
 
-  if (screen() == Screen::ElmConnect) {
-    connectTarget = "";
-    // Экран нарисован здесь же и заканчивается flush(): флаги грязноты не ставим,
-    // иначе ui_loop() в этом же такте нарисовал бы и вывел второй полный кадр.
-    elm_screen_dirty = false;
-    last_elm_draw = millis();
-    // Поиск/подключение живут в elmTask и продолжаются при любой навигации:
-    // открытие или закрытие экрана не должно сбрасывать состояние сканера.
-    draw_elm_screen();
-  } else if (screen() == Screen::Drag) {
-    drag_begin();
-    dragSampleSeen = false;
-    elm_set_race_mode(elm_is_connected());
-    lastDragState = drag_state();
-    dragScreenDirty = false;
-    lastDragDraw = millis();
-    draw_drag_screen();
-  } else if (screen() == Screen::Trip) {
-    // Экран поездки не меняет профиль опроса: ему нужны те же обороты,
-    // скорость, температура, напряжение и (реже) расход, что и главному экрану.
-    // Кадр рисуется здесь же и оставляет актуальный drawnTripKey, поэтому
-    // флаг valid не сбрасываем: иначе ui_loop() вывел бы второй полный кадр.
-    tripScreenDirty = false;
-    draw_trip_screen();
-  } else if (screen() == Screen::Diag) {
-    // Race и diag взаимно исключаются в elmTask: race важнее для замера.
-    elm_set_diag_mode(true);
-    diagScreenDirty = false;
-    lastDiagDraw = millis();
-    // В спрайте лежит предыдущий экран, поэтому статика и кэш значений
-    // сбрасываются: иначе первый кадр Diag будет собран из чужих пикселей.
-    diagInvalidate();
-    draw_diag_screen();
-  } else if (screen() == Screen::About) {
-    draw_about_screen();
-  }
-  else if (screen() == Screen::Nav)
-  {
-    navScreenDirty = false;
-    last_nav_draw = millis();
-    draw_nav_screen();
-  }
-  else if (screen() == Screen::PhoneConnect)
-  {
-    phoneScreenDirty = false;
-    last_phone_draw = millis();
-    draw_phone_screen();
-  }
-  else
-  {
-    ui_show_dash();
-  }
+// Сбросить анимацию, если она шла: спрайты и состояние экрана должны совпадать.
+void carouselCancel() {
+  carousel.phase = CarouselAnim::Phase::Idle;
+  carousel.offset = 0;
+  carousel.lastDrawn = 0;
+}
+
+void switchScreen(Screen next) {
+  if (screen() == next) return;
+  carouselCancel();
+  applyScreenState(next, true);
+  drawScreenFrame(screen());
 }
 
 }  // namespace
@@ -3520,9 +3792,16 @@ void ui_init() {
   pinMode(BTN_PIN, INPUT_PULLUP);
   apply_rotation();  // первый кадр рисуется в нужной ориентации
   if (!canvas_ok) {
-    canvas.setPsram(true);
-    canvas.setColorDepth(16);
-    canvas_ok = canvas.createSprite(SCREEN_WIDTH, SCREEN_HEIGHT) != nullptr;
+    // Оба спрайта одинаковы; панели важен только тот, что сейчас виден.
+    canvasA.setPsram(true);
+    canvasA.setColorDepth(16);
+    canvasB.setPsram(true);
+    canvasB.setColorDepth(16);
+    frontSprite = &canvasA;
+    backSprite = &canvasB;
+    canvas_ok = canvasA.createSprite(SCREEN_WIDTH, SCREEN_HEIGHT) != nullptr &&
+                canvasB.createSprite(SCREEN_WIDTH, SCREEN_HEIGHT) != nullptr;
+    if (!canvas_ok) { frontSprite = backSprite = nullptr; }
   }
   if (!partialBuf) {
     partialBuf = static_cast<uint16_t*>(heap_caps_malloc(
@@ -3828,6 +4107,16 @@ void ui_loop() {
     phoneScreenDirty = true;
   }
 
+  // Анимация карусели: пока кадр едет, обычная отрисовка экрана не нужна —
+  // на панель уходят две видимые половины спрайтов. Данные (trip_feed и
+  // trip_tick выше) продолжают копиться, поэтому после фиксации экран уже
+  // актуален.
+  if (carousel.phase != CarouselAnim::Phase::Idle) {
+    carouselStep();
+    perf_add(PERF_UI_DRAW, micros() - t);
+    return;
+  }
+
   if (screen() == Screen::Drag) {
     // Профиль опроса должен следовать за подключением: если ELM инициализировался
     // уже после входа на Drag, флаг race-mode иначе остался бы выключенным.
@@ -3982,10 +4271,11 @@ bool ui_show_screen(const char *name)
 }
 
 const uint8_t *ui_framebuffer(int *width, int *height)
-{ // Спрайт создаётся один раз в ui_init() и живёт в PSRAM. Вызов допустим только
+{ // Спрайты создаются один раз в ui_init() и живут в PSRAM. Вызов допустим только
   // из UI-задачи: так кадр гарантированно не меняется во время чтения.
-  if (!canvas_ok) return nullptr;
+  // Отдаётся видимый (передний) буфер: во время анимации на панели именно он.
+  if (!canvas_ok || !frontSprite) return nullptr;
   if (width) *width = SCREEN_WIDTH;
   if (height) *height = SCREEN_HEIGHT;
-  return static_cast<const uint8_t*>(canvas.getBuffer());
+  return static_cast<const uint8_t*>(frontSprite->getBuffer());
 }
