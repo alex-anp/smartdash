@@ -5,8 +5,8 @@
  * (elm_ble.cpp) и складывает разобранные значения в снимок DashData, который
  * забирает UI. Здесь же живёт автомат опроса — какой PID спросить следующим:
  *
- *   Dash — быстрые PID как можно чаще, температура и напряжение по очереди
- *          раз в SLOW_POLL_MS;
+ *   Dash — быстрые PID как можно чаще, температура, напряжение и расход
+ *          топлива (реже) — в медленном слоте;
  *   Drag — только обороты и скорость, медленные PID не запрашиваются вовсе;
  *   Diag — обычный опрос Dash плюс редкий Mode 03, пока экран открыт.
  *
@@ -43,11 +43,19 @@ constexpr uint32_t POLL_GAP_MS = 0;
 constexpr uint32_t POLL_GAP_STEP_MS = 8;
 constexpr uint32_t POLL_GAP_MAX_MS = 120;
 constexpr uint8_t POLL_GOOD_TO_RELAX = 12;  // ~2 с удачных ответов перед уменьшением паузы
-constexpr uint32_t SLOW_POLL_MS = 1000;     // 0105 и ATRV по очереди: каждый раз в 2 с
-// На экране диагностики медленных PID семь (0105, ATRV, 0104, 010E, 010F,
-// 0111, 0145), поэтому слот идёт чаще: иначе положение дросселя обновлялось бы
-// раз в 7 с и выглядело замершим. При 400 мс каждый показатель обновляется раз
-// в 2.8 с, а быстрые обороты/скорость всё равно получают больше половины тактов.
+constexpr uint32_t SLOW_POLL_MS = 1000;     // медленный слот: 0105, ATRV, иногда 015E
+// Длина круга медленного слота: 0105, ATRV, 0105, ATRV, 015E. Пять слотов по
+// SLOW_POLL_MS — расход раз в 5 с, а 0105/ATRV чередуются с интервалами 2, 3,
+// 2, 3 с (в среднем 2.5 с, без расхода при круге из четырёх — ровно 2 с). Расход
+// нужен только накопителю поездки (экран TRIP), и он интегрируется по времени:
+// чаще раза в 5 с его опрашивать незачем, а каждый лишний слот медленного
+// канала отнимает время у температуры и напряжения.
+constexpr uint8_t SLOW_CYCLE = 5;
+// На экране диагностики медленных PID восемь (0105, ATRV, 0104, 010E, 010F,
+// 0111, 0145, 015E), поэтому слот идёт чаще: иначе положение дросселя
+// обновлялось бы раз в 8 с и выглядело замершим. При 400 мс каждый показатель
+// обновляется раз в 3.2 с, а быстрые обороты/скорость всё равно получают
+// больше половины тактов.
 constexpr uint32_t DIAG_SLOW_POLL_MS = 400;
 constexpr uint8_t MULTI_FAIL_LIMIT = 3;     // Столько ответов без 41 0C — и уходим на раздельные PID
 constexpr uint32_t DTC_POLL_MS = 5000;      // DTC опрашиваем раз в 5 с, только на экране диагностики
@@ -58,8 +66,17 @@ uint32_t lastPoll = 0;
 uint32_t pollGap = POLL_GAP_MS;       // адаптивная пауза: растёт только после сбоев
 uint8_t pollGoodStreak = 0;           // подряд удачных ответов перед уменьшением паузы
 uint32_t lastSlowPoll = 0;            // когда последний раз отправляли медленный запрос
-bool slowVoltageNext = false;         // false = следующий медленный запрос 0105, true = ATRV
+uint8_t slowStep = 0;                 // позиция в круге медленного слота (см. nextSlowCmd)
 uint8_t diagSlowStep = 0;             // какой расширенный PID спросить на экране Diag
+
+// Расход топлива (015E = л/ч). PID есть не у всех ЭБУ, а каждый неудачный
+// запрос — это занятый медленный слот. Сначала пробуем 015E; после трёх
+// ответов ЭБУ без этого PID один раз пробуем 0110 (MAF, из него считается
+// л/ч); если и его нет — перестаём спрашивать до переподключения, чтобы не
+// тратить слоты.
+enum FuelPoll : uint8_t { FUEL_PID = 0, FUEL_MAF = 1, FUEL_OFF = 2 };
+uint8_t fuelPoll = FUEL_PID;
+uint8_t fuelFails = 0;
 
 // Счётчики отката на раздельные PID и журнальные бюджеты внутренние: автомату
 // они не нужны.
@@ -392,8 +409,9 @@ ElmDtcState parseDtcReply(const String& resp, ElmDtcInfo& out) {
 }
 
 // Профили опроса зависят от рабочего экрана:
-//   Dash — быстрые PID (обороты и скорость) как можно чаще; температура и
-//          напряжение чередуются раз в SLOW_POLL_MS (каждый раз в 2 с).
+//   Dash — быстрые PID (обороты и скорость) как можно чаще; температура,
+//          напряжение и расход топлива (раз в 5 с) — в медленном слоте
+//          SLOW_POLL_MS.
 //   Drag — только обороты и скорость, медленные PID не запрашиваются вовсе;
 //   Diag — обычный опрос Dash плюс редкий Mode 03, только пока экран открыт.
 // Разбор быстрых ответов общий для всех профилей: так откат 010C0D ->
@@ -421,7 +439,7 @@ bool handleFastReply(const String& resp, bool fresh) {
         cmdPidStep = 0;
         // Сразу после отката приоритет у быстрых PID: медленные отложим.
         lastSlowPoll = millis();
-        slowVoltageNext = false;
+        slowStep = 0;   // круг медленного слота — с температуры
         storage_save_no_multi_elm(pendingAddr);
         storage_log("POLL multi-PID unsupported -> legacy 010C/010D/0105/ATRV");
       }
@@ -465,24 +483,77 @@ const char* nextFastCmd() {
   return cmd;
 }
 
+// Медленный слот дашборда. Без расхода: 0105, ATRV, 0105, ATRV — как раньше.
+// С расходом круг из пяти слотов: 0105, ATRV, 0105, ATRV, 015E. Чередование
+// температуры и напряжения остаётся строгим (интервалы 2, 3, 2, 3 с, в среднем
+// 2.5 с), а расход приходит раз в 5 с — чаще накопителю поездки не нужно, он
+// интегрирует по времени. Когда расход выключен (нет ни 015E, ни 0110), круг
+// укорачивается до четырёх: тогда 0105 и ATRV идут ровно раз в 2 с.
+//
+// Простое «раз в 4 с забрать слот» проверено и отброшено: расход
+// попадал то на место температуры, то на место напряжения, и они приходили то
+// через 2, то через 4 с — показания на Dash выглядели подтормаживающими
+// неравномерно.
+const char* nextSlowCmd() {
+  const uint8_t cycle = fuelPoll == FUEL_OFF ? SLOW_CYCLE - 1 : SLOW_CYCLE;
+  const uint8_t slot = slowStep++ % cycle;
+  if (cycle == SLOW_CYCLE && slot == SLOW_CYCLE - 1)
+    return fuelPoll == FUEL_MAF ? "0110" : "015E";
+  return (slot % 2) ? "ATRV" : "0105";
+}
+
+// Итог запроса расхода. 015E есть не у всех ЭБУ; после трёх ответов ЭБУ без
+// этого PID переходим на 0110 (MAF), а если и он молчит — выключаем расход
+// совсем, чтобы не занимать медленный слот впустую. Флаг сбрасывается при
+// переподключении.
+//
+// answered разделяет «ЭБУ ответил NO DATA» и «адаптер не ответил вовсе»:
+// таймаут — это проблемы линка, а не отсутствие PID, и засчитывать его в
+// отключение расхода нельзя (иначе серия таймаутов на плохом контакте
+// выключила бы расход до переподключения).
+void noteFuelPoll(bool parsedOk, bool answered) {
+  if (fuelPoll == FUEL_OFF) return;
+  if (parsedOk) {
+    fuelFails = 0;
+    return;
+  }
+  if (!answered) return;
+  if (++fuelFails < 3) return;
+  fuelFails = 0;
+  if (fuelPoll == FUEL_PID) {
+    fuelPoll = FUEL_MAF;
+    storage_log("FUEL 015E unsupported, try 0110 (MAF)");
+  } else {
+    fuelPoll = FUEL_OFF;
+    dash.hasFuel = false;
+    storage_log("FUEL no fuel PID, consumption disabled");
+  }
+}
+
 // Медленные PID экрана Diag идут по кругу. За полный оборот обновляются оба
-// значения дашборда (0105, ATRV) и пять расширенных: расчётная нагрузка на
+// значения дашборда (0105, ATRV) и шесть расширенных: расчётная нагрузка на
 // двигатель (0104), угол опережения (010E), температура на входе (010F),
-// положение дросселя (0111) и относительное положение дросселя (0145).
-// Значения берутся из ELMduino: A·100/255, A/2−64, A−40, A·100/255 и A·100/255.
+// положение дросселя (0111), относительное положение дросселя (0145) и расход
+// топлива (015E, L/h; на ЭБУ без него — 0110 MAF, из него считается L/h).
+// Значения берутся из ELMduino: A·100/255, A/2−64, A−40, A·100/255, A·100/255
+// и (A·256+B)/20.
 const char* nextDiagSlowCmd() {
   static const char* const cmds[] = {"0105", "ATRV", "0104", "010E",
                                      "010F", "0111", "0145"};
   constexpr uint8_t n = sizeof(cmds) / sizeof(cmds[0]);
-  const char* cmd = cmds[diagSlowStep % n];
-  diagSlowStep++;
+  // Расход стоит в круге восьмым: без него медленный шаг тот же, что раньше,
+  // а при отсутствии PID 015E/0110 слот возвращается расширенным показателям.
+  const uint8_t step = diagSlowStep++ % (fuelPoll == FUEL_OFF ? n : n + 1);
   lastSlowPoll = millis();
-  return cmd;
+  if (step < n) return cmds[step];
+  return fuelPoll == FUEL_MAF ? "0110" : "015E";
 }
 
 void handlePoll() {
   if (!connected || initState != INIT_DONE) return;
-  static const char* legacyCmds[] = {"010C", "010D", "0105", "ATRV"};
+  // Раздельные быстрые PID. Медленные (0105/ATRV/015E) выбирает nextSlowCmd():
+  // держать их в одном массиве с быстрыми больше не нужно.
+  static const char* const legacyCmds[] = {"010C", "010D"};
   uint32_t now = millis();
 
   if (cmdState == CMD_WAIT) {
@@ -554,6 +625,31 @@ void handlePoll() {
           dash.throttle_rel = bytes[0] * 100.0f / 255.0f;
           dash.hasThrottleRel = true;
         }
+      } else if (cmdPending == "015E") {
+        // Расход топлива: (A·256 + B) / 20 л/ч. ЭБУ без этого PID отвечает
+        // NO DATA — тогда экран TRIP честно покажет прочерк по расходу.
+        const bool fuelOk = parsePid(cmdResp, 0x01, 0x5E, bytes, nbytes) && nbytes >= 2;
+        if (fuelOk) {
+          dash.fuel_lph = (bytes[0] * 256.0f + bytes[1]) / 20.0f;
+          dash.hasFuel = true;
+          // Момент настоящего ответа: накопитель поездки отличает по нему
+          // свежий расход от повторяемого в каждом быстром снимке.
+          dash.fuel_ms = millis();
+        }
+        noteFuelPoll(fuelOk, fresh);
+      } else if (cmdPending == "0110") {
+        // MAF (г/с) — запасной путь к расходу: ДВС с воздушным расходомером
+        // часто не отдаёт 015E. Бензин 14.7:1, плотность 745 г/л:
+        // г/с / 14.7 = г/с топлива, / 745 = л/с, × 3600 = л/ч.
+        // Итого л/ч = MAF · 3600 / (14.7 · 745) = MAF · 0.329.
+        const bool mafOk = parsePid(cmdResp, 0x01, 0x10, bytes, nbytes) && nbytes >= 2;
+        if (mafOk) {
+          const float maf = bytes[0] * 256.0f + bytes[1];
+          dash.fuel_lph = maf * 3600.0f / (14.7f * 745.0f);
+          dash.hasFuel = true;
+          dash.fuel_ms = millis();
+        }
+        noteFuelPoll(mafOk, fresh);
       }
       // Для медленных запросов проверяем только таймаут: NO DATA у 0105 нормальна.
       notePollResult(fresh);
@@ -606,23 +702,22 @@ void handlePoll() {
     }
   } else if (useMultiPid) {
     // Медленные параметры не вытесняют быстрые: между ними хотя бы секунда.
-    // Температура и напряжение чередуются, поэтому каждый приходит раз в 2 с.
+    // Температура, напряжение и (реже) расход чередуются в медленном слоте,
+    // все остальные такты уходят на 010C0D.
     if (now - lastSlowPoll >= SLOW_POLL_MS) {
-      cmd = slowVoltageNext ? "ATRV" : "0105";
-      slowVoltageNext = !slowVoltageNext;
+      cmd = nextSlowCmd();
       lastSlowPoll = now;
     } else {
       cmd = "010C0D";
     }
   } else {
-    // Адаптер без multi-PID: обороты/скорость каждый цикл, температуру и
-    // напряжение — по очереди раз в SLOW_POLL_MS, как и в multi-PID-профиле.
+    // Адаптер без multi-PID: обороты/скорость каждый цикл, температура,
+    // напряжение и (реже) расход — в медленном слоте, как в multi-PID-профиле.
     if (now - lastSlowPoll >= SLOW_POLL_MS) {
-      cmd = legacyCmds[2 + (slowVoltageNext ? 1 : 0)];  // 0105 / ATRV
-      slowVoltageNext = !slowVoltageNext;
+      cmd = nextSlowCmd();  // 0105 / ATRV / 015E (или 0110)
       lastSlowPoll = now;
     } else {
-      cmd = legacyCmds[cmdPidStep % 2];  // 010C / 010D
+      cmd = legacyCmds[cmdPidStep % 2];  // 010C / 010D по очереди
       cmdPidStep++;
     }
   }
@@ -639,10 +734,16 @@ void obdOnInitStart(const String& addr) {
   pollGap = POLL_GAP_MS;
   pollGoodStreak = 0;
   lastSlowPoll = millis();
-  slowVoltageNext = false;
+  slowStep = 0;   // первый медленный запрос после линка — температура
   clearDtc();
   lastDtcPoll = millis();
   requestDtcSoon = diagMode;  // если диагностика уже открыта — опросим сразу
+  // Новый адаптер — заново проверяем расход: у другой машины 015E/0110 может
+  // поддерживаться, а флаг «нет данных» с прошлого линка к ней не относится.
+  // Круг медленного слота начинается с температуры: на старте важнее показать
+  // ОЖ, чем литры.
+  fuelPoll = FUEL_PID;
+  fuelFails = 0;
   // Если адаптер уже «провалил» 010C0D, не повторяем зондирование при каждой
   // загрузке: оно стоит несколько секунд адаптивной паузы после старта.
   useMultiPid = !storage_get_no_multi_elm().equalsIgnoreCase(addr);

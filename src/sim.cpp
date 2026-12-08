@@ -98,6 +98,10 @@ void defaults() {
   simData.intake_c = 28;
   simData.throttle = 0.0f;
   simData.throttle_rel = 0.0f;
+  // Расход топлива (015E), л/ч: чтобы на экране TRIP можно было проверить
+  // средний расход без адаптера.
+  simData.fuel_lph = 3.2f;
+  simData.hasFuel = true;
   simData.hasLoad = true;
   simData.hasTiming = true;
   simData.hasIntake = true;
@@ -113,11 +117,15 @@ void publish() {
   simData.t_tx_ms = t;
   simData.t_rx_ms = t + 20;
   simData.t_ms = t + 10;
+  // Каждый снимок симуляции несёт свежий расход: в тестовом режиме медленного
+  // слота нет, и без этой метки накопитель счёл бы расход устаревшим.
+  if (simData.hasFuel) simData.fuel_ms = t;
   pending = true;
-  Serial.printf("SIM rpm=%d spd=%d coolant=%d volt=%.1f load=%d adv=%.1f air=%d thr=%d rthr=%d\n",
+  Serial.printf("SIM rpm=%d spd=%d coolant=%d volt=%.1f load=%d adv=%.1f air=%d thr=%d rthr=%d fuel=%.1f\n",
                 simData.rpm, simData.speed_kmh, simData.coolant_c, simData.volt,
                 (int)lroundf(simData.engine_load), simData.timing_adv, simData.intake_c,
-                (int)lroundf(simData.throttle), (int)lroundf(simData.throttle_rel));
+                (int)lroundf(simData.throttle), (int)lroundf(simData.throttle_rel),
+                (double)simData.fuel_lph);
 }
 
 bool lowerEq(const char* a, const char* b) {
@@ -173,6 +181,10 @@ bool setField(const char* tok) {
     // на экране были видны оба канала одновременно.
     simData.throttle_rel = clampFloat((float)atof(val), 0.0f, 100.0f);
     simData.hasThrottleRel = true;
+  } else if (strcmp(key, "fuel") == 0) {
+    // Расход топлива (015E, л/ч) для среднего расхода на экране TRIP.
+    simData.fuel_lph = clampFloat((float)atof(val), 0.0f, 100.0f);
+    simData.hasFuel = true;
   } else {
     return false;
   }
@@ -180,7 +192,7 @@ bool setField(const char* tok) {
 }
 
 void help() {
-  Serial.println("SIM: sim [rpm=3500 spd=60 coolant=88 volt=14.1 load=35 adv=12.5 air=28 thr=21 rthr=15]");
+  Serial.println("SIM: sim [rpm=3500 spd=60 coolant=88 volt=14.1 fuel=3.2 load=35 adv=12.5 air=28 thr=21 rthr=15]");
   Serial.println("SIM: sim 3500 60 88 14.1   (rpm spd coolant volt)");
   Serial.println("SIM: sim on|off|reset|status|help");
   Serial.println("SIM: sim dtc [wait|none|nodata|error|P0133,P0171,...]");
@@ -227,6 +239,12 @@ bool sim_handle_line(const char* line) {
       simData.hasThrottle = true;
       simData.hasThrottleRel = true;
     }
+    // Расход для TRIP: без него средний л/100 км останется прочерком, хотя
+    // остальные поля живые. 3.2 л/ч — примерно холостые Dunk.
+    if (!simData.hasFuel) {
+      simData.fuel_lph = 3.2f;
+      simData.hasFuel = true;
+    }
     publish();
     return true;
   }
@@ -251,11 +269,11 @@ bool sim_handle_line(const char* line) {
     return true;
   }
   if (n == 2 && lowerEq(tok[1], "status")) {
-    Serial.printf("SIM %s rpm=%d spd=%d coolant=%d volt=%.1f load=%d adv=%.1f air=%d thr=%d rthr=%d\n",
+    Serial.printf("SIM %s rpm=%d spd=%d coolant=%d volt=%.1f load=%d adv=%.1f air=%d thr=%d rthr=%d fuel=%.1f\n",
                   active ? "on" : "off", simData.rpm, simData.speed_kmh,
                   simData.coolant_c, simData.volt, (int)lroundf(simData.engine_load),
                   simData.timing_adv, simData.intake_c, (int)lroundf(simData.throttle),
-                  (int)lroundf(simData.throttle_rel));
+                  (int)lroundf(simData.throttle_rel), (double)simData.fuel_lph);
     Serial.printf("SIM dtc override=%d state=%d n=%u\n", dtcOverride ? 1 : 0,
                   (int)simDtc.state, (unsigned)simDtc.count);
     return true;
@@ -341,6 +359,7 @@ bool sim_handle_line(const char* line) {
     if (!simData.hasIntake) { simData.intake_c = 28; simData.hasIntake = true; }
     if (!simData.hasThrottle) { simData.throttle = 0.0f; simData.hasThrottle = true; }
     if (!simData.hasThrottleRel) { simData.throttle_rel = 0.0f; simData.hasThrottleRel = true; }
+    if (!simData.hasFuel) { simData.fuel_lph = 3.2f; simData.hasFuel = true; }
     active = true;
     publish();
     return true;
@@ -360,6 +379,7 @@ bool sim_handle_line(const char* line) {
   if (!simData.hasIntake) { simData.intake_c = 28; simData.hasIntake = true; }
   if (!simData.hasThrottle) { simData.throttle = 0.0f; simData.hasThrottle = true; }
   if (!simData.hasThrottleRel) { simData.throttle_rel = 0.0f; simData.hasThrottleRel = true; }
+  if (!simData.hasFuel) { simData.fuel_lph = 3.2f; simData.hasFuel = true; }
   active = true;
   publish();
   return true;

@@ -19,6 +19,7 @@
 #include "screenshot.h"
 #include "settings.h"
 #include "sim.h"
+#include "trip.h"
 #include "ui.h"
 
 #include <FS.h>
@@ -1337,7 +1338,7 @@ void storage_dump_log_serial(bool all) {
     pos += n;
   }
   Serial.println("\n=== end of log ===");
-  Serial.println("Commands: log - tail, log all - full, log/nlog/logs on|off - recording, clear - reset, sim - test data, nav - ANCS, scr - screenshot, help - hint");
+  Serial.println("Commands: log - tail, log all - full, log/nlog/logs on|off - recording, clear - reset, sim - test data, trip [reset] - trip counters, nav - ANCS, scr - screenshot, help - hint");
   storage_hold_log_rotation(false);
 }
 
@@ -1421,6 +1422,56 @@ static void dumpSdState() {
   drag.close();
 }
 
+// Счётчики текущей поездки для сценариев симуляции: скрипт не может открыть
+// экран глазами, а по этим строкам видно, что реально накопилось.
+static void printTripStats() {
+  const TripStats st = trip_stats();
+  // Пробег печатается тем же правилом, что и на экране: до 100 км — три целых
+  // разряда и десятая («000.9» для 996 м), дальше — целые километры («9999»).
+  // Иначе 996 м выглядят в консоли как «1.00 km», а на экране как «000.9 km», и
+  // сверка сценария идёт с расхождением. Десятая — это (м % 1000) / 100, а не
+  // м / 100: второе дало бы десятки километров под видом десятых («009.9»).
+  char dist[16];
+  if (st.distance_m < 100000u) {
+    snprintf(dist, sizeof(dist), "%03u.%u", (unsigned)(st.distance_m / 1000u),
+             (unsigned)((st.distance_m % 1000u) / 100u));
+  } else {
+    snprintf(dist, sizeof(dist), "%u", (unsigned)(st.distance_m / 1000u));
+  }
+  // Средний расход — тоже как на экране: прочерк, пока он неизвестен.
+  char fuel[16];
+  if (st.fuel_dist_m < 100u || !st.hasFuel) {
+    snprintf(fuel, sizeof(fuel), "--");
+  } else {
+    snprintf(fuel, sizeof(fuel), "%u.%u", (unsigned)(st.avg_l100_x10 / 10u),
+             (unsigned)(st.avg_l100_x10 % 10u));
+  }
+  // Температура и напряжение — с теми же прочерками, что на экране: иначе
+  // «нет данных» печаталось бы как `maxcool=-1000 minvolt=0.0`, и по строке
+  // нельзя было бы отличить отсутствие сэмплов от настоящего нуля.
+  char cool[8];
+  if (st.max_coolant <= COOLANT_NO_DATA) {
+    snprintf(cool, sizeof(cool), "--");
+  } else {
+    snprintf(cool, sizeof(cool), "%d", (int)st.max_coolant);
+  }
+  char volt[8];
+  if (st.min_volt_dv == 0) {
+    snprintf(volt, sizeof(volt), "--");
+  } else {
+    snprintf(volt, sizeof(volt), "%u.%u", (unsigned)(st.min_volt_dv / 10u),
+             (unsigned)(st.min_volt_dv % 10u));
+  }
+  Serial.printf("TRIP dist=%s km (%lu m) time=%u:%02u:%02u avg=%u km/h "
+                "maxspd=%u maxrpm=%u maxcool=%s minvolt=%s fuel=%s l/100km\n",
+                dist, (unsigned long)st.distance_m,
+                (unsigned)(st.engine_ms / 3600000u),
+                (unsigned)((st.engine_ms / 60000u) % 60u),
+                (unsigned)((st.engine_ms / 1000u) % 60u),
+                (unsigned)st.avg_speed, (unsigned)st.max_speed,
+                (unsigned)st.max_rpm, cool, volt, fuel);
+}
+
 // Неблокирующий разбор команд из USB Serial: verb [arg].
 void storage_serial_loop() {
   // 512 байт: команды 'nav note' несут кириллицу в UTF-8 (2 байта на символ),
@@ -1499,14 +1550,25 @@ void storage_serial_loop() {
         if (ui_show_screen(arg)) {
           Serial.printf("view: %s\r\n", arg);
         } else {
-          Serial.println("usage: view dash|drag|diag|nav|phone|elm|about");
+          Serial.println("usage: view dash|trip|drag|diag|nav|phone|elm|about");
+        }
+      } else if (strcmp(verb, "trip") == 0) {
+        // Счётчики поездки: `trip` — напечатать, `trip reset` — обнулить.
+        // Нужно для сценариев симуляции: сброс жестом удержания скрипту
+        // недоступен, а распечатка показывает, что реально накопилось в NVS,
+        // без чтения экрана глазами.
+        if (strcmp(arg, "reset") == 0) {
+          trip_reset();
+          Serial.println("trip: reset");
+        } else {
+          printTripStats();
         }
       } else if (strcmp(verb, "sd") == 0) {
         dumpSdState();
       } else if (strcmp(verb, "help") == 0 || strcmp(verb, "h") == 0) {
         Serial.println("Commands: log, log all, log on|off, nlog on|off, logs [on|off], clear, "
-                       "sd - card state, sim (rpm/spd/coolant/volt), sim off, nav help, "
-                       "view <screen>, scr - screenshot");
+                       "sd - card state, sim (rpm/spd/coolant/volt), sim off, trip [reset], "
+                       "nav help, view <screen>, scr - screenshot");
       } else {
         Serial.println("Unknown command. Type 'help'.");
       }

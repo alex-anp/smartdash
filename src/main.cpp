@@ -24,6 +24,7 @@
 #include "screenshot.h"
 #include "settings.h"
 #include "storage.h"
+#include "trip.h"
 #include "web.h"
 
 // Мост библиотеки ANCS к проекту: радио у ELM327, журналы на microSD, NVS.
@@ -42,6 +43,7 @@ void setup() {
 
   storage_init();   // Открыть NVS до первого чтения сохранённого адреса ELM
   settings_init();  // Загрузить настройки из того же NVS до отрисовки UI
+  trip_init();      // Восстановить счётчики поездки из NVS (экран TRIP)
   // Строку BOOT пишет storage_loop(), когда карта реально смонтирована: в
   // setup() карты ещё нет, монтирование идёт в фоновой задаче.
   Serial.println("SmartDash: 'log', 'log all', 'clear', 'sd', 'sim rpm=... spd=... coolant=... volt=...', 'nav help', 'scr'");

@@ -36,6 +36,7 @@
 #include "snowflake_icon.h"
 #include "storage.h"
 #include "temp_icon.h"
+#include "trip.h"
 #include "web.h"
 
 namespace {
@@ -181,6 +182,7 @@ bool sweep_done = false;
 enum class Screen
 {
   Dash,
+  Trip,
   ElmConnect,
   Drag,
   Diag,
@@ -212,25 +214,27 @@ bool radioHeldByPhone() { return elm_is_paused() && !sim_is_active(); }
 // Навигация разделена по осям и по текущему экрану (ELM/About/Phone — модальные):
 //   с Dash: вверх — ELM Monitor, вниз — About;
 //   с Nav: вверх — Phone Monitor, вниз игнорируется;
-//   горизонтальная карусель: Dash → Drag → Diag → Nav → Dash;
+//   горизонтальная карусель: Dash → Trip → Drag → Diag → Nav → Dash;
 //     свайп влево — вперёд по карусели, свайп вправо — назад;
 //     BOOT всегда крутит вперёд, с модального экрана уходит на Dash;
 //   с ELM Monitor и Phone Monitor: вниз — вернуться туда, откуда пришли;
 //   с About: вверх — Dash;
-//   на Drag/Diag/Nav вертикальные свайпы игнорируются: на Drag это прервало бы
-//   замер, на Diag и Nav открывать по вертикали нечего.
+//   на Trip/Drag/Diag/Nav вертикальные свайпы игнорируются: на Drag это прервало
+//   бы замер, на Trip долгое нажатие — сброс поездки, на Diag и Nav открывать
+//   по вертикали нечего.
 // Пока радио у телефона (индикатор «ELM OFF»), карусель сжимается до Dash ↔ Nav:
-// Drag и Diag без OBD показывать нечего.
+// Trip, Drag и Diag без OBD показывать нечего.
 Screen carouselMainScreen(Screen s, bool forward) {
   if (radioHeldByPhone()) {
     // Из Dash в любую сторону — Nav, из Nav назад — Dash. Со «лишнего» экрана
-    // (Drag/Diag) уводим на Dash: он не должен оставаться доступным.
+    // (Trip/Drag/Diag) уводим на Dash: он не должен оставаться доступным.
     if (s == Screen::Dash) return Screen::Nav;
     return Screen::Dash;
   }
   if (s == Screen::Dash)
-    return forward ? Screen::Drag : Screen::Nav;
-  if (s == Screen::Drag) return forward ? Screen::Diag : Screen::Dash;
+    return forward ? Screen::Trip : Screen::Nav;
+  if (s == Screen::Trip) return forward ? Screen::Drag : Screen::Dash;
+  if (s == Screen::Drag) return forward ? Screen::Diag : Screen::Trip;
   if (s == Screen::Diag)
     return forward ? Screen::Nav : Screen::Drag;
   if (s == Screen::Nav)
@@ -252,11 +256,14 @@ bool dragScreenDirty = true;
 DragState lastDragState = DragState::Disabled;
 bool dragSampleSeen = false;  // был ли хотя бы один сэмпл именно на экране Drag
 
+// Экран поездки: полный кадр стоит 252 КБ по QSPI, поэтому перерисовка идёт не
+// по таймеру, а по изменению видимого изображения (ключ — TripDrawKey ниже).
+bool tripScreenDirty = true;
+
 // Экран диагностики обновляется редко: DTC приходит раз в 5 с, остальные
 // значения — те же снимки OBD, что и на Dash. Полный кадр раз в 250 мс.
 uint32_t lastDiagDraw = 0;
 bool diagScreenDirty = true;
-
 // Три точки «поиска» сменяются каждые 260 мс. Та же фаза используется для точек
 // в заголовке ELM Monitor; drawn_dot_phase нужен для частичной перерисовки.
 constexpr uint32_t DOT_PERIOD_MS = 260;
@@ -2128,6 +2135,389 @@ void draw_drag_screen() {
   flush();
 }
 
+// --- Экран поездки (Trip) --------------------------------------------------
+// Компоновка выросла из внешнего референса (360x360, в репозиторий не входит), но
+// переставлена под то, что реально нужно в дороге:
+//
+//             TRIP MOD
+//            018.1 km          <- пробег, золотом, seven-segment
+//   ─────────────────────     <- разделитель
+//    104      58      6.2
+//   MAX km/h  AVG km/h  AVG L/100km
+//    0:21          5241
+//  ENGINE TIME    MAX RPM
+//    108°        14.1
+//  MAX COOLANT  MIN VOLTS
+//       HOLD TO RESET
+//     SWIPE L/R - DASH
+//
+// Первая строка — три колонки, потому что скорость и расход нужны чаще всего и
+// стоят рядом; время двигателя и обороты — вторая, температура и напряжение —
+// третья. Бейджа источника (● DEMO / ELM OK) больше нет: заголовок экрана
+// постоянный, как «DRAG MOD» на замере, а «нет данных» и так видно по прочеркам.
+// Нижняя дуга с батареей заменена подсказкой про свайпы: уровня топлива/заряда
+// в OBD у Dunk нет, а рисовать выдуманный остаток бака нельзя.
+//
+// Пробег набран тем же процедурным seven-segment рендером, что скорость на Dash
+// и таймер на Drag (draw_seg_digit()): это единственное «приборное» число на
+// экране, и оно держит тот же вид, что остальные показания прибора. Остальные
+// значения идут обычными шрифтами LovyanGFX: на TRIP важен не «приборный» вид,
+// а плотность — семь значений в три строки влезают только так. Font4 (26 px) для
+// значений и Font0 (6x8) для подписей дают ту же плотность, что на картинке.
+// #D4A448 из референса в RGB565 — 0xD529 (213,165,74). Простое усечение
+// 0xD4A4 дало бы (213,149,32): в 565 зелёный занимает 6 бит, и промах на
+// единицу младшего бита выглядит как −16 по зелёному, то есть оранжевый
+// вместо золотого.
+constexpr uint16_t TRIP_GOLD = 0xD529;
+constexpr uint16_t TRIP_LABEL = 0x8410;     // подписи, как на Diag
+constexpr uint16_t TRIP_RED = TFT_RED;      // перегрев/просадка, как на Dash
+// Колонки. В первой строке их три, в остальных — две. Центры нижних рядов взяты
+// с референса (там подписи занимают x≈77…155 и ≈214…273, то есть 116 и 243);
+// три колонки делят экран ровно: 72 / 180 / 288, средняя под пробегом.
+constexpr int TRIP_COL_1 = 72;
+constexpr int TRIP_COL_2 = 180;
+constexpr int TRIP_COL_3 = 288;
+constexpr int TRIP_COL_L = 116;
+constexpr int TRIP_COL_R = 243;
+// Ряды сетки. Шаг 56 px, подпись — на 22 px ниже значения (Font4 занимает
+// 26 px, Font0 — 8 px): между подписью ряда и значением следующего остаётся
+// 18 px. Строки расхода больше нет — расход переехал в первую строку, поэтому
+// сетка может дышать свободнее, чем в референсе.
+constexpr int TRIP_ROW1_Y = 140;
+constexpr int TRIP_ROW1_LABEL_Y = 162;
+constexpr int TRIP_ROW2_Y = 194;
+constexpr int TRIP_ROW2_LABEL_Y = 216;
+constexpr int TRIP_ROW3_Y = 248;
+constexpr int TRIP_ROW3_LABEL_Y = 270;
+// Подсказки под сеткой. Между подписью последнего ряда (270) и «HOLD TO RESET»
+// остаётся 28 px — заметно больше, чем между рядами, иначе подсказка читалась
+// бы как ещё одна подпись сетки. Ниже 328 «SWIPE L/R - DASH» уже подходит к
+// круглой маске: на y=328 ширина хорды 210 px при ширине текста 96.
+constexpr int TRIP_HOLD_Y = 308;
+constexpr int TRIP_SWIPE_Y = 328;
+// Удержание для сброса. Короче 800 мс срабатывало бы от случайного касания,
+// дольше — палец успевал бы устать и экран казался «неживым». 1200 мс.
+constexpr uint32_t TRIP_HOLD_MS = 1200;
+// Порог, после которого подсказка начинает реагировать («KEEP HOLDING»).
+// Он меньше порога сброса намеренно: иначе текст менялся бы ровно в тот
+// момент, когда палец уже можно отпускать, и все 1.2 с ожидания выглядели бы
+// как «ничего не происходит». 400 мс — дольше обычного тапа, поэтому короткое
+// касание подсказку не мигает.
+constexpr uint32_t TRIP_HOLD_HINT_MS = 400;
+// Допуск смещения пальца за время удержания. Больше TAP_MAX_SHIFT (24): за
+// 1.2 с рука сдвигается, но это ещё не свайп.
+constexpr int TRIP_HOLD_SHIFT = 40;
+
+// Состояние удержания на экране поездки. Сброс срабатывает на отпускании,
+// поэтому подсказка ведёт палец в три шага: Idle — обычный текст, Hint —
+// «держи дальше», Ready — «можно отпускать». Считается по текущему положению
+// пальца, а не защёлкивается: увести палец в сторону — значит передумать, и
+// подсказка это сразу показывает.
+enum class TripHold { Idle, Hint, Ready };
+
+// Пробег — ровно тот же процедурный seven-segment рендер, что таймер на экране
+// замера: цифра 24×36, сегмент 4 px, шаг между цифрами 3 px, знакоместо точки
+// 12 px (как у '.' в draw_seg_line). Поле постоянной ширины — четыре разряда и
+// точка между третьим и четвёртым: до 100 км показываются целые километры и
+// десятые («018.1»), дальше целые километры («9999»). Точка занимает своё
+// знакоместо и в целом режиме тоже, иначе группа цифр прыгала бы вбок на первой
+// же сотне.
+constexpr int TRIP_SEG_W = 24;
+constexpr int TRIP_SEG_H = 36;
+constexpr int TRIP_SEG_T = 4;
+constexpr int TRIP_SEG_GAP = 3;    // как у разрядов таймера на Drag
+constexpr int TRIP_SEG_DOT = 12;   // знакоместо точки, как у '.' в draw_seg_line
+constexpr int TRIP_SEG_Y = 75;     // центр цифр по вертикали
+
+// Разряды и режим поля. Ведущие нули не выбрасываются и не гаснут: под ними
+// остаются серые нули, поэтому поле одной ширины и не читается как пустое
+// (просто погашенные сегменты, как у разрядов таймера на Drag, дали бы «.9»
+// вместо «000.9»). Золотом горит первая ненулевая цифра и всё правее неё; при
+// нулевом счётчике не горит ничего, кроме десятых.
+void drawTripDistance(lgfx::LGFX_Device& d, uint32_t meters, int centerX) {
+  uint8_t digit[4];
+  bool tenths;
+  if (meters < 100000u) {
+    const uint32_t kms = meters / 1000u;   // 0…99
+    digit[0] = 0;                          // сотни всегда нуль: поле не уже
+    digit[1] = (uint8_t)((kms / 10u) % 10u);
+    digit[2] = (uint8_t)(kms % 10u);
+    digit[3] = (uint8_t)((meters % 1000u) / 100u);
+    tenths = true;
+  } else {
+    uint32_t kms = meters / 1000u;
+    if (kms > 9999u) kms = 9999u;   // переполнение снимает уже накопитель
+    digit[0] = (uint8_t)((kms / 1000u) % 10u);
+    digit[1] = (uint8_t)((kms / 100u) % 10u);
+    digit[2] = (uint8_t)((kms / 10u) % 10u);
+    digit[3] = (uint8_t)(kms % 10u);
+    tenths = false;
+  }
+
+  // Ведущие нули не гаснут совсем, а рисуются серым нулём: так поле всегда
+  // одной ширины и не читается как «пусто». Активной (золотой) считается
+  // последняя цифра всегда — без неё нулевой пробег выглядел бы как погашенное
+  // поле, — и любая цифра правее первой ненулевой.
+  int firstInk = 3;
+  for (int i = 0; i < 3; ++i) {
+    if (digit[i] != 0) {
+      firstInk = i;
+      break;
+    }
+  }
+
+  static const char* const units = "km";
+  constexpr int UNIT_GAP = 8;
+  // Поле центрируется по цифрам, а не по всей группе с подписью: цифры — это
+  // показание, и они должны стоять ровно под заголовком, как скорость на Dash.
+  // Иначе «km» шириной 14 px сдвигает всё поле на 11 px влево, и число
+  // выглядит сбитым (заметно на глаз именно из-за симметрии с заголовком).
+  const int fieldW = 4 * TRIP_SEG_W + 3 * TRIP_SEG_GAP + TRIP_SEG_DOT;
+  const int left = centerX - fieldW / 2;
+  const int top = TRIP_SEG_Y - TRIP_SEG_H / 2;
+  constexpr int STEP = TRIP_SEG_W + TRIP_SEG_GAP;
+
+  for (int i = 0; i < 4; ++i) {
+    const int x = left + i * STEP + (i == 3 ? TRIP_SEG_DOT : 0);
+    const bool leadZero = i < firstInk && digit[i] == 0;
+    draw_seg_digit(d, x, top, TRIP_SEG_W, TRIP_SEG_H, TRIP_SEG_T,
+                   leadZero ? 0 : digit[i], leadZero ? TRIP_LABEL : TRIP_GOLD,
+                   DRAG_SEG_OFF);
+  }
+  if (tenths) {
+    // Точка по нижней кромке цифр, как '.' в draw_seg_line. Цвет всегда
+    // золотой: она стоит между целой частью и десятыми, а десятые — последний
+    // разряд поля, то есть ведущим нулём быть не могут.
+    d.fillCircle(left + 3 * STEP + TRIP_SEG_DOT / 2,
+                 top + TRIP_SEG_H - TRIP_SEG_T / 2, TRIP_SEG_T / 2, TRIP_GOLD);
+  }
+
+  // «km» обычным шрифтом и серым, как подписи сетки: единицы — не показание.
+  // Font2 (16 px), а не Font4: при тех же 24×36 у цифр подпись Font4 (26 px)
+  // была почти в высоту цифры и спорила с показанием. По нижней кромке цифр:
+  // чернила Font2 занимают строки 3…14 из 16, поэтому центр строки на 6 px
+  // выше низа цифр.
+  d.setTextColor(TRIP_LABEL, TFT_BLACK);
+  d.setTextDatum(lgfx::middle_left);
+  d.drawString(units, left + fieldW + UNIT_GAP, top + TRIP_SEG_H - 6, &fonts::Font2);
+  d.setTextDatum(lgfx::middle_center);
+}
+
+// Время работы двигателя референс показывает как «0:21» — минуты и секунды
+// с ведущим нулём в минутах. После часа — «1:02:03», чтобы не терять часы.
+void formatTripTime(uint32_t ms, char* out, size_t len) {
+  const uint32_t total_s = ms / 1000u;
+  const uint32_t s = total_s % 60u;
+  const uint32_t m = (total_s / 60u) % 60u;
+  const uint32_t h = total_s / 3600u;
+  if (h) {
+    snprintf(out, len, "%u:%02u:%02u", (unsigned)h, (unsigned)m, (unsigned)s);
+  } else {
+    snprintf(out, len, "%u:%02u", (unsigned)m, (unsigned)s);
+  }
+}
+
+// Значения сетки. Номера kind общие с tripValueMissing() и таблицей TRIP_CELLS:
+// 0 — время, 1 — средняя скорость, 2 — максимальная, 3 — максимальные обороты,
+// 4 — температура, 5 — напряжение, 6 — средний расход.
+// Скорости целые км/ч без единиц, они в подписи; вольты и расход — с одной
+// десятой, как на Dash.
+void formatTripValue(int kind, const TripStats& st, char* out, size_t len) {
+  switch (kind) {
+    case 0: formatTripTime(st.engine_ms, out, len); break;
+    case 1: snprintf(out, len, "%u", (unsigned)st.avg_speed); break;
+    case 2: snprintf(out, len, "%u", (unsigned)st.max_speed); break;
+    // Обороты — просто числом, без разделителя тысяч: запятая в «5,241»
+    // читалась как часть числа в плотной сетке (как десятичный разделитель у
+    // вольт и расхода рядом), а на приборке такое разделение не принято.
+    case 3: snprintf(out, len, "%u", (unsigned)st.max_rpm); break;
+    case 4: snprintf(out, len, "%d", (int)st.max_coolant); break;
+    case 6:
+      snprintf(out, len, "%u.%u", (unsigned)(st.avg_l100_x10 / 10u),
+               (unsigned)(st.avg_l100_x10 % 10u));
+      break;
+    default:  // 5 — MIN VOLTS
+      snprintf(out, len, "%u.%u", (unsigned)(st.min_volt_dv / 10),
+               (unsigned)(st.min_volt_dv % 10));
+      break;
+  }
+}
+
+// Значение ещё не накоплено: прочерк вместо нуля. Ноль как «максимум» выглядит
+// как показание, а не как отсутствие данных. Пока не пришло ни одного сэмпла,
+// прочерк у всех полей: поездка могла быть только что сброшена, но могла и не
+// начаться — отличить это по нулям нельзя, а врать «0 км/ч» не нужно.
+bool tripValueMissing(int kind, const TripStats& st) {
+  switch (kind) {
+    case 4: return st.max_coolant <= COOLANT_NO_DATA;
+    case 5: return st.min_volt_dv == 0;
+    case 0: return st.engine_ms == 0;
+    // Расход неизвестен, пока не набралось 100 м с известным расходом или пока
+    // ЭБУ вообще не отдаёт 015E/0110. Ноль при известном расходе — честное
+    // «0.0»: двигатель работал, машина не ехала.
+    case 6: return st.fuel_dist_m < 100u || !st.hasFuel;
+    default:
+      return st.engine_ms == 0 && st.max_rpm == 0 && st.distance_m == 0;
+  }
+}
+
+// Ключ «что сейчас видно на экране». Счётчики меняются на каждом сэмпле
+// (пробег — по метрам), а полный кадр стоит 252 КБ по QSPI: перерисовываем
+// только когда изменилось само изображение, то есть видимая десятая километра,
+// секунда времени или любой из максимумов.
+struct TripDrawKey {
+  uint32_t dist100;  // пробег в сотнях метров — то, что видно на экране
+  uint32_t seconds;  // время двигателя
+  uint16_t max_speed;
+  uint16_t max_rpm;
+  int16_t max_coolant;
+  uint16_t min_volt_dv;
+  uint16_t fuel_x10;
+  bool hasFuel;      // прочерк меняется на число и при нулевом avg_l100_x10
+  uint8_t avg_speed;
+};
+
+// Источник данных (ELM/симуляция/нет связи) в ключ не входит: на экране его
+// больше не видно, а «нет данных» и так выражается прочерками. Иначе кадр
+// перерисовывался бы при каждом переподключении адаптера впустую.
+TripDrawKey trip_draw_key(const TripStats& st) {
+  TripDrawKey k;
+  k.dist100 = st.distance_m / 100u;
+  k.seconds = st.engine_ms / 1000u;
+  k.max_speed = st.max_speed;
+  k.max_rpm = st.max_rpm;
+  k.max_coolant = st.max_coolant;
+  k.min_volt_dv = st.min_volt_dv;
+  // Меньше 100 м с известным расходом на экране выглядит как «--», поэтому всё
+  // это в ключе одно состояние: иначе кадр перерисовывался бы от каждой десятой
+  // литра, пока значение ещё не показывается.
+  k.fuel_x10 = st.fuel_dist_m < 100u ? 0 : st.avg_l100_x10;
+  k.hasFuel = st.hasFuel;
+  k.avg_speed = st.avg_speed;
+  return k;
+}
+
+bool sameTripKey(const TripDrawKey& a, const TripDrawKey& b) {
+  return a.dist100 == b.dist100 && a.seconds == b.seconds &&
+         a.max_speed == b.max_speed && a.max_rpm == b.max_rpm &&
+         a.max_coolant == b.max_coolant && a.min_volt_dv == b.min_volt_dv &&
+         a.fuel_x10 == b.fuel_x10 && a.hasFuel == b.hasFuel &&
+         a.avg_speed == b.avg_speed;
+}
+
+// Что нарисовано сейчас. Полный кадр — 252 КБ из PSRAM по QSPI, поэтому экран
+// перерисовывается не по таймеру, а когда меняется видимое изображение; один
+// лишний кадр нужен при входе, сбросе и смене состояния «держим для сброса».
+TripDrawKey drawnTripKey;
+bool drawnTripKeyValid = false;
+TripHold drawnTripHold = TripHold::Idle;
+
+TripHold tripHoldState() {
+  if (screen() != Screen::Trip || !touch.pressed) return TripHold::Idle;
+  const int32_t dx = touch.x - touch.startX;
+  const int32_t dy = touch.y - touch.startY;
+  const int32_t adx = dx < 0 ? -dx : dx;
+  const int32_t ady = dy < 0 ? -dy : dy;
+  if (adx >= TRIP_HOLD_SHIFT || ady >= TRIP_HOLD_SHIFT) return TripHold::Idle;
+  const uint32_t held = millis() - touch.startedAt;
+  if (held >= TRIP_HOLD_MS) return TripHold::Ready;
+  return held >= TRIP_HOLD_HINT_MS ? TripHold::Hint : TripHold::Idle;
+}
+
+// Одна ячейка сетки: что за показатель, где стоит и как подписан. Таблица вместо
+// двух вложенных циклов, потому что строки разной длины (3 + 2 + 2): раскладка
+// читается целиком, а не собирается из i % 2 и i / 2.
+struct TripCell {
+  int kind;         // индекс в formatTripValue()/tripValueMissing()
+  int x;            // центр колонки
+  int y;            // центр значения
+  int labelY;       // центр подписи
+  const char* text; // подпись
+};
+
+// Порядок строк — «что нужнее в дороге»: скорость и расход сверху, время
+// двигателя и пиковые обороты под ними, температура и питание внизу.
+constexpr TripCell TRIP_CELLS[] = {
+    {2, TRIP_COL_1, TRIP_ROW1_Y, TRIP_ROW1_LABEL_Y, "MAX km/h"},
+    {1, TRIP_COL_2, TRIP_ROW1_Y, TRIP_ROW1_LABEL_Y, "AVG km/h"},
+    {6, TRIP_COL_3, TRIP_ROW1_Y, TRIP_ROW1_LABEL_Y, "AVG L/100km"},
+    {0, TRIP_COL_L, TRIP_ROW2_Y, TRIP_ROW2_LABEL_Y, "ENGINE TIME"},
+    {3, TRIP_COL_R, TRIP_ROW2_Y, TRIP_ROW2_LABEL_Y, "MAX RPM"},
+    {4, TRIP_COL_L, TRIP_ROW3_Y, TRIP_ROW3_LABEL_Y, "MAX COOLANT"},
+    {5, TRIP_COL_R, TRIP_ROW3_Y, TRIP_ROW3_LABEL_Y, "MIN VOLTS"},
+};
+
+void draw_trip_screen() {
+  auto& d = g();
+  const TripStats st = trip_stats();
+  const TripHold hold = tripHoldState();
+
+  d.fillScreen(TFT_BLACK);
+  d.setTextDatum(middle_center);
+
+  // Заголовок постоянный, как «DRAG MOD» на экране замера: MOD — от «mode».
+  // Бейджа источника (● DEMO / ELM OK / NO DATA) нет: он занимал строку ради
+  // одного слова, а «нет данных» и так видно по прочеркам вместо чисел.
+  d.setTextColor(TFT_WHITE, TFT_BLACK);
+  d.drawString("TRIP MOD", SCREEN_CENTER_X, 24, 2);
+
+  // Пробег — процедурный seven-segment того же размера, что таймер на экране
+  // замера (см. drawTripDistance()). Центр 75: цифры идут 57…93, то есть по
+  // 17 px до заголовка (он доходит до 40) и до разделителя на 110 — число стоит
+  // ровно посередине оставшейся полосы.
+  drawTripDistance(d, st.distance_m, SCREEN_CENTER_X);
+
+  d.drawFastHLine(70, 110, 220, 0x2104);
+
+  for (const TripCell& cell : TRIP_CELLS) {
+    char val[16];
+    uint16_t color = TFT_WHITE;
+    if (tripValueMissing(cell.kind, st)) {
+      snprintf(val, sizeof(val), "--");
+      color = TRIP_LABEL;
+    } else {
+      formatTripValue(cell.kind, st, val, sizeof(val));
+      // Красный только там, где он значит проблему: перегрев и просадка
+      // питания по тем же порогам, что иконки на главном экране.
+      if (cell.kind == 4 && st.max_coolant > gSettings.coolantHigh) color = TRIP_RED;
+      if (cell.kind == 5 &&
+          st.min_volt_dv < (uint16_t)lroundf(gSettings.voltLow * 10.0f))
+        color = TRIP_RED;
+    }
+    d.setTextColor(color, TFT_BLACK);
+    d.drawString(val, cell.x, cell.y, &fonts::Font4);
+    // Знак «°» у температуры — цветом значения, как на Dash: он часть числа, а
+    // не подписи. Font4 рисует отдельный символ градуса как «?», поэтому кружок
+    // дорисовывается вручную справа от цифр.
+    if (cell.kind == 4 && !tripValueMissing(4, st)) {
+      const int w = d.textWidth(val, &fonts::Font4);
+      d.drawCircle(cell.x + w / 2 + 5, cell.y - 9, 4, color);
+      d.drawCircle(cell.x + w / 2 + 5, cell.y - 9, 3, color);
+    }
+    d.setTextColor(TRIP_LABEL, TFT_BLACK);
+    d.drawString(cell.text, cell.x, cell.labelY, 1);
+  }
+
+  // Сброс — удержанием, поэтому подсказка стоит под данными, а не кнопкой:
+  // случайное касание не должно обнулять поездку. Пока палец на экране, текст
+  // проходит три состояния, чтобы 1.2 с ожидания не выглядели как «экран не
+  // отвечает»: сначала приглашение, потом «держи дальше», и только когда
+  // отпускание уже сбросит — «отпускай».
+  static const char* const holdText[3] = {"HOLD TO RESET", "KEEP HOLDING", "RELEASE NOW"};
+  const bool holdReady = hold == TripHold::Ready;
+  d.setTextColor(holdReady ? TFT_ORANGE : TRIP_LABEL, TFT_BLACK);
+  d.drawString(holdText[(int)hold], SCREEN_CENTER_X, TRIP_HOLD_Y, 1);
+  d.setTextColor(0x4208, TFT_BLACK);
+  d.drawString("SWIPE L/R - DASH", SCREEN_CENTER_X, TRIP_SWIPE_Y, 1);
+
+  // Запоминаем, что попало в кадр: следующий такт сравнит с этим ключом и не
+  // станет перерисовывать экран, пока значения не изменились.
+  drawnTripKey = trip_draw_key(st);
+  drawnTripKeyValid = true;
+  drawnTripHold = hold;
+  flush();
+}
+
 // --- Экран диагностики -----------------------------------------------------
 // Компоновка повторяет приборную панель:
 //   - в центре окружность диаметром в половину экрана (r=90) — статус DTC;
@@ -2845,11 +3235,22 @@ void resetDragRun() {
   draw_drag_screen();
 }
 
+// Удержание на экране поездки: палец больше TRIP_HOLD_MS в любой точке экрана
+// сбрасывает счётчики. Отдельного тап-обработчика нет: сброс — не то действие,
+// которое стоит вешать на случайное короткое касание.
+void resetTripRun() {
+  trip_reset();
+  // Кадр рисуется здесь же, и draw_trip_screen() оставляет актуальный
+  // drawnTripKey: ui_loop() в этом такте увидит совпадение и не выведет второй
+  // полный кадр (252 КБ по QSPI).
+  draw_trip_screen();
+}
+
 // Опрос CST816S. Свайп >=60 px за 1 с:
 //   вверх с Dash — ELM Monitor, вниз с Dash — About (бывший Settings);
 //   вверх с Nav — Phone Monitor, вниз с Nav игнорируется;
 //   вниз с ELM Monitor и Phone Monitor — назад, вверх с About — Dash;
-//   влево — вперёд по карусели Dash → Drag → Diag → Nav → Dash, вправо — назад.
+//   влево — вперёд по карусели Dash → Trip → Drag → Diag → Nav → Dash, вправо — назад.
 //   С Drag/Diag/Nav вертикальные свайпы игнорируются, на модалках карусели нет.
 // Диагонали — тоже.
 void poll_touch() {
@@ -2938,6 +3339,20 @@ void poll_touch() {
   // прыжок к краю.
   const bool secondTap = touch.lastTapAt && now - touch.lastTapAt <= 400;
   const bool sameHalf = touch.lastTapLeft == (touch.startX < SCREEN_CENTER_X);
+  // Удержание на Trip. Сброс выполняется на отпускании, а не в момент порога:
+  // так палец сначала видит подсказку RELEASE NOW, а увести палец в сторону до
+  // отпускания — значит передумать. Условие пересчитывается по конечному
+  // положению пальца, поэтому «отмена» работает буквально.
+  if (screen() == Screen::Trip && now - touch.startedAt >= TRIP_HOLD_MS &&
+      adx < TRIP_HOLD_SHIFT && ady < TRIP_HOLD_SHIFT) {
+    // Касание не должно заодно засчитаться тапом и попасть в серию двойных.
+    touch.lastTapAt = 0;
+    touch.lastTapLeft = false;
+    touch.lastClick = now;
+    SD_LOGln("[UI] trip reset (hold)");
+    resetTripRun();
+    return;
+  }
   if (isTap && screen() != Screen::Drag && screen() != Screen::Nav) {
     touch.lastTapAt = 0;
     touch.lastTapLeft = false;
@@ -2971,7 +3386,8 @@ void poll_touch() {
 }
 
 // Пин BOOT — резервная кнопка: с модального экрана (ELM/About) уходит
-// на дашборд, иначе делает один шаг вперёд по карусели (Dash→Drag→Diag→Dash).
+// на дашборд, иначе делает один шаг вперёд по карусели
+// (Dash→Trip→Drag→Diag→Nav→Dash).
 void poll_button() {
   static bool last = true;
   bool level = digitalRead(BTN_PIN) == LOW;
@@ -3055,6 +3471,13 @@ void switchScreen(Screen next) {
     dragScreenDirty = false;
     lastDragDraw = millis();
     draw_drag_screen();
+  } else if (screen() == Screen::Trip) {
+    // Экран поездки не меняет профиль опроса: ему нужны те же обороты,
+    // скорость, температура, напряжение и (реже) расход, что и главному экрану.
+    // Кадр рисуется здесь же и оставляет актуальный drawnTripKey, поэтому
+    // флаг valid не сбрасываем: иначе ui_loop() вывел бы второй полный кадр.
+    tripScreenDirty = false;
+    draw_trip_screen();
   } else if (screen() == Screen::Diag) {
     // Race и diag взаимно исключаются в elmTask: race важнее для замера.
     elm_set_diag_mode(true);
@@ -3136,6 +3559,9 @@ void ui_init() {
   dragScreenDirty = true;
   lastDragState = DragState::Disabled;
   dragSampleSeen = false;
+  tripScreenDirty = true;
+  drawnTripKeyValid = false;
+  drawnTripHold = TripHold::Idle;
   lastDiagDraw = 0;
   diagScreenDirty = true;
   diagInvalidate();
@@ -3254,6 +3680,7 @@ void ui_loop() {
     else if (screen() == Screen::PhoneConnect)
       phoneScreenDirty = true;
     else if (screen() == Screen::Drag) dragScreenDirty = true;
+    else if (screen() == Screen::Trip) tripScreenDirty = true;
     else if (screen() == Screen::Diag) {
       // От настроек зависят цвета и шкала RPM: экран собирается заново.
       diagInvalidate();
@@ -3282,19 +3709,30 @@ void ui_loop() {
   if (haveSample) {
     cur = sample;
     dirty = true;
+    // Поездка копится непрерывно, независимо от открытого экрана: счётчики не
+    // должны обнуляться от того, что пользователь ушёл на Dash или Drag.
+    // Расход приходит редко (раз в 5 с, медленный слот), флаг hasFuel отделяет
+    // «PID не поддерживается» от честного нуля.
+    trip_feed(cur.t_ms, cur.speed_kmh, cur.rpm, cur.coolant_c, cur.volt, cur.connected,
+              cur.fuel_lph, cur.hasFuel, cur.fuel_ms);
   }
+  // Раз в 30 с счётчики уходят в NVS: пробег меняется на каждом сэмпле, и
+  // писать его в флеш чаще нельзя.
+  trip_tick(now);
 
   t = micros();
   const Screen screenBeforeInput = screen();
   poll_touch();
   poll_button();
-  // Радио у телефона («ELM OFF»): Drag и Diag без OBD бессмысленны, а свайпами
-  // обратно на них уже не попасть (carouselMainScreen()). Если экран открыт в
-  // этот момент, уводим его на Dash. switchScreen() на том же экране сразу
-  // выходит, поэтому проверка на каждом такте ничего не стоит.
-  if (radioHeldByPhone() && (screen() == Screen::Drag || screen() == Screen::Diag)) {
+  // Радио у телефона («ELM OFF»): Trip, Drag и Diag без OBD бессмысленны, а
+  // свайпами обратно на них уже не попасть (carouselMainScreen()). Если экран
+  // открыт в этот момент, уводим его на Dash. switchScreen() на том же экране
+  // сразу выходит, поэтому проверка на каждом такте ничего не стоит.
+  if (radioHeldByPhone() && (screen() == Screen::Trip || screen() == Screen::Drag ||
+                             screen() == Screen::Diag)) {
     storage_log("UI screen: phone holds radio, leave %s",
-                screen() == Screen::Drag ? "drag" : "diag");
+                screen() == Screen::Trip ? "trip"
+                                         : (screen() == Screen::Drag ? "drag" : "diag"));
     switchScreen(Screen::Dash);
   }
   perf_add(PERF_UI_INPUT, micros() - t);
@@ -3308,8 +3746,9 @@ void ui_loop() {
   // Отмечаем конец анимации, чтобы вернуться к частичному выводу кадра.
   if (connected && !sweep_done) sweep_done = true;
 
-  // На Drag и Diag стартовая анимация не нужна: там свои данные или ELM.
-  if (screen() != Screen::Drag && screen() != Screen::Diag && !connected && !sweep_done &&
+  // На Drag, Diag и Trip стартовая анимация не нужна: там свои данные или ELM.
+  if (screen() != Screen::Drag && screen() != Screen::Diag && screen() != Screen::Trip &&
+      !connected && !sweep_done &&
       now - last_sweep_ms >= SWEEP_INTERVAL_MS) {
     last_sweep_ms = now;
 
@@ -3341,7 +3780,8 @@ void ui_loop() {
   }
 
   if ((!connected || screen() == Screen::ElmConnect) && screen() != Screen::Drag &&
-      screen() != Screen::Diag && now - last_dot_ms >= DOT_PERIOD_MS) {
+      screen() != Screen::Diag && screen() != Screen::Trip &&
+      now - last_dot_ms >= DOT_PERIOD_MS) {
     last_dot_ms = now;
     dot_phase = (dot_phase + 1) % 3;
     dirty = true;
@@ -3441,6 +3881,17 @@ void ui_loop() {
       dragScreenDirty = false;
       draw_drag_screen();
     }
+  } else if (screen() == Screen::Trip) {
+    // Перерисовка по изменению видимого изображения, а не по таймеру: пока
+    // счётчики не менялись, экран трогать не нужно. Отдельно ловится каждое из
+    // трёх состояний удержания — подсказка про сброс меняет цвет и текст.
+    const TripHold hold = tripHoldState();
+    const TripDrawKey key = trip_draw_key(trip_stats());
+    if (!drawnTripKeyValid || tripScreenDirty || hold != drawnTripHold ||
+        !sameTripKey(key, drawnTripKey)) {
+      tripScreenDirty = false;
+      draw_trip_screen();
+    }
   } else if (screen() == Screen::Diag) {
     // На всякий случай держим флаг включённым: если ELM инициализировался уже
     // после входа на экран, профиль применится на ближайшем такте elmTask.
@@ -3508,6 +3959,7 @@ bool ui_show_screen(const char *name)
     Screen screen;
   } map[] = {
       {"dash", Screen::Dash},
+      {"trip", Screen::Trip},
       {"drag", Screen::Drag},
       {"diag", Screen::Diag},
       {"nav", Screen::Nav},

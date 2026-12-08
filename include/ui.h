@@ -24,6 +24,14 @@ struct DashData {
   // Относительное положение дросселя (0145) — отдельный PID от абсолютного
   // 0111: у Honda это разные каналы, и их нули не совпадают.
   float throttle_rel = 0.0f;
+  // Расход топлива для экрана TRIP: 015E (L/h) или, если ЭБУ его не отдаёт,
+  // расчёт по 0110 (MAF, г/с). Флаг отделяет честный ноль от «данных нет», а
+  // fuel_ms — момент реального ответа по расходу: снимок дашборда повторяет
+  // последнее значение на каждом быстром сэмпле, и по одному hasFuel нельзя
+  // понять, свежее оно или нет.
+  float fuel_lph = 0.0f;
+  uint32_t fuel_ms = 0;
+  bool hasFuel = false;
   bool hasLoad = false;
   bool hasTiming = false;
   bool hasIntake = false;
@@ -45,10 +53,10 @@ void ui_settings_changed();                  // Веб изменил настр
 void ui_web_state_changed();                 // Радио WEB поднялось/опустилось: обновить About
 void ui_loop();                              // Опрос ввода, анимация, тикер и рендер активного экрана
 
-// Отладочный переход на экран по имени: dash / drag / diag / nav / about / elm /
-// phone (команда `view <name>` в USB Serial). Глагол не `screen`: тот уже занят
-// как alias выгрузки кадра в screenshot_handle_line(). Нужен, чтобы снять новый
-// экран через tools/screenshot.py без тапов пальцем.
+// Отладочный переход на экран по имени: dash / trip / drag / diag / nav / about /
+// elm / phone (команда `view <name>` в USB Serial). Глагол не `screen`: тот уже
+// занят как alias выгрузки кадра в screenshot_handle_line(). Нужен, чтобы снять
+// новый экран через tools/screenshot.py без тапов пальцем.
 bool ui_show_screen(const char* name);
 
 // Прямой доступ к готовому кадру в PSRAM — только для отладки (выгрузка
