@@ -12,6 +12,13 @@
  * редкость PID не влияет: л/ч между ответами считается постоянным, а полный
  * период опроса расхода (5 с) на порядок меньше времени поездки.
  *
+ * Если ЭБУ не отдаёт ни 015E, ни 0110 (Honda Dunk AF78 — именно такой), расход
+ * достраивается моделью по косвенным PID: сначала по нагрузке 0104 и оборотам,
+ * а если нагрузка устарела (на Drag медленные PID не опрашиваются) — по
+ * скорости и оборотам. Модель живёт в src/fuel_model.cpp; здесь только выбор
+ * источника на каждом интервале, чтобы измерение всегда было приоритетнее
+ * оценки.
+ *
  * Все функции вызываются только из UI-задачи: ui_loop() кормит модуль новыми
  * снимками, poll_touch() сбрасывает поездку долгим нажатием, а draw_*() читает
  * готовый TripStats. Мьютекс поэтому не нужен, как и у dragrace.cpp.
@@ -22,6 +29,7 @@
 #include <math.h>
 
 #include "config.h"
+#include "fuel_model.h"
 #include "storage.h"
 
 namespace {
@@ -70,6 +78,12 @@ constexpr uint32_t MAX_SAMPLE_GAP_MS = 5000;
 // двух периодов слота: пропуск одного-двух запросов интеграл не рвёт.
 constexpr uint32_t FUEL_STALE_MS = 12000;
 
+// Срок годности кэша нагрузки 0104. Нагрузка приходит тем же медленным слотом,
+// что и расход, поэтому годность та же: пропуск пары запросов интеграл не рвёт, а
+// после ухода на Drag (медленные PID не опрашиваются) модель сползает на
+// скоростную ступень, где данные 010C/010D есть всегда.
+constexpr uint32_t LOAD_STALE_MS = 12000;
+
 TripStats stats;
 uint32_t lastSampleMs = 0;   // t_ms предыдущего принятого сэмпла, 0 = нет
 bool lastConnected = false;
@@ -87,6 +101,20 @@ float lastFuelLph = 0.0f;
 bool fuelValid = false;
 uint32_t lastFuelAnswerMs = 0;  // fuel_ms последнего учтённого ответа (0 = не было)
 uint32_t fuelStampMs = 0;       // t_ms сэмпла, принёсшего этот ответ
+
+// Кэш нагрузки 0104 и температуры для модели расхода. Живут по тому же правилу,
+// что и расход: значение повторяется в каждом быстром снимке, поэтому свежесть
+// считается по метке настоящего ответа (DashData::load_ms), а не по hasLoad.
+float lastLoadPct = 0.0f;
+bool loadValid = false;
+uint32_t lastLoadAnswerMs = 0;
+uint32_t loadStampMs = 0;
+// Температура ОЖ для поправки на прогрев: приходит раз в 2–3 с, и между
+// ответами держать последнюю правильнее, чем считать мотор холодным.
+int lastCoolant = COOLANT_NO_DATA;
+// Какая ступень модели реально начисляла в этой поездке — для строки `fuel`.
+FuelModelTier lastTier = FuelModelTier::Off;
+float lastModelLph = 0.0f;
 bool persisted = true;       // счётчики не менялись с последней записи в NVS
 uint32_t lastSaveMs = 0;
 
@@ -158,6 +186,13 @@ void resetCounters(const char* event) {
   fuelValid = false;
   lastFuelAnswerMs = 0;
   fuelStampMs = 0;
+  lastLoadPct = 0.0f;
+  loadValid = false;
+  lastLoadAnswerMs = 0;
+  loadStampMs = 0;
+  lastCoolant = COOLANT_NO_DATA;
+  lastTier = FuelModelTier::Off;
+  lastModelLph = 0.0f;
   // Нули тоже нужно записать, иначе после перезагрузки вернётся старый пробег.
   persisted = false;
   trip_save();
@@ -177,20 +212,33 @@ void trip_init() {
   lastSampleMs = 0;
   lastConnected = false;
   lastFuelLph = 0.0f;
-  fuelValid = false;   // до первого ответа 015E начислять расход не по чему
+  fuelValid = false;   // до первого ответа 015E или нагрузки начислять не по чему
   lastFuelAnswerMs = 0;
   fuelStampMs = 0;
+  lastLoadPct = 0.0f;
+  loadValid = false;
+  lastLoadAnswerMs = 0;
+  loadStampMs = 0;
+  lastCoolant = COOLANT_NO_DATA;
+  lastTier = FuelModelTier::Off;
+  lastModelLph = 0.0f;
   lastSaveMs = millis();
 }
 
 void trip_feed(uint32_t t_ms, int speed_kmh, int rpm, int coolant_c, float volt,
-               bool connected, float fuel_lph, bool hasFuel, uint32_t fuel_ms) {
+               bool connected, float fuel_lph, bool hasFuel, uint32_t fuel_ms,
+               float load_pct, bool hasLoad, uint32_t load_ms) {
   // Обрыв связи: значения прошлого соединения не начисляем и не продолжаем
   // интервал через разрыв — следующий сэмпл начнёт отсчёт заново.
   if (!connected) {
     lastSampleMs = 0;
     lastConnected = false;
     fuelValid = false;
+    loadValid = false;
+    // Ступень тоже гасим: без линка «расход сейчас» неизвестен, а `fuel`
+    // показывал бы последнее живое значение (tier=load lph=0.61) как текущее.
+    lastTier = FuelModelTier::Off;
+    lastModelLph = 0.0f;
     return;
   }
 
@@ -230,9 +278,14 @@ void trip_feed(uint32_t t_ms, int speed_kmh, int rpm, int coolant_c, float volt,
 
       // Топливо: л/ч × мс / 3.6 = микролитры. Считаем по тому же интервалу,
       // что и пробег, поэтому л/100 км — отношение двух интегралов, и
-      // плавающий период опроса из результата сокращается. Значение берётся из
-      // кэша (fuelValid): между запросами 015E раз в 5 с расход в снимке
-      // держится, и интегрировать по нему правильно.
+      // плавающий период опроса из результата сокращается.
+      //
+      // Источник выбирается здесь, на каждом интервале, по свежести:
+      //   1. измеренный расход (015E/0110) — пока кэш не старше FUEL_STALE_MS;
+      //   2. модель по нагрузке 0104 — пока свеж её ответ;
+      //   3. модель по скорости — всегда доступна (010C/010D идут постоянно).
+      // Измерение всегда приоритетнее оценки, поэтому прибор на машине, которая
+      // отдаёт 015E, ничего не заметит от появления модели.
       //
       // Нулевые обороты — двигатель заглушен. Адаптер при этом может быть под
       // питанием и отдавать последний расход с прошлого запроса, поэтому без
@@ -245,10 +298,31 @@ void trip_feed(uint32_t t_ms, int speed_kmh, int rpm, int coolant_c, float volt,
       const int32_t fuelAge = (int32_t)(t_ms - fuelStampMs);
       const bool fuelFresh =
           fuelValid && fuelStampMs != 0 && fuelAge <= (int32_t)FUEL_STALE_MS;
-      if (revs > 0 && fuelFresh) {
+      // Нагрузка нужна модели и приходит по тому же медленному слоту, поэтому
+      // срок годности тот же: пропуск пары запросов интеграл не рвёт, а после
+      // ухода на Drag модель сползает на скоростную ступень.
+      const int32_t loadAge = (int32_t)(t_ms - loadStampMs);
+      const bool loadFresh =
+          loadValid && loadStampMs != 0 && loadAge <= (int32_t)LOAD_STALE_MS;
+
+      if (revs > 0) {
+        float lph;
+        FuelModelTier tier;
+        if (fuelFresh) {
+          // Измерение: 015E или MAF. Оно всегда точнее оценки, поэтому модель
+          // даже не считается.
+          lph = lastFuelLph;
+          tier = FuelModelTier::Measured;
+        } else {
+          lph = fuel_model_lph(revs, speed, loadFresh, lastLoadPct, lastCoolant);
+          tier = fuel_model_tier(revs, loadFresh);
+        }
+        lastTier = tier;
+        lastModelLph = lph;
+
         // Дробную часть не выбрасываем: она переносится на следующий интервал
         // в fuelFrac, поэтому сумма не «худеет» на округлении.
-        const float add = lastFuelLph * (float)dt / 3.6f + fuelFrac;
+        const float add = lph * (float)dt / 3.6f + fuelFrac;
         const uint64_t whole = (uint64_t)add;
         fuelFrac = add - (float)whole;
         fuelUl += whole;
@@ -260,6 +334,12 @@ void trip_feed(uint32_t t_ms, int speed_kmh, int rpm, int coolant_c, float volt,
         // пропустить изменение знаменателя нельзя: средний расход тогда
         // отставал бы от реального.
         if (whole || meters) changed = true;
+      } else {
+        // Двигатель заглушен: начислять нечего. Ступень сбрасывается, иначе
+        // `fuel` и после остановки показывал бы последнюю живую — а это
+        // выглядит как «расход сейчас», хотя мотор стоит.
+        lastTier = FuelModelTier::Off;
+        lastModelLph = 0.0f;
       }
     }
   }
@@ -284,6 +364,32 @@ void trip_feed(uint32_t t_ms, int speed_kmh, int rpm, int coolant_c, float volt,
       stats.hasFuel = true;
       changed = true;
     }
+  }
+
+  // Кэш нагрузки для модели расхода. Свежесть — по load_ms, а не по hasLoad:
+  // снимок повторяет последнее значение на каждом быстром сэмпле, и по флагу
+  // кэш выглядел бы свежим сто раз в секунду (та же ловушка, что у расхода).
+  if (hasLoad && isfinite(load_pct) && load_pct >= 0.0f && load_pct <= 100.0f) {
+    lastLoadPct = load_pct;
+    loadValid = true;
+    if (load_ms != 0 && load_ms != lastLoadAnswerMs) {
+      lastLoadAnswerMs = load_ms;
+      loadStampMs = t_ms;
+    }
+  }
+
+  // Температура для поправки на прогрев. Последняя известная держится между
+  // ответами 0105: считать мотор холодным каждый раз, когда медленный слот
+  // отдал напряжение вместо температуры, было бы неправильно.
+  if (coolant_c > COOLANT_NO_DATA) lastCoolant = coolant_c;
+
+  // Расход в этой поездке известен, если он либо измерен, либо посчитан
+  // моделью: на экране вместо прочерка должно появиться число. Без работающего
+  // мотора ступень Off, и флаг не взводится — так «0.0» не выдаётся за
+  // показание на стоянке.
+  if (!stats.hasFuel && lastTier != FuelModelTier::Off) {
+    stats.hasFuel = true;
+    changed = true;
   }
 
   if (speed > stats.max_speed) {
@@ -341,3 +447,18 @@ void trip_save() {
 void trip_reset() { resetCounters("TRIP RESET"); }
 
 TripStats trip_stats() { return stats; }
+
+float trip_fuel_lph() { return lastModelLph; }
+
+uint32_t trip_fuel_ml() { return (uint32_t)(fuelUl / 1000u); }
+
+uint32_t trip_fuel_dist_m() { return stats.fuel_dist_m; }
+
+const char* trip_fuel_tier_name() {
+  switch (lastTier) {
+    case FuelModelTier::Measured: return "measured";
+    case FuelModelTier::Load: return "load";
+    case FuelModelTier::Speed: return "speed";
+    default: return "off";
+  }
+}

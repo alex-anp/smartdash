@@ -550,22 +550,27 @@ const char* nextFastCmd() {
   return cmd;
 }
 
-// Медленный слот дашборда. Без расхода: 0105, ATRV, 0105, ATRV — как раньше.
-// С расходом круг из пяти слотов: 0105, ATRV, 0105, ATRV, 015E. Чередование
-// температуры и напряжения остаётся строгим (интервалы 2, 3, 2, 3 с, в среднем
-// 2.5 с), а расход приходит раз в 5 с — чаще накопителю поездки не нужно, он
-// интегрирует по времени. Когда расход выключен (нет ни 015E, ни 0110), круг
-// укорачивается до четырёх: тогда 0105 и ATRV идут ровно раз в 2 с.
+// Медленный слот дашборда: 0105, ATRV, 0105, ATRV и пятая позиция под расход.
+// Чередование температуры и напряжения остаётся строгим (интервалы 2, 3, 2, 3 с,
+// в среднем 2.5 с), а расход приходит раз в 5 с — чаще накопителю поездки не
+// нужно, он интегрирует по времени.
+//
+// Пятая позиция выбирается автоматом: измеренный 015E, запасной 0110 (MAF), а
+// если ЭБУ не отдаёт ни того, ни другого — 0104 (нагрузка) для модели расхода.
+// Так круг всегда из пяти слотов: укоротить его значило бы оставить модель без
+// свежей нагрузки на том самом ЭБУ, ради которого она и написана.
 //
 // Простое «раз в 4 с забрать слот» проверено и отброшено: расход
 // попадал то на место температуры, то на место напряжения, и они приходили то
 // через 2, то через 4 с — показания на Dash выглядели подтормаживающими
 // неравномерно.
 const char* nextSlowCmd() {
-  const uint8_t cycle = fuelPoll == FUEL_OFF ? SLOW_CYCLE - 1 : SLOW_CYCLE;
-  const uint8_t slot = slowStep++ % cycle;
-  if (cycle == SLOW_CYCLE && slot == SLOW_CYCLE - 1)
-    return fuelPoll == FUEL_MAF ? "0110" : "015E";
+  const uint8_t slot = slowStep++ % SLOW_CYCLE;
+  if (slot == SLOW_CYCLE - 1) {
+    if (fuelPoll == FUEL_MAF) return "0110";
+    if (fuelPoll == FUEL_OFF) return "0104";
+    return "015E";
+  }
   return (slot % 2) ? "ATRV" : "0105";
 }
 
@@ -593,7 +598,15 @@ void noteFuelPoll(bool parsedOk, bool answered) {
   } else {
     fuelPoll = FUEL_OFF;
     dash.hasFuel = false;
-    storage_log("FUEL no fuel PID, consumption disabled");
+    // Слот расхода не пропадает: его занимает 0104 (нагрузка). По ней, по
+    // оборотам и скорости накопитель поездки считает расход моделью
+    // (src/fuel_model.cpp) — на ЭБУ без 015E/0110 это единственный источник.
+    storage_log("FUEL no fuel PID, model on 0104/speed");
+    // Запоминаем вывод, чтобы следующее подключение к этому же адаптеру на этом
+    // же протоколе не тратило ~30 с на повторные пробы 015E/0110. Запись
+    // привязана к протоколу: на другом ЭБУ может отвечать и 015E.
+    storage_save_fuel_no_pid_elm(pendingAddr);
+    storage_save_fuel_no_pid_proto(activeProto);
   }
 }
 
@@ -608,8 +621,9 @@ const char* nextDiagSlowCmd() {
   static const char* const cmds[] = {"0105", "ATRV", "0104", "010E",
                                      "010F", "0111", "0145"};
   constexpr uint8_t n = sizeof(cmds) / sizeof(cmds[0]);
-  // Расход стоит в круге восьмым: без него медленный шаг тот же, что раньше,
-  // а при отсутствии PID 015E/0110 слот возвращается расширенным показателям.
+  // Восьмой слот нужен только под измеряемый расход. Когда 015E/0110 нет,
+  // отдельная позиция не нужна: вход модели — 0104 — уже стоит третьим в круге,
+  // и повторять его восьмым значило бы тратить такт впустую.
   const uint8_t step = diagSlowStep++ % (fuelPoll == FUEL_OFF ? n : n + 1);
   lastSlowPoll = millis();
   if (step < n) return cmds[step];
@@ -664,6 +678,7 @@ void handlePoll() {
         if (parsePid(cmdResp, 0x01, 0x04, bytes, nbytes) && nbytes >= 1) {
           dash.engine_load = bytes[0] * 100.0f / 255.0f;
           dash.hasLoad = true;
+          dash.load_ms = millis();
         }
       } else if (cmdPending == "010E") {
         // Угол опережения: (A / 2) − 64. Флаг взводим только по реальному
@@ -833,6 +848,24 @@ void obdOnInitDone() {
   useMultiPid = !(storage_get_no_multi_elm().equalsIgnoreCase(pendingAddr) &&
                   noMultiProto == (int)activeProto);
   multiFails = 0;
+
+  // Расход: если на этом же адаптере и протоколе уже подтверждено, что ни 015E,
+  // ни 0110 не отвечают, не тратим ~30 с на повторный перебор — сразу отдаём
+  // пятый медленный слот нагрузке 0104. Перебор заново пройдёт только при смене
+  // адаптера или протокола: на другой машине PID может поддерживаться.
+  // Проверка proto >= 0: при отсутствии записи getter возвращает -1, а activeProto
+  // это uint8_t — сравнение с -1 не должно зависеть от неявного преобразования.
+  const int fuelNoPidProto = storage_get_fuel_no_pid_proto();
+  if (fuelNoPidProto >= 0 &&
+      storage_get_fuel_no_pid_elm().equalsIgnoreCase(pendingAddr) &&
+      fuelNoPidProto == (int)activeProto) {
+    fuelPoll = FUEL_OFF;
+    fuelFails = 0;
+    // Прошлый линк мог отдавать 015E: без сброса экран показал бы его последнее
+    // значение как живое. Накопитель отличил бы старое по fuel_ms, но на TRIP
+    // это выглядело бы как расход от прежнего мотоцикла.
+    dash.hasFuel = false;
+  }
 }
 
 // Начало новой попытки подключения: поток опроса прошлого линка уже неактуален.
@@ -849,6 +882,16 @@ void obdOnDiagChanged(bool diag) {
     clearDtc();
     lastDtcPoll = 0;
   }
+}
+
+// Команда `fuel reset` из USB Serial. NVS уже очищен вызывающей стороной (это
+// делает storage.cpp); здесь только возвращаем автомат к началу перебора, чтобы
+// сброс действовал сразу, а не после переподключения адаптера.
+void obdOnFuelPollReset() {
+  fuelPoll = FUEL_PID;
+  fuelFails = 0;
+  dash.hasFuel = false;  // прошлое измерение уже не про этот перебор
+  storage_log("FUEL poll reset, retry 015E/0110");
 }
 
 // Смена профиля опроса. Вызывается только когда адаптер свободен: недособранный

@@ -27,6 +27,14 @@ bool pending = false;
 // Подменённый ответ Mode 03 для экрана Diag. В симуляции нечем ответить на
 // запрос кодов, поэтому центр берёт этот снимок вместо реального.
 bool dtcOverride = false;
+// Пользователь задал расход явно (`fuel=...` или `fuel=none`). Без этого флага
+// дефолт 3.2 л/ч возвращался бы после `fuel=none`: блок «заполнить недостающие
+// поля» видит hasFuel == false и снова включает измерение — и проверить модель
+// по нагрузке через sim было невозможно.
+bool fuelExplicit = false;
+// То же для нагрузки 0104: иначе `load=none` отменялся бы дефолтом 20 %,
+// который подставляется недостающим полям, и скоростную ступень не проверить.
+bool loadExplicit = false;
 ElmDtcInfo simDtc;
 
 // Сколько кодов влезет в снимок — столько же, сколько принимает parseDtcReply().
@@ -102,7 +110,9 @@ void defaults() {
   // средний расход без адаптера.
   simData.fuel_lph = 3.2f;
   simData.hasFuel = true;
+  fuelExplicit = false;
   simData.hasLoad = true;
+  loadExplicit = false;
   simData.hasTiming = true;
   simData.hasIntake = true;
   simData.hasThrottle = true;
@@ -118,8 +128,11 @@ void publish() {
   simData.t_rx_ms = t + 20;
   simData.t_ms = t + 10;
   // Каждый снимок симуляции несёт свежий расход: в тестовом режиме медленного
-  // слота нет, и без этой метки накопитель счёл бы расход устаревшим.
+  // слота нет, и без этой метки накопитель счёл бы расход устаревшим. То же с
+  // нагрузкой 0104 — по ней накопитель считает расход моделью, когда адаптер
+  // не отдаёт ни 015E, ни 0110.
   if (simData.hasFuel) simData.fuel_ms = t;
+  if (simData.hasLoad) simData.load_ms = t;
   pending = true;
   Serial.printf("SIM rpm=%d spd=%d coolant=%d volt=%.1f load=%d adv=%.1f air=%d thr=%d rthr=%d fuel=%.1f\n",
                 simData.rpm, simData.speed_kmh, simData.coolant_c, simData.volt,
@@ -165,8 +178,16 @@ bool setField(const char* tok) {
   } else if (strcmp(key, "volt") == 0) {
     simData.volt = clampFloat((float)atof(val), 0.0f, 20.0f);
   } else if (strcmp(key, "load") == 0) {
-    simData.engine_load = clampFloat((float)atof(val), 0.0f, 100.0f);
-    simData.hasLoad = true;
+    // `load=none` выключает нагрузку 0104 — так проверяется скоростная ступень
+    // модели расхода (на Drag медленные PID не опрашиваются, и 0104 стареет).
+    if (strcmp(val, "none") == 0 || strcmp(val, "off") == 0) {
+      simData.hasLoad = false;
+      simData.engine_load = 0.0f;
+    } else {
+      simData.engine_load = clampFloat((float)atof(val), 0.0f, 100.0f);
+      simData.hasLoad = true;
+    }
+    loadExplicit = true;
   } else if (strcmp(key, "adv") == 0 || strcmp(key, "timing") == 0) {
     simData.timing_adv = clampFloat((float)atof(val), -64.0f, 63.5f);
     simData.hasTiming = true;
@@ -183,8 +204,16 @@ bool setField(const char* tok) {
     simData.hasThrottleRel = true;
   } else if (strcmp(key, "fuel") == 0) {
     // Расход топлива (015E, л/ч) для среднего расхода на экране TRIP.
-    simData.fuel_lph = clampFloat((float)atof(val), 0.0f, 100.0f);
-    simData.hasFuel = true;
+    // `fuel=none` выключает измеренный расход — так проверяется модель по
+    // нагрузке и скорости, то есть поведение на ЭБУ без 015E/0110.
+    if (strcmp(val, "none") == 0 || strcmp(val, "off") == 0) {
+      simData.hasFuel = false;
+      simData.fuel_lph = 0.0f;
+    } else {
+      simData.fuel_lph = clampFloat((float)atof(val), 0.0f, 100.0f);
+      simData.hasFuel = true;
+    }
+    fuelExplicit = true;
   } else {
     return false;
   }
@@ -228,8 +257,12 @@ bool sim_handle_line(const char* line) {
     // Первое включение без reset: расширенные PID должны быть «живыми», иначе
     // на экране Diag останутся прочерки при поданных основных значениях.
     if (!simData.hasTiming && !simData.hasIntake && !simData.hasThrottle) {
-      simData.engine_load = 20.0f;
-      simData.hasLoad = true;
+      // Нагрузку не трогаем, если её выключили явно (`load=none`): это вход
+      // скоростной ступени модели расхода, и дефолт 20 % её бы отменил.
+      if (!loadExplicit) {
+        simData.engine_load = 20.0f;
+        simData.hasLoad = true;
+      }
       simData.timing_adv = 12.5f;
       simData.intake_c = 28;
       simData.throttle = 0.0f;
@@ -240,8 +273,10 @@ bool sim_handle_line(const char* line) {
       simData.hasThrottleRel = true;
     }
     // Расход для TRIP: без него средний л/100 км останется прочерком, хотя
-    // остальные поля живые. 3.2 л/ч — примерно холостые Dunk.
-    if (!simData.hasFuel) {
+    // остальные поля живые. 3.2 л/ч — примерно холостые Dunk. Явно заданный
+    // `fuel=none` не перебиваем: иначе после `sim off` → `sim on` измерение
+    // включалось бы снова и модель расхода нельзя было бы проверить.
+    if (!simData.hasFuel && !fuelExplicit) {
       simData.fuel_lph = 3.2f;
       simData.hasFuel = true;
     }
@@ -264,6 +299,8 @@ bool sim_handle_line(const char* line) {
     // "sim dtc error" экран оставался бы в этом состоянии непонятно почему.
     dtcOverride = false;
     simDtc = ElmDtcInfo();
+    fuelExplicit = false;  // reset возвращает и дефолтный расход 3.2 л/ч
+    loadExplicit = false;  // и дефолтную нагрузку 20 %
     active = true;
     publish();
     return true;
@@ -354,12 +391,12 @@ bool sim_handle_line(const char* line) {
     simData.speed_kmh = clampInt(atoi(tok[2]), 0, 99);
     simData.coolant_c = clampInt(atoi(tok[3]), -40, 199);
     simData.volt = clampFloat((float)atof(tok[4]), 0.0f, 20.0f);
-    if (!simData.hasLoad) { simData.engine_load = 20.0f; simData.hasLoad = true; }
+    if (!simData.hasLoad && !loadExplicit) { simData.engine_load = 20.0f; simData.hasLoad = true; }
     if (!simData.hasTiming) { simData.timing_adv = 12.5f; simData.hasTiming = true; }
     if (!simData.hasIntake) { simData.intake_c = 28; simData.hasIntake = true; }
     if (!simData.hasThrottle) { simData.throttle = 0.0f; simData.hasThrottle = true; }
     if (!simData.hasThrottleRel) { simData.throttle_rel = 0.0f; simData.hasThrottleRel = true; }
-    if (!simData.hasFuel) { simData.fuel_lph = 3.2f; simData.hasFuel = true; }
+    if (!simData.hasFuel && !fuelExplicit) { simData.fuel_lph = 3.2f; simData.hasFuel = true; }
     active = true;
     publish();
     return true;
@@ -374,12 +411,12 @@ bool sim_handle_line(const char* line) {
     help();
     return true;
   }
-  if (!simData.hasLoad) { simData.engine_load = 20.0f; simData.hasLoad = true; }
+  if (!simData.hasLoad && !loadExplicit) { simData.engine_load = 20.0f; simData.hasLoad = true; }
   if (!simData.hasTiming) { simData.timing_adv = 12.5f; simData.hasTiming = true; }
   if (!simData.hasIntake) { simData.intake_c = 28; simData.hasIntake = true; }
   if (!simData.hasThrottle) { simData.throttle = 0.0f; simData.hasThrottle = true; }
   if (!simData.hasThrottleRel) { simData.throttle_rel = 0.0f; simData.hasThrottleRel = true; }
-  if (!simData.hasFuel) { simData.fuel_lph = 3.2f; simData.hasFuel = true; }
+  if (!simData.hasFuel && !fuelExplicit) { simData.fuel_lph = 3.2f; simData.hasFuel = true; }
   active = true;
   publish();
   return true;

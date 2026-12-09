@@ -12,6 +12,13 @@
   * 20…60 с  — 65 км/ч ровно;
   * 60…70 с  — плавное торможение до нуля.
 
+Два режима подачи расхода (флаг `--fuel=`):
+  * `--fuel=measured` (по умолчанию) — в каждой строке приходит 015E (л/ч), как
+    на ЭБУ, который отдаёт расход; ожидание 5.4 л/100 км;
+  * `--fuel=model` — 015E не подаётся вовсе (`fuel=none`), как на живом Honda
+    Dunk AF78: расход считает модель по нагрузке 0104 и оборотам, ожидание
+    1.6 л/100 км (60 км/л).
+
 Все показатели считаются из одного профиля скорости, а не задаются по
 отдельности, поэтому цифры на экране согласованы между собой:
 
@@ -85,6 +92,22 @@ EXPECT = {
     "min_volt": 12.6,
 }
 
+# Тот же профиль, но с `--fuel=model`: 015E не подаётся, расход считает модель по
+# нагрузке 0104 (src/fuel_model.cpp) — как на живом Honda Dunk AF78. Значение
+# пересчитано по профилю скорости и нагрузки; на железе выходит 1.6, потому что
+# реальный темп USB-строк — 73 с вместо 70 (каждая строка ждёт чтения), и
+# холостые с пробегом 0 разбавляют средний расход сильнее, чем в расчёте.
+EXPECT_MODEL = {
+    "dist_km": 0.99,
+    "engine_s": 70,
+    "avg_kmh": 51.1,
+    "fuel_l100": 1.6,
+    "max_spd": 65,
+    "max_rpm": 6800,
+    "max_coolant": 88,
+    "min_volt": 12.6,
+}
+
 
 def find_port():
     candidates = []
@@ -148,7 +171,20 @@ def profile(t):
 
 
 def main():
-    port = sys.argv[1] if len(sys.argv) > 1 else find_port()
+    # Порт — первый аргумент, если он не похож на флаг. Раньше `sys.argv[1]`
+    # брался как порт всегда, и документированный запуск `--fuel=model` без
+    # порта уходил в serial.Serial("--fuel=model") и падал.
+    mode = "measured"
+    port = None
+    for a in sys.argv[1:]:
+        if a.startswith("--fuel="):
+            mode = a.split("=", 1)[1]
+        elif port is None:
+            port = a
+    if mode not in ("measured", "model"):
+        raise SystemExit(f"unknown --fuel={mode}, expected measured|model")
+    if port is None:
+        port = find_port()
     s = serial.Serial(port, 115200, timeout=0)
     time.sleep(0.3)
     s.read_all()
@@ -161,11 +197,14 @@ def main():
             print(out)
         return out
 
-    def sim(values):
+    def sim(values, include_fuel=True):
         (rpm, v, fuel, coolant, volt, load, throttle, timing) = values
+        # include_fuel=False — проверка модели расхода: на живом Honda Dunk
+        # 015E нет, и расход считается по нагрузке 0104 и оборотам.
+        fuel_part = f"fuel={fuel:.2f} " if include_fuel else "fuel=none "
         s.write(
             (f"sim rpm={int(round(rpm))} spd={int(round(v))} "
-             f"coolant={int(round(coolant))} volt={volt:.1f} fuel={fuel:.2f} "
+             f"coolant={int(round(coolant))} volt={volt:.1f} {fuel_part}"
              f"load={load:.0f} thr={throttle:.0f} adv={timing:.1f}\n").encode()
         )
         s.read_all()  # обязательно: иначе буфер USB CDC заблокирует UI-задачу
@@ -174,8 +213,14 @@ def main():
     try:
         print(f"SIM {port}: 0->{SPEED_MAX:.0f} km/h за {T_ACCEL:.0f} с, "
               f"{T_CRUISE:.0f} с ровно, торможение {T_BRAKE:.0f} с ({TOTAL:.0f} с)")
+        # mode=model — проверка модели расхода: 015E не подаётся вовсе (как на
+        # живом Honda Dunk AF78), и расход считается по нагрузке 0104 и
+        # оборотам. mode=measured — прежний сценарий с измеренным 015E.
+        expect = EXPECT_MODEL if mode == "model" else EXPECT
+        print(f"  fuel: {mode}")
         command("view trip")
         command("trip reset")
+        command("fuel k=1.0")  # калибровка по умолчанию: цифры сверяются с EXPECT
 
         steps = int(round(TOTAL / STEP))
         prev_phase = None
@@ -186,16 +231,20 @@ def main():
             if i == 0 or phase != prev_phase:
                 print(f"  {phase:6s} t={t:4.1f} s")
                 prev_phase = phase
-            sim(profile(t))
+            sim(profile(t), include_fuel=(mode != "model"))
 
         # Последний такт цикла — t = TOTAL - STEP, то есть ещё 0.65 км/ч. Кадр,
         # снятый после сценария, показывал бы «1 км/ч» на стоящей машине, поэтому
         # добавляем ровно ноль: обороты холостых и нулевая скорость.
-        sim(profile(TOTAL))
-        command("sim off", 0.3)
-        print("Ожидалось:", EXPECT)
+        sim(profile(TOTAL), include_fuel=(mode != "model"))
+        print("Ожидалось:", expect)
         print("С прибора:")
+        # Печатаем ДО `sim off`: после него нет валидного снимка, и `fuel`
+        # честно покажет tier=off — ступень гасится при обрыве линка. Раньше
+        # строка шла после выключения, и источник расхода в отчёте терялся.
         command("trip", 0.3)
+        command("fuel", 0.3)
+        command("sim off", 0.3)
     finally:
         try:
             command("sim off")

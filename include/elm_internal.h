@@ -140,6 +140,9 @@ void obdOnInitStart(const String& addr);
 void obdOnInitDone();
 void obdOnConnectStart();
 void obdOnDiagChanged(bool diag);
+// Команда `fuel reset`: вернуть перебор PID расхода к началу (015E → 0110 →
+// 0104). Вызывается только из elmTask, как и остальные obdOn*().
+void obdOnFuelPollReset();
 void obdOnProfileChanged();
 void obdOnLinkReset(bool diag);
 void obdOnLinkLost();
@@ -154,6 +157,7 @@ void requestConnect(const String& addr);
 bool isConnected();
 void setRaceMode(bool enabled);
 void setDiagMode(bool enabled);
+void requestFuelPollReset();
 void setPaused(bool paused);
 bool isPaused();
 ElmStatus getStatus();

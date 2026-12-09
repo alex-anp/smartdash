@@ -3996,7 +3996,8 @@ void ui_loop() {
     // Расход приходит редко (раз в 5 с, медленный слот), флаг hasFuel отделяет
     // «PID не поддерживается» от честного нуля.
     trip_feed(cur.t_ms, cur.speed_kmh, cur.rpm, cur.coolant_c, cur.volt, cur.connected,
-              cur.fuel_lph, cur.hasFuel, cur.fuel_ms);
+              cur.fuel_lph, cur.hasFuel, cur.fuel_ms,
+              cur.engine_load, cur.hasLoad, cur.load_ms);
   }
   // Раз в 30 с счётчики уходят в NVS: пробег меняется на каждом сэмпле, и
   // писать его в флеш чаще нельзя.

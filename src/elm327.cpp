@@ -48,6 +48,10 @@ volatile ElmStatus status = ElmStatus::Idle;
 volatile bool profileSwitch = false;  // запрос смены профиля из UI-задачи
 volatile bool profileRace = false;    // новое значение профиля, применяем в elmTask
 volatile bool profileDiag = false;    // новое значение diag-профиля
+// Запрос «забыть вывод о расходе»: команда `fuel reset` (USB Serial) чистит
+// запись в NVS, но fuelPoll живёт в elm_obd.cpp и уже равен FUEL_OFF. Без этого
+// флага сброс начинал действовать только после переподключения адаптера.
+volatile bool fuelPollResetReq = false;
 
 // Пауза радио для ANCS: elm_set_paused() только пишет запрос, освобождением
 // занимается elm_loop(). Пока радио на паузе, здесь не создаются клиенты, не
@@ -610,6 +614,14 @@ void elm_loop() {
     applyProfile();
   }
 
+  // `fuel reset`: начинаем перебор 015E → 0110 → 0104 заново, не дожидаясь
+  // переподключения. Флаг читается здесь, чтобы fuelPoll менялся только в
+  // elmTask — как и все поля плана опроса.
+  if (fuelPollResetReq) {
+    fuelPollResetReq = false;
+    obdOnFuelPollReset();
+  }
+
   if (connected) obdPoll();
 
   if (connected && initState == INIT_DONE && millis() - pollStatAt >= POLLSTAT_MS) {
@@ -674,6 +686,9 @@ void setDiagMode(bool enabled) {
   profileSwitch = true;
 }
 
+// Сброс перебора PID расхода: только заявка, применяет elm_loop().
+void requestFuelPollReset() { fuelPollResetReq = true; }
+
 // Отпустить/вернуть радио. Здесь только заявка: освобождение клиента, сброс
 // плана повторов и переподключение делает elm_loop() на core 0.
 void setPaused(bool paused) { radioPauseReq = paused; }
@@ -701,6 +716,10 @@ bool elm_is_connected() { return elm::isConnected(); }
 void elm_set_race_mode(bool enabled) { elm::setRaceMode(enabled); }
 
 void elm_set_diag_mode(bool enabled) { elm::setDiagMode(enabled); }
+
+// `fuel reset`: заново перебрать PID расхода (015E → 0110 → 0104), не дожидаясь
+// переподключения. Как и остальные elm_*(), только выставляет флаг.
+void elm_reset_fuel_poll() { elm::requestFuelPollReset(); }
 
 void elm_set_paused(bool paused) { elm::setPaused(paused); }
 

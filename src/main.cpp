@@ -19,6 +19,7 @@
 #include "config.h"
 #include "display.h"
 #include "elm327.h"
+#include "fuel_model.h"
 #include "ui.h"
 #include "perf.h"
 #include "screenshot.h"
@@ -43,6 +44,7 @@ void setup() {
 
   storage_init();   // Открыть NVS до первого чтения сохранённого адреса ELM
   settings_init();  // Загрузить настройки из того же NVS до отрисовки UI
+  fuel_model_init();// Калибровка расхода (модель по нагрузке/скорости)
   trip_init();      // Восстановить счётчики поездки из NVS (экран TRIP)
   // Строку BOOT пишет storage_loop(), когда карта реально смонтирована: в
   // setup() карты ещё нет, монтирование идёт в фоновой задаче.

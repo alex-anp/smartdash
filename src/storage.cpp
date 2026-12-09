@@ -16,6 +16,8 @@
 #include "storage.h"
 #include "ancs.h"
 #include "config.h"
+#include "elm327.h"
+#include "fuel_model.h"
 #include "screenshot.h"
 #include "settings.h"
 #include "sim.h"
@@ -29,6 +31,7 @@
 #include <algorithm>
 #include <ctype.h>
 #include <errno.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -154,6 +157,12 @@ static const char* KEY_LAST_PHONE_TYPE = "last_phone_type";
 static const char* KEY_LAST_PHONE_NAME = "last_phone_name";
 static const char* KEY_ELM_NO_MULTI = "elm_no_multi";  // MAC адаптера без поддержки 010C0D
 static const char* KEY_ELM_NO_MULTI_PROTO = "elm_no_multi_p";  // протокол, на котором это выяснено
+// Адаптер/протокол, для которых подтверждено, что нет ни 015E, ни 0110. Тогда
+// пятый медленный слот сразу отдаётся 0104 — без повторного перебора на каждом
+// подключении: три отказа по 015E и три по 0110 стоят ~30 с, и всё это время
+// расход считается по огрублённой скоростной ступени вместо нагрузочной.
+static const char* KEY_FUEL_NO_PID = "fuel_no_pid";
+static const char* KEY_FUEL_NO_PID_PROTO = "fuel_no_pid_p";
 static const char* KEY_LAST_ELM_PROTO = "last_elm_proto";  // рабочий протокол прошлого запуска
 static const char* KEY_DRAG_LAST = "drag_last";
 static const char* KEY_DRAG_BEST_OLD = "drag_best";  // совместимость со старой прошивкой
@@ -663,6 +672,25 @@ int storage_get_no_multi_proto() {
 
 void storage_save_no_multi_proto(uint8_t idx) {
   prefs.putUInt(KEY_ELM_NO_MULTI_PROTO, idx);
+}
+
+String storage_get_fuel_no_pid_elm() { return prefs.getString(KEY_FUEL_NO_PID, ""); }
+void storage_save_fuel_no_pid_elm(const String &addr) {
+  // Пустая строка — явная очистка записи (команда `fuel reset`), поэтому
+  // проверки на длину здесь нет, в отличие от last_elm: стереть нужно уметь.
+  prefs.putString(KEY_FUEL_NO_PID, addr);
+}
+
+// Протокол, на котором выяснилось отсутствие 015E/0110. Как и у multi-PID,
+// запись действительна только для него: на другом протоколе ЭБУ может отвечать
+// иначе, и тогда перебор нужно пройти заново. -1 = записи нет.
+int storage_get_fuel_no_pid_proto() {
+  uint32_t v = prefs.getUInt(KEY_FUEL_NO_PID_PROTO, 0xFFFFFFFFu);
+  return v <= 4u ? (int)v : -1;
+}
+
+void storage_save_fuel_no_pid_proto(uint8_t idx) {
+  prefs.putUInt(KEY_FUEL_NO_PID_PROTO, idx);
 }
 
 // Рабочий протокол ELM (индекс в таблице драйвера), -1 = ещё не определён.
@@ -1445,6 +1473,21 @@ static void dumpSdState() {
   drag.close();
 }
 
+// Печать расхода в строке `trip`: источник (измерение или модель), текущие
+// литры в час и накопленное. Без источника калибровку не с чем сверять —
+// непонятно, «модель занижает» или «модель вообще не работает».
+static void printFuelState() {
+  Serial.printf("FUEL calib=%.3f tier=%s lph=%.2f total=%.1f ml dist=%lu m\n",
+                fuel_model_calib() / 1000.0, trip_fuel_tier_name(),
+                (double)trip_fuel_lph(), (double)(trip_fuel_ml()),
+                (unsigned long)trip_fuel_dist_m());
+  // Запись «на этом адаптере нет 015E/0110»: без неё не понять, почему прибор
+  // сразу идёт на 0104 или, наоборот, каждый раз тратит ~30 с на перебор.
+  const int proto = storage_get_fuel_no_pid_proto();
+  Serial.printf("FUEL no_pid_elm=%s proto=%d\n",
+                storage_get_fuel_no_pid_elm().c_str(), proto);
+}
+
 // Счётчики текущей поездки для сценариев симуляции: скрипт не может открыть
 // экран глазами, а по этим строкам видно, что реально накопилось.
 static void printTripStats() {
@@ -1586,12 +1629,39 @@ void storage_serial_loop() {
         } else {
           printTripStats();
         }
+      } else if (strcmp(verb, "fuel") == 0) {
+        // Калибровка и диагностика модели расхода (src/fuel_model.cpp).
+        // `fuel k=1.34` — множитель из сверки по баку: залили полный, trip
+        // reset, проехали D км, залили L литров, фактический 100·L/D поделили
+        // на показанный прибором. `fuel` без аргумента печатает состояние.
+        if (arg[0] == 'k' && arg[1] == '=') {
+          // arg собран по одному символу, обрезан до 7 знаков и приведён к
+          // нижнему регистру. Дробную часть из него не восстановить, поэтому
+          // множитель читаем заново из исходной строки после '='.
+          const char* eq = strchr(line, '=');
+          const float k = eq ? (float)atof(eq + 1) : 1.0f;
+          const uint16_t permille = (uint16_t)lroundf(k * 1000.0f);
+          fuel_model_set_calib(permille);
+          Serial.printf("fuel: calib=%.3f\n", fuel_model_calib() / 1000.0f);
+        } else if (strcmp(arg, "reset") == 0) {
+          // Сброс кэша «этот адаптер не отдаёт 015E/0110». Нужен после смены
+          // адаптера или прошивки ЭБУ, чтобы перебор PID прошёл заново.
+          // NVS чистим здесь, а сам автомат опроса возвращаем к началу через
+          // elm_reset_fuel_poll(): без этого fuelPoll остался бы FUEL_OFF до
+          // переподключения, и команда не давала бы того, что обещает.
+          storage_save_fuel_no_pid_elm("");
+          storage_save_fuel_no_pid_proto(0xFF);
+          elm_reset_fuel_poll();
+          Serial.println("fuel: no_pid cache cleared, poll reset");
+        } else {
+          printFuelState();
+        }
       } else if (strcmp(verb, "sd") == 0) {
         dumpSdState();
       } else if (strcmp(verb, "help") == 0 || strcmp(verb, "h") == 0) {
         Serial.println("Commands: log, log all, log on|off, nlog on|off, logs [on|off], clear, "
                        "sd - card state, sim (rpm/spd/coolant/volt), sim off, trip [reset], "
-                       "nav help, view <screen>, scr - screenshot");
+                       "fuel [k=1.34|reset], nav help, view <screen>, scr - screenshot");
       } else {
         Serial.println("Unknown command. Type 'help'.");
       }

@@ -13,8 +13,10 @@
 #include "web.h"
 #include "config.h"
 #include "elm327.h"
+#include "fuel_model.h"
 #include "settings.h"
 #include "storage.h"
+#include "trip.h"
 #include "ui.h"
 
 #include <WiFi.h>
@@ -119,9 +121,24 @@ bool strictInt(const String& v, int& out) {
   return true;
 }
 
+// Строгий разбор десятичного числа из поля формы. Клавиатура iOS в локали с
+// запятой присылает "1,234" — это то же число, отвергать его нельзя.
+bool decimalArg(const char* key, float& out) {
+  if (!server.hasArg(key)) return false;
+  String v = server.arg(key);
+  v.trim();
+  v.replace(',', '.');
+  if (!v.length()) return false;
+  char* end = nullptr;
+  const float f = strtof(v.c_str(), &end);
+  if (*end != '\0' || !isfinite(f)) return false;
+  out = f;
+  return true;
+}
+
 String numField(const char* key, const char* label, const String& value,
                 const String& min, const String& max, const char* step,
-                const char* unit) {
+                const char* unit, const char* inputmode = "numeric") {
   String h = "<label><span>";
   h += label;
   h += " <em>(";
@@ -136,7 +153,9 @@ String numField(const char* key, const char* label, const String& value,
   h += max;
   h += "' step='";
   h += step;
-  h += "' inputmode='numeric' required>";
+  h += "' inputmode='";
+  h += inputmode;
+  h += "' required>";
   return h;
 }
 
@@ -164,6 +183,7 @@ String pageHead(const String& title) {
          ".row form{display:contents}"
        "a{color:#7bd}.ok{background:#163;border-radius:6px;padding:8px 10px;margin-bottom:12px}"
        ".hint{color:#888;font-size:13px}"
+        ".err{background:#422;border-radius:6px;padding:8px 10px;margin-bottom:12px}"
         "canvas{width:100%;height:260px;display:block;background:#15151b;"
         "border:1px solid #333;border-radius:8px;margin:8px 0}"
         ".legend{font-size:13px;color:#bbb;margin:4px 0 10px}"
@@ -193,10 +213,139 @@ String rootPage() {
   p += "</p><p class='hint'>Wi-Fi is on only while WEB is enabled on the device.</p>";
   p += "</fieldset>";
   p += "<a class='btn' href='/settings'>SETTINGS</a>";
+  p += "<a class='btn' href='/fuel'>SET FUEL CALIBRATION</a>";
   p += "<a class='btn alt' href='/drag'>DRAG LOG</a>";
   p += "<a class='btn alt' href='/log'>ELM LOG</a>";
   p += "<a class='btn alt' href='/nav'>NAV LOG</a>";
   return p + pageTail();
+}
+
+// Калибровка расхода по факту заправки: пользователь вводит пробег с прошлой
+// заправки и сколько литров залил, прибор сам считает множитель. Так не нужно
+// угадывать коэффициент и его направление — а именно на этом легко ошибиться.
+// Новая калибровка применяется к множителю, который уже стоит: если физика
+// занижает вдвое, повторная сверка после ввода всё равно сойдётся.
+String fuelCalPage(bool saved, bool cleared, int err) {
+  String p = pageHead("Fuel calibration");
+  const float k = fuel_model_calib() / 1000.0f;
+  if (saved) p += "<p class='ok'>Calibration saved.</p>";
+  if (cleared) p += "<p class='ok'>Calibration reset to 1.000.</p>";
+  // Ошибки приходят кодом в query, а не текстом ответа: так пользователь
+  // остаётся на странице с формой и видит, что именно не так.
+  if (err == 1) {
+    p += "<p class='err'>Enter both distance and litres, greater than zero.</p>";
+  } else if (err == 2) {
+    p += "<p class='err'>The trip has no fuel data yet: reset the trip on the "
+         "device, ride some kilometres, then enter the numbers again.</p>";
+  } else if (err == 3) {
+    p += "<p class='err'>Resulting calibration is out of range "
+         "(0.300-3.000): check the distance and litres.</p>";
+  }
+
+  p += "<fieldset><legend>NOW</legend>";
+  p += "<p class='hint'>Calibration: <b>";
+  p += String(k, 3);
+  p += "</b> x";
+  if (String(trip_fuel_tier_name()) == "measured") {
+    p += " &middot; the ECU reports fuel flow directly, so the calibration "
+         "does not apply";
+  }
+  p += "</p>";
+  p += "<p class='hint'>Trip counters: ";
+  const TripStats now = trip_stats();
+  p += String(now.distance_m / 1000.0f, 2);
+  p += " km, ";
+  p += String(trip_fuel_ml() / 1000.0f, 2);
+  p += " l used, ";
+  p += String(trip_fuel_dist_m() / 1000.0f, 2);
+  p += " km with known flow.</p>";
+  // Что прибор уже посчитал — чтобы рядом с введёнными литрами было видно
+  // исходное число и поправка не выглядела «из воздуха».
+  if (now.avg_l100_x10 != 0) {
+    p += "<p class='hint'>Display now: <b>";
+    p += String(now.avg_l100_x10 / 10.0f, 1);
+    p += "</b> l/100 km.</p>";
+  }
+  p += "</fieldset>";
+
+  p += "<form method='post' action='/fuel'>" + csrfField();
+  p += "<fieldset><legend>AT THE PUMP</legend>";
+  p += "<p class='hint'>Fill the tank full, reset the trip on the device, ride "
+       "as usual, then fill full again. Enter the distance shown on the TRIP "
+       "screen and the litres that went in this second time.</p>";
+  p += numField("dist_km", "DISTANCE", "", "1", "10000", "0.1", "km", "decimal");
+  p += numField("fuel_l", "FUEL FILLED", "", "0.1", "100", "0.01", "l", "decimal");
+  p += "<button type='submit'>SAVE</button>";
+  p += "<p class='hint'>Litres already accumulated stay as they are: the new "
+       "factor affects the following kilometres, so reset the trip after "
+       "saving.</p>";
+  p += "</fieldset></form>";
+
+  p += "<form method='post' action='/fuel'>" + csrfField() +
+       "<input type='hidden' name='action' value='reset'>"
+       "<button type='submit' class='btn danger' "
+       "onclick=\"return confirm('Reset calibration to 1.000?')\">RESET TO 1.000"
+       "</button></form>";
+  p += "<a class='btn alt' href='/'>MAIN</a>";
+  return p + pageTail();
+}
+
+// POST /fuel: либо калибровка по паре «пробег + литры», либо сброс к 1.000.
+void handle_fuel_cal_post() {
+  if (!csrfValid()) {
+    server.send(403, "text/plain; charset=utf-8", "Forbidden");
+    return;
+  }
+  if (server.hasArg("action") && server.arg("action") == "reset") {
+    fuel_model_set_calib(FUEL_CALIB_DEFAULT);
+    storage_log("FUEL calib reset to 1.000 (web)");
+    server.sendHeader("Location", "/fuel?cleared=1");
+    server.send(303, "text/plain", "OK");
+    return;
+  }
+
+  float distKm = 0.0f;
+  float litres = 0.0f;
+  // Оба поля обязательны: без пробега или литров долю не посчитать, а
+  // подставлять «что-нибудь» вместо них — значит молча испортить калибровку.
+  if (!decimalArg("dist_km", distKm) || !decimalArg("fuel_l", litres) ||
+      distKm <= 0.0f || litres <= 0.0f) {
+    server.sendHeader("Location", "/fuel?err=1");
+    server.send(303, "text/plain", "OK");
+    return;
+  }
+  // Фактический расход в л/100 км и отношение к тому, что показал прибор.
+  // Именно отношение и есть поправка: физика дала 4.0, а по баку вышло 5.0 —
+  // множитель умножается на 1.25.
+  const float actualL100 = litres * 100.0f / distKm;
+  const TripStats st = trip_stats();
+  if (st.fuel_dist_m < FUEL_CAL_MIN_DIST_M || st.avg_l100_x10 == 0) {
+    // Сверять не с чем: прибор ещё не накопил литров. Отдельный код, чтобы
+    // пользователь понял: дело не в форме, а в отсутствии данных.
+    server.sendHeader("Location", "/fuel?err=2");
+    server.send(303, "text/plain", "OK");
+    return;
+  }
+  const float shownL100 = st.avg_l100_x10 / 10.0f;
+  const float factor = actualL100 / shownL100;
+  // Проверка границ — до приведения к uint16_t. Каст к беззнаковому типу
+  // заворачивает по модулю 65536, поэтому опечатка в пробеге («5» вместо «50»)
+  // дала бы 18 626 -> 18 626, а 66 000 -> 464, то есть прошла бы проверку
+  // диапазона как правдоподобное значение. Считаем в float и отсекаем раньше.
+  const float nextK = (float)fuel_model_calib() * factor;
+  if (!isfinite(nextK) || nextK < (float)FUEL_CALIB_MIN ||
+      nextK > (float)FUEL_CALIB_MAX) {
+    server.sendHeader("Location", "/fuel?err=3");
+    server.send(303, "text/plain", "OK");
+    return;
+  }
+  const uint16_t next = (uint16_t)lroundf(nextK);
+  const uint16_t prev = fuel_model_calib();
+  fuel_model_set_calib(next);
+  storage_log("FUEL calib %.3f -> %.3f (web: %.1f l/100 vs %.1f)", prev / 1000.0f,
+              fuel_model_calib() / 1000.0f, actualL100, shownL100);
+  server.sendHeader("Location", "/fuel?saved=1");
+  server.send(303, "text/plain", "OK");
 }
 
 // Журнал — отдельная страница; /elm-log остаётся текстовым эндпоинтом.
@@ -634,6 +783,28 @@ String settingsPage(bool saved) {
        "Drag CSVs are always recorded.</p>";
   p += "</fieldset>";
 
+  p += "<fieldset><legend>Fuel</legend>";
+  // Только показ: множитель задаётся на отдельной странице по факту заправки
+  // (пробег и литры), потому что подбирать коэффициент «на глаз» неудобно и
+  // легко ошибиться в направлении. Значение живёт не в gSettings, а в
+  // fuel_model (ключ fuel_k NVS): его читает elmTask при сборке снимка.
+  p += "<p class='hint'>Calibration: <b>";
+  p += String(fuel_model_calib() / 1000.0f, 3);
+  p += "</b> x";
+  const String tier = trip_fuel_tier_name();
+  if (tier != "off") {
+    p += " &middot; now ";
+    p += String(trip_fuel_lph(), 2);
+    p += " l/h (";
+    p += tier;
+    p += ")";
+  }
+  p += "</p>";
+  p += "<p class='hint'>Set it from the trip distance and the litres filled at "
+       "the pump - no need to guess a multiplier.</p>";
+  p += "<a class='btn' href='/fuel'>SET FUEL CALIBRATION</a>";
+  p += "</fieldset>";
+
   p += "<fieldset><legend>Other</legend>";
   p += "<label><span>BOOT ANIM</span></label><select name='boot_anim'>";
   p += "<option value='1'";
@@ -721,6 +892,10 @@ void handle_settings_post() {
     model.trim();
     snprintf(next.model, sizeof(next.model), "%s", model.c_str());
   }
+
+  // Калибровка модели расхода живёт не в gSettings, а в fuel_model, и правится
+  // не здесь, а на отдельной странице /fuel: там вводят пробег и литры с
+  // заправки, а множитель считает прибор.
   if (!ok) {
     server.send(400, "text/plain; charset=utf-8", "Bad request");
     return;
@@ -795,6 +970,20 @@ void web_init() {
     server.send(200, "text/html; charset=utf-8", settingsPage(boolArg("saved")));
   });
   server.on("/settings", HTTP_POST, handle_settings_post);
+
+  // Калибровка расхода: отдельная страница, на которую ведёт кнопка с главной.
+  server.on("/fuel", HTTP_GET, []() {
+    int err = 0;
+    if (server.hasArg("err")) {
+      const String v = server.arg("err");
+      if (v == "1") err = 1;
+      else if (v == "2") err = 2;
+      else if (v == "3") err = 3;
+    }
+    server.send(200, "text/html; charset=utf-8",
+                fuelCalPage(boolArg("saved"), boolArg("cleared"), err));
+  });
+  server.on("/fuel", HTTP_POST, handle_fuel_cal_post);
 
   // Журнал — отдельная страница в том же стиле; ?cleared=1 — подтверждение очистки.
   server.on("/log", HTTP_GET, []() {
