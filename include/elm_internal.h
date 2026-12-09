@@ -83,6 +83,23 @@ extern volatile bool intentionalDisconnect;  // onDisconnect не должен �
 // --- Состояние разбора OBD (elm_obd.cpp) ---
 extern DashData dash;     // снимок для UI, собирается в elmTask
 extern bool useMultiPid;  // 010C0D даёт обороты и скорость за один ответ
+// Протокол, на котором сейчас идёт опрос (индекс в таблице protoCmds
+// elm327.cpp). От него зависит разбор Mode 03 (у CAN есть байт-счётчик кодов)
+// и кэш multi-PID.
+enum ProtoId : uint8_t {
+  PROTO_CAN29 = 0,   // ISO 15765-4, 29-bit ID, 500 kbaud (ATSP7)
+  PROTO_CAN11 = 1,   // ISO 15765-4, 11-bit ID, 500 kbaud (ATSP6)
+  PROTO_KWP_FAST = 2,  // ISO 14230-4 KWP, fast init (ATSP5)
+  PROTO_KWP_SLOW = 3,  // ISO 14230-4 KWP, slow init (ATSP4)
+  PROTO_AUTO = 4,      // автоопределение (ATSP0)
+  PROTO_COUNT = 5
+};
+
+extern uint8_t activeProto;
+
+// CAN-протоколы (ATSP7/ATSP6): формат ответа Mode 03 отличается от KWP тем,
+// что после 43 идёт байт с числом кодов. Индексы — из ProtoId.
+inline bool isCanProto(int idx) { return idx == PROTO_CAN29 || idx == PROTO_CAN11; }
 
 // Планирование повторов: автомат владеет планом, транспорт только читает флаги.
 void setStatus(ElmStatus s);

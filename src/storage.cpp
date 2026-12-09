@@ -153,6 +153,8 @@ static const char* KEY_LAST_PHONE = "last_phone";
 static const char* KEY_LAST_PHONE_TYPE = "last_phone_type";
 static const char* KEY_LAST_PHONE_NAME = "last_phone_name";
 static const char* KEY_ELM_NO_MULTI = "elm_no_multi";  // MAC адаптера без поддержки 010C0D
+static const char* KEY_ELM_NO_MULTI_PROTO = "elm_no_multi_p";  // протокол, на котором это выяснено
+static const char* KEY_LAST_ELM_PROTO = "last_elm_proto";  // рабочий протокол прошлого запуска
 static const char* KEY_DRAG_LAST = "drag_last";
 static const char* KEY_DRAG_BEST_OLD = "drag_best";  // совместимость со старой прошивкой
 static const char* KEY_LOG_BOOT = "log_boot";
@@ -649,8 +651,29 @@ void storage_save_last_phone_name(const String &name) {
   if (name.length()) prefs.putString(KEY_LAST_PHONE_NAME, name);
 }
 
-String storage_get_no_multi_elm() { return prefs.getString(KEY_ELM_NO_MULTI, ""); }void storage_save_no_multi_elm(const String &addr) {
+String storage_get_no_multi_elm() { return prefs.getString(KEY_ELM_NO_MULTI, ""); }
+void storage_save_no_multi_elm(const String &addr) {
   if (addr.length()) prefs.putString(KEY_ELM_NO_MULTI, addr);
+}
+
+int storage_get_no_multi_proto() {
+  uint32_t v = prefs.getUInt(KEY_ELM_NO_MULTI_PROTO, 0xFFFFFFFFu);
+  return v <= 4u ? (int)v : -1;
+}
+
+void storage_save_no_multi_proto(uint8_t idx) {
+  prefs.putUInt(KEY_ELM_NO_MULTI_PROTO, idx);
+}
+
+// Рабочий протокол ELM (индекс в таблице драйвера), -1 = ещё не определён.
+// Нужен, чтобы следующая загрузка начинала перебор с него, а не с CAN.
+int storage_get_last_elm_proto() {
+  uint32_t v = prefs.getUInt(KEY_LAST_ELM_PROTO, 0xFFFFFFFFu);
+  return v <= 4u ? (int)v : -1;
+}
+
+void storage_save_last_elm_proto(uint8_t idx) {
+  prefs.putUInt(KEY_LAST_ELM_PROTO, idx);
 }
 
 String storage_get_drag_last() { return prefs.getString(KEY_DRAG_LAST, ""); }

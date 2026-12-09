@@ -42,6 +42,17 @@ void storage_save_last_phone_name(const String& name);
 // несколько секунд на повторное зондирование multi-PID.
 String storage_get_no_multi_elm();
 void storage_save_no_multi_elm(const String &addr);
+// Протокол, на котором выяснилось отсутствие `010C0D`: запись о multi-PID
+// действительна только для него (на CAN формат ответов другой). -1 = старая
+// запись без протокола, её не применяем — дешевле один раз перепроверить.
+int storage_get_no_multi_proto();
+void storage_save_no_multi_proto(uint8_t idx);
+
+// Рабочий протокол ELM (индекс в таблице драйвера), -1 = ещё не определён.
+// Следующая загрузка начинает перебор с него: CAN первым по умолчанию, но
+// машина на KWP не должна каждую загрузку ждать неудачного ATSP7.
+int storage_get_last_elm_proto();
+void storage_save_last_elm_proto(uint8_t idx);
 
 // Последний и лучший замер разгона. Формат строки задаёт dragrace.cpp:
 // "target,total_cs,cs0|cs1|...", пустая строка = замеров ещё не было.

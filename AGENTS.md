@@ -146,7 +146,9 @@ ESP32-S3 прибор Honda Dunk AF78 на PlatformIO/Arduino. Один env: `jc
 - NVS namespace `smartdash`: `last_elm`, `last_elm_type`, `last_elm_name`,
   `last_phone`, `last_phone_type`, `last_phone_name` (зеркало elm-ключей для ANCS),
   `elm_no_multi` (MAC адаптера, у которого `010C0D` не поддерживается — после
-  отката повторное зондирование на каждой загрузке не делается), `drag_last`,
+  отката повторное зондирование на каждой загрузке не делается), `elm_no_multi_p`
+  (протокол, на котором это выяснено), `last_elm_proto` (рабочий протокол прошлого
+  запуска — с него начинается перебор), `drag_last`,
   `drag_best_60/80/100`, `drag_run_seq`, `trip_dist`/`trip_eng`/`trip_max_*`/
   `trip_min_volt`/`trip_fuel_ml`/`trip_fuel_dist`/`trip_has_fuel` (счётчики поездки,
   `src/trip.cpp`), плюс пользовательские `cfg_*` из `src/settings.cpp`
@@ -222,6 +224,14 @@ ESP32-S3 прибор Honda Dunk AF78 на PlatformIO/Arduino. Один env: `jc
   для Vgate/iCar — профиль `18F0` (`write=2AF1`, `notify=2AF0`).
   Fallback `write=0x2a00` / `notify=0xfff1` **не работает**: AT-команды не доходят
   и инициализация висит на `Initializing ELM...`.
+- Протоколы перебираются `ATSP7` → `ATSP6` → `ATSP5` → `ATSP4` → `ATSP0`
+  (CAN 29/500, CAN 11/500, KWP fast, KWP slow, авто). Первым идёт и рабочий протокол
+  прошлого запуска из NVS `last_elm_proto`: иначе KWP-машина каждую загрузку тратила бы
+  секунды на заведомо неудачный `ATSP7`. `010C0D` зондируется заново при смене
+  протокола — кэш `elm_no_multi` помнит и его (`elm_no_multi_p`).
+- Разбор Mode 03 зависит от протокола: в CAN после `43` есть байт-счётчик кодов, в KWP
+  его нет; многофреймовый ответ (`0:`, `1:`) склеивается, префиксы кадров снимаются и в
+  `compactHex()`, и в `parseDtcReply()`.
 - Сначала пробуется адрес из NVS с типом адреса, ретраи 2→60 с; после трёх неудач —
   поиск любого совместимого адаптера.
 - Сканирование/подключение идёт в фоне независимо от того, открыт экран ELM Monitor

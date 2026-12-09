@@ -136,35 +136,68 @@ int initIdx = 0;
 const char* initCmds[] = {"ATZ", "ATE0", "ATL0", "ATS0", "ATH0"};
 constexpr int INIT_N = sizeof(initCmds) / sizeof(initCmds[0]);
 
-// По данным телефонного приложения мотоцикл работает по ISO 14230-4 KWP.
-// ATSP0 (авто) у дешёвых клонов ELM327 может искать протокол дольше, чем
-// ждёт прошивка, поэтому сначала пробуем явные KWP-варианты, затем авто.
-const char* protoCmds[] = {"ATSP5", "ATSP4", "ATSP0"};  // fast init / slow init / auto
-constexpr uint32_t protoPidTimeout[] = {6000, 6000, 8000};
-constexpr int PROTO_N = 3;
-uint8_t protoIdx = 0;
+// Порядок протоколов: сначала CAN (быстрее и поддерживается адаптером по
+// описанию), затем KWP. ATSP7 — ISO 15765-4 CAN, 29-битный ID, 500 кбит/с;
+// ATSP6 — тот же ISO 15765-4, но 11-битный ID: на мотоциклах Honda OBD чаще
+// именно он, и без него CAN-ветка на 29-битном варианте могла бы не найти ЭБУ.
+// ATSP5/ATSP4 — ISO 14230-4 KWP (fast/slow init) на случай K-линии; ATSP0 —
+// автоопределение последним шансом. ATSP0 у дешёвых клонов ELM327 может искать
+// протокол дольше, чем ждёт прошивка, поэтому явные варианты идут раньше.
+// Индексы этой таблицы — значения ProtoId из elm_internal.h.
+const char* protoCmds[] = {"ATSP7", "ATSP6", "ATSP5", "ATSP4", "ATSP0"};
+constexpr uint32_t protoPidTimeout[] = {6000, 6000, 6000, 6000, 8000};
+constexpr int PROTO_N = PROTO_COUNT;
+
+// Индекс протокола в порядке перебора. Рабочий протокол прошлого запуска
+// (NVS `last_elm_proto`) пробуется первым: иначе CAN-адаптер на KWP-машине
+// каждую загрузку тратил бы секунды на заведомо неудачный ATSP7.
+uint8_t protoOrder[PROTO_N] = {PROTO_CAN29, PROTO_CAN11, PROTO_KWP_FAST,
+                               PROTO_KWP_SLOW, PROTO_AUTO};
+uint8_t protoIdx = 0;  // позиция в protoOrder
 
 // Человекочитаемое название протокола для экрана подключённого ELM.
 const char* protoLabel(int idx) {
-  if (idx == 0) return "KWP fast (ATSP5)";
-  if (idx == 1) return "KWP slow (ATSP4)";
+  if (idx == PROTO_CAN29) return "CAN 29/500 (ATSP7)";
+  if (idx == PROTO_CAN11) return "CAN 11/500 (ATSP6)";
+  if (idx == PROTO_KWP_FAST) return "KWP fast (ATSP5)";
+  if (idx == PROTO_KWP_SLOW) return "KWP slow (ATSP4)";
   return "Auto (ATSP0)";
+}
+
+// Протокол, который пробуется сейчас: позиция в порядке перебора -> индекс
+// в protoCmds/protoLabel.
+int curProto() { return protoOrder[protoIdx]; }
+
+// Порядок перебора: рабочий протокол прошлого запуска (NVS `last_elm_proto`)
+// идёт первым, остальные — в обычном порядке 0..PROTO_N-1. Иначе CAN-адаптер
+// на машине с KWP каждую загрузку тратил бы секунды на заведомо неудачный ATSP7.
+void buildProtoOrder() {
+  const int saved = storage_get_last_elm_proto();
+  uint8_t n = 0;
+  if (saved >= 0 && saved < PROTO_N) protoOrder[n++] = (uint8_t)saved;
+  for (uint8_t i = 0; i < PROTO_N; i++) {
+    if ((int)i == saved) continue;
+    protoOrder[n++] = i;
+  }
+  protoIdx = 0;
 }
 
 void startInit() {
   initState = INIT_SEND;
   initPhase = INIT_AT;
   initIdx = 0;
-  protoIdx = 0;
+  buildProtoOrder();
   obdOnInitStart(pendingAddr);
   cmdState = CMD_IDLE;
   setStatus(ElmStatus::Initializing);
-  storage_log("INIT start addr=%s", pendingAddr.c_str());
+  storage_log("INIT start addr=%s proto=%s", pendingAddr.c_str(),
+              protoCmds[curProto()]);
   if (!useMultiPid) storage_log("PROFILE legacy (saved) addr=%s", pendingAddr.c_str());
 }
 
 // Продвинуть автомат AT-инициализации на один шаг. Ошибка на любом протоколе
-// не обрывает поиск сразу: перебираются ATSP5 -> ATSP4 -> ATSP0.
+// не обрывает поиск сразу: перебираются ATSP7 -> ATSP6 -> ATSP5 -> ATSP4 ->
+// ATSP0 (рабочий протокол прошлого запуска идёт первым, см. buildProtoOrder).
 void handleInit() {
   if (initState != INIT_SEND && initState != INIT_WAIT) return;
 
@@ -177,12 +210,12 @@ void handleInit() {
         tmo = (initIdx == 0) ? 2500 : 1200;  // ATZ отвечает дольше
         break;
       case INIT_PROTO:
-        cmd = protoCmds[protoIdx];
+        cmd = protoCmds[curProto()];
         tmo = 1500;
         break;
       case INIT_PID:
         cmd = "0100";
-        tmo = protoPidTimeout[protoIdx];
+        tmo = protoPidTimeout[curProto()];
         break;
     }
     if (sendCmdAsync(cmd, tmo)) initState = INIT_WAIT;
@@ -192,7 +225,7 @@ void handleInit() {
 
   if (!readCmdResult(cmdResp)) return;
   const char* sent = initPhase == INIT_AT ? initCmds[initIdx]
-                     : initPhase == INIT_PROTO ? protoCmds[protoIdx]
+                     : initPhase == INIT_PROTO ? protoCmds[curProto()]
                                               : "0100";
   (void)sent;  // при выключенных логах аргумент SD_LOG не используется
   SD_LOG("[ELM] %s -> %s\n", sent, cmdResp.c_str());
@@ -210,7 +243,7 @@ void handleInit() {
 
   if (initPhase == INIT_PROTO) {
     if (respHasError(cmdResp)) {
-      storage_log("PROTO %s rejected", protoCmds[protoIdx]);
+      storage_log("PROTO %s rejected", protoCmds[curProto()]);
       if (++protoIdx >= PROTO_N) {
         initState = INIT_FAIL;
         return;
@@ -227,11 +260,15 @@ void handleInit() {
     connected = true;
     targetFailCount = 0;
     directConnectNext = true;  // следующая потеря связи: сразу к этому MAC
+    activeProto = (uint8_t)curProto();  // формат ответов следующих запросов
     obdOnInitDone();
     // Сохраняем только подтверждённый адаптер и тип его адреса — он нужен
     // для прямого reconnect без сканирования после перезагрузки.
     storage_save_last_elm(pendingAddr);
     storage_save_last_elm_type(pendingAddrType);
+    // Рабочий протокол запоминается, чтобы следующая загрузка начинала с него,
+    // а не тратила секунды на перебор заведомо неподходящих вариантов.
+    storage_save_last_elm_proto(curProto());
     // Данные для экрана active-соединения: протокол выбран после 0100, имя и
     // адрес уже запомнены на этапе подключения.
     String nameToSave;
@@ -239,7 +276,7 @@ void handleInit() {
     if (!linked.address[0]) {
       snprintf(linked.address, sizeof(linked.address), "%s", pendingAddr.c_str());
     }
-    snprintf(linked.proto, sizeof(linked.proto), "%s", protoLabel(protoIdx));
+    snprintf(linked.proto, sizeof(linked.proto), "%s", protoLabel(curProto()));
     if (!linked.name[0]) snprintf(linked.name, sizeof(linked.name), "<unknown>");
     linked.sinceMs = millis();
     nameToSave = linked.name;
@@ -248,12 +285,12 @@ void handleInit() {
     setStatus(ElmStatus::Connected);
     dash.connected = true;
     pushData(dash);
-    SD_LOG("[ELM] init done, proto %s\n", protoCmds[protoIdx]);
-    storage_log("INIT done proto=%s addr=%s", protoCmds[protoIdx], pendingAddr.c_str());
+    SD_LOG("[ELM] init done, proto %s\n", protoCmds[curProto()]);
+    storage_log("INIT done proto=%s addr=%s", protoCmds[curProto()], pendingAddr.c_str());
     return;
   }
 
-  storage_log("PROTO %s no PID in 0100 -> next", protoCmds[protoIdx]);
+  storage_log("PROTO %s no PID in 0100 -> next", protoCmds[curProto()]);
   if (++protoIdx >= PROTO_N) {
     initState = INIT_FAIL;
     return;

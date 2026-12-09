@@ -28,6 +28,10 @@ namespace elm {
 // Всё остальное состояние опроса ниже и наружу не выходит.
 DashData dash;            // собирается только в elmTask
 bool useMultiPid = true;  // 010C0D даёт обороты и скорость за один ответ
+// Протокол, на котором идёт текущий опрос (индекс в protoCmds elm327.cpp):
+// 0 = CAN 29/500, 1 = KWP fast, 2 = KWP slow, 3 = авто. Влияет на формат
+// ответа Mode 03 (в CAN после 43 есть байт-счётчик кодов).
+uint8_t activeProto = PROTO_CAN29;
 
 namespace {
 
@@ -219,16 +223,38 @@ int hexByte(const String& s, int idx) {
   return hexByteAt(s.c_str(), s.length(), idx);
 }
 
-// В ответе OBD могут быть пробелы, CRLF и эхо команды. Оставляем только hex-цифры;
-// для одного запроса с несколькими PID строку уплотняем один раз и ищем в ней
-// каждый pattern (0x40 | service, pid) по отдельности.
+// В ответе OBD могут быть пробелы, CRLF, эхо команды и номера кадров CAN
+// («0: 41 0C 1A F8», «1: ...»). Оставляем только hex-цифры ответа; префикс
+// «N:» перед двоеточием отбрасываем целиком: его цифры не данные, а иначе на
+// CAN в compact попало бы «0410C...» и разбор PID/счётчика DTC сдвинулся бы.
 void compactHex(const String& resp, String& compact) {
   compact = "";
   compact.reserve(resp.length());
-  for (size_t i = 0; i < resp.length(); i++) {
-    char c = resp[i];
-    if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))
-      compact += (char)toupper(c);
+  const size_t n = resp.length();
+  for (size_t i = 0; i < n; i++) {
+    const char c = resp[i];
+    const bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+                     (c >= 'A' && c <= 'F');
+    if (!hex) continue;
+    // Номер кадра — одна-две hex-цифры, сразу за ними ':'.
+    size_t j = i;
+    bool frameNo = false;
+    while (j < n && j - i < 4) {
+      const char d = resp[j];
+      const bool dh = (d >= '0' && d <= '9') || (d >= 'a' && d <= 'f') ||
+                      (d >= 'A' && d <= 'F');
+      if (dh) {
+        ++j;
+        continue;
+      }
+      frameNo = (d == ':');
+      break;
+    }
+    if (frameNo) {
+      i = j;  // цикл сделает ++i и перейдёт к байтам после ':'
+      continue;
+    }
+    compact += (char)toupper(c);
   }
 }
 
@@ -314,10 +340,17 @@ bool parseVoltage(const String& resp, float& volt) {
   return true;
 }
 
-// Разбор ответа Mode 03. В ISO 14230 (KWP, наши ATSP5/ATSP4) после 43 сразу
-// идут пары байт кодов — байта-счётчика нет (он появляется только в CAN).
-// Якортимся на начало строки ответа, а не на indexOf("43"): 0x43 может быть
-// младшим байтом кода (P0143 = 01 43). Паддинг 00 00 / FF FF пропускаем.
+// Разбор ответа Mode 03. Формат зависит от протокола:
+//   KWP/ISO 14230 (ATSP5/ATSP4) — после 43 сразу идут пары байт кодов,
+//     байта-счётчика нет;
+//   CAN/ISO 15765-4 (ATSP7/ATSP6) — после 43 идёт байт с числом кодов, затем пары.
+// Якортимся на первый байт ответа, а не на indexOf("43"): 0x43 может быть
+// младшим байтом кода (P0143 = 01 43). Паддинг 00 00 / FF FF / 55 55 / AA AA
+// пропускаем.
+// Многофреймовый CAN-ответ приходит как «0: 43 02 01 33», «1: ...» — номера
+// кадров снимаем, байты продолжения дописываем к тому же ответу. Разбор идёт
+// потоком hex-цифр прямо из исходной строки: ни String, ни второго буфера на
+// 512 байт (стек elmTask всего 6 КБ).
 ElmDtcState parseDtcReply(const String& resp, ElmDtcInfo& out) {
   out = ElmDtcInfo();
   out.updatedAtMs = millis();
@@ -332,13 +365,12 @@ ElmDtcState parseDtcReply(const String& resp, ElmDtcInfo& out) {
     return out.state;
   }
 
-  // Строку режем по '\n'/'\r'/'>' прямо в исходном буфере, а compact собираем
-  // в фиксированный массив. String/substring/remove здесь давали несколько
-  // alloc/free на каждый ответ Mode 03 (раз в 5 с на экране диагностики).
   const char* text = resp.c_str();
   const size_t n = resp.length();
-  char compact[RX_RING_SIZE + 1];
+  uint8_t bytes[RX_RING_SIZE / 2 + 1];
+  size_t nbytes = 0;
   bool sawReply = false;
+  bool first = true;  // ещё не нашли строку с ответом 43
   size_t start = 0;
   while (start <= n) {
     size_t end = start;
@@ -352,8 +384,7 @@ ElmDtcState parseDtcReply(const String& resp, ElmDtcInfo& out) {
     if (lineEnd - lineStart == 2 && text[lineStart] == '0' && text[lineStart + 1] == '3')
       continue;  // эхо команды при включённом ATE
 
-    // CAN multi-frame иногда приходит как "0: 43 ..."; у KWP его нет, но
-    // такая нормализация строки не мешает.
+    // Номер кадра CAN («0:», «12:») — часть оформления, а не данные.
     size_t colon = lineStart;
     while (colon < lineEnd && text[colon] != ':') ++colon;
     if (colon > lineStart && colon - lineStart < 4) {
@@ -369,42 +400,76 @@ ElmDtcState parseDtcReply(const String& resp, ElmDtcInfo& out) {
     }
     if (!hexOnly) continue;
 
-    size_t clen = 0;
+    // Байты строки: hex-цифры парами, пробелы между ними — не данные.
+    const size_t lineBytes = nbytes;
+    int hi = -1;
     for (size_t i = lineStart; i < lineEnd; ++i) {
-      const char c = text[i];
-      if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))
-        compact[clen++] = (char)toupper((unsigned char)c);
+      const int nib = hexNibble(text[i]);
+      if (nib < 0) continue;
+      if (hi < 0) {
+        hi = nib;
+      } else {
+        if (nbytes < sizeof(bytes)) bytes[nbytes++] = (uint8_t)((hi << 4) | nib);
+        hi = -1;
+      }
     }
-    compact[clen] = '\0';
+    const size_t got = nbytes - lineBytes;
+    if (got == 0) continue;
 
-    // Эхо, склеенное с ответом при ATL0: "0343 01 33 ...".
-    if (clen >= 6 && compact[0] == '0' && compact[1] == '3' &&
-        compact[2] == '4' && compact[3] == '3') {
-      memmove(compact, compact + 2, clen - 2);
-      clen -= 2;
-      compact[clen] = '\0';
-    }
-    if (clen >= 4 && memcmp(compact, "7F03", 4) == 0) {  // 7F 03 11 / 7F 03 12
-      out.state = ElmDtcState::Error;
-      return out.state;
-    }
-    if (clen < 4 || compact[0] != '4' || compact[1] != '3') continue;
-
-    sawReply = true;
-    // Шаг 4 hex-символа = 2 байта одного DTC. Не ищем "43" внутри строки.
-    for (int pos = 2; pos + 3 < (int)clen && out.count < MAX_DTC; pos += 4) {
-      const int hi = hexByteAt(compact, clen, pos);
-      const int lo = hexByteAt(compact, clen, pos + 2);
-      if (hi < 0 || lo < 0) break;
-      const uint16_t code = (uint16_t)((hi << 8) | lo);
-      if (code == 0x0000 || code == 0xFFFF) continue;  // паддинг
-      out.codes[out.count++] = code;
+    if (first) {
+      // Эхо, склеенное с ответом при ATL0: «0343 01 33 ...» — первые два
+      // символа «03» это команда, дальше уже ответ.
+      if (bytes[lineBytes] == 0x03 && got >= 2 && bytes[lineBytes + 1] == 0x43) {
+        memmove(&bytes[lineBytes], &bytes[lineBytes + 1], got - 1);
+        nbytes--;
+      }
+      // 7F 03 11 / 7F 03 12 — отрицательный ответ ЭБУ на Mode 03.
+      if (got >= 2 && bytes[lineBytes] == 0x7F && bytes[lineBytes + 1] == 0x03) {
+        out.state = ElmDtcState::Error;
+        return out.state;
+      }
+      if (bytes[lineBytes] != 0x43) {
+        // Это не ответ Mode 03 (например, мусор от клона) — ищем дальше,
+        // откатив уже прочитанные байты этой строки.
+        nbytes = lineBytes;
+        continue;
+      }
+      first = false;
+      sawReply = true;
     }
   }
 
-  if (out.count) out.state = ElmDtcState::Ok;
-  else if (sawReply) out.state = ElmDtcState::Ok;  // ответ 43 без кодов
-  else out.state = ElmDtcState::Error;             // таймаут или мусор
+  if (!sawReply) {
+    out.state = ElmDtcState::Error;  // таймаут или мусор
+    return out.state;
+  }
+
+  // После 43: у CAN байт-счётчик, у KWP сразу пары. Для ATSP0 протокол
+  // неизвестен, но формат выдаёт длина: у CAN остаток нечётный (1 + 2·N),
+  // у KWP чётный (2·N).
+  size_t pos = 1;  // пропускаем 43
+  size_t want = MAX_DTC;
+  const size_t rest = nbytes - 1;
+  const bool canLike = isCanProto(activeProto) ||
+                       (activeProto == PROTO_AUTO && rest >= 3 && (rest % 2) == 1);
+  if (canLike && rest >= 1) {
+    // Счётчик принимаем, только если он согласуется с длиной (паддинг 00 00
+    // допускает лишние байты). Иначе клон отдал KWP-формат без счётчика, и
+    // первый «счётчик» на самом деле старший байт кода P0133 — читаем пары.
+    const uint8_t declared = bytes[1];
+    if (1 + (size_t)declared * 2 <= rest) {
+      pos = 2;
+      if (declared <= MAX_DTC) want = declared;
+    }
+  }
+  for (; pos + 1 < nbytes && out.count < want; pos += 2) {
+    const uint16_t code = (uint16_t)((bytes[pos] << 8) | bytes[pos + 1]);
+    // Паддинг: нули, 0xFFFF и битовые маски CAN (0x5555/0xAAAA).
+    if (code == 0x0000 || code == 0xFFFF || code == 0x5555 || code == 0xAAAA) continue;
+    out.codes[out.count++] = code;
+  }
+
+  out.state = ElmDtcState::Ok;  // ответ 43 есть, кодов может не быть
   return out.state;
 }
 
@@ -441,7 +506,9 @@ bool handleFastReply(const String& resp, bool fresh) {
         lastSlowPoll = millis();
         slowStep = 0;   // круг медленного слота — с температуры
         storage_save_no_multi_elm(pendingAddr);
-        storage_log("POLL multi-PID unsupported -> legacy 010C/010D/0105/ATRV");
+        storage_save_no_multi_proto(activeProto);
+        storage_log("POLL multi-PID unsupported -> legacy 010C/010D/0105/ATRV proto=%d",
+                    (int)activeProto);
       }
     } else if (p.hasRpm) {
       multiFails = 0;
@@ -744,9 +811,11 @@ void obdOnInitStart(const String& addr) {
   // ОЖ, чем литры.
   fuelPoll = FUEL_PID;
   fuelFails = 0;
-  // Если адаптер уже «провалил» 010C0D, не повторяем зондирование при каждой
-  // загрузке: оно стоит несколько секунд адаптивной паузы после старта.
-  useMultiPid = !storage_get_no_multi_elm().equalsIgnoreCase(addr);
+  // Протокол ещё не выбран (handleInit дойдёт до 0100 позже), поэтому здесь
+  // только сбрасываем профиль. Запись из NVS применяется в obdOnInitDone(),
+  // когда activeProto уже известен: вывод об отсутствии 010C0D действителен
+  // только для того протокола, на котором его сделали.
+  useMultiPid = true;
   multiFails = 0;
 }
 
@@ -757,6 +826,13 @@ void obdOnInitDone() {
   lastSlowPoll = millis();
   pollGap = POLL_GAP_MS;
   pollGoodStreak = 0;
+  // Запись «этот адаптер не умеет 010C0D» действительна только для протокола,
+  // на котором её сделали. На CAN и KWP форматы ответов разные, поэтому
+  // переносить вывод с одного на другой нельзя — лишний раз зондируем.
+  const int noMultiProto = storage_get_no_multi_proto();
+  useMultiPid = !(storage_get_no_multi_elm().equalsIgnoreCase(pendingAddr) &&
+                  noMultiProto == (int)activeProto);
+  multiFails = 0;
 }
 
 // Начало новой попытки подключения: поток опроса прошлого линка уже неактуален.
