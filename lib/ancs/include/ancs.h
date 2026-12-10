@@ -46,8 +46,8 @@ struct AncsPhoneInfo {
 //
 // Запись — это состояние уведомления в шторке телефона, а не строка истории:
 // повторный Added/Modified с тем же uid обновляет её на месте, Removed гасит
-// (`active = false`). Наружу (ancs_get_note/ancs_get_notes/ancs_note_count)
-// отдаются только активные записи; погашенные остаются в кольце до вытеснения.
+// (`active = false`). Наружу (ancs_get_note/ancs_note_count) отдаются только
+// активные записи; погашенные остаются в кольце до вытеснения.
 struct AncsNote {
   uint32_t uid;
   uint32_t atMs;    // момент первого появления в текущей сессии
@@ -69,15 +69,14 @@ struct AncsNote {
   char message[256];
 };
 
-// Запустить BLE-задачу. NimBLE должен быть уже инициализирован хостом
-// (NimBLEDevice::init()): второй раз его инициализировать нельзя. host может
-// быть nullptr — тогда радио никто не отдаст и режим не включится, но объекты
-// будут созданы. Хост обязан жить всё время работы библиотеки.
 // Размер кольца уведомлений. Задаётся приложением до ancs_init(); это чистая
 // политика хранения, протокол от него не зависит. Память под кольцо и индекс
 // порядка выделяется в PSRAM на ancs_init(). 0 — режим не включится.
 void ancs_set_capacity(size_t notes);
-size_t ancs_capacity();
+// Запустить BLE-задачу. NimBLE должен быть уже инициализирован хостом
+// (NimBLEDevice::init()): второй раз его инициализировать нельзя. host может
+// быть nullptr — тогда радио никто не отдаст и режим не включится, но объекты
+// будут созданы. Хост обязан жить всё время работы библиотеки.
 void ancs_init(AncsHost* host);
 bool ancs_is_enabled();
 void ancs_set_enabled(bool on);    // включить/выключить режим (радио берётся у хоста)
@@ -91,20 +90,16 @@ void ancs_request_info();          // состояние в host->console()
 void ancs_request_dump();          // выписать собранные уведомления в host->console()
 void ancs_set_auto_connect(bool on);  // подключать ли найденный телефон без тапа
 bool ancs_auto_connect();
-// Симуляция одного уведомления без телефона: 'nav note app=... title=... msg=...'.
+// Симуляция уведомления без телефона: 'nav note app=... title=... msg=...'.
 // Очередь однолитровая: пока ancs_loop() не разобрал предыдущее, новое
 // отвергается. Проверяет экран и журнал без живого iPhone.
-bool ancs_sim_note(const char* app, const char* title, const char* msg);
 // Событие по известному UID: ev 1 — modified (текст обновился на месте),
-// ev 2 — removed (уведомление убрали из шторки). Проверяет, что экран Nav
-// ведёт себя как кэш активных уведомлений, а не как журнал.
+// ev 2 — removed (уведомление убрали из шторки).
 bool ancs_sim_event(uint32_t uid, uint8_t ev, const char* app, const char* title,
                     const char* msg);
 
 AncsStatus ancs_status();
-size_t ancs_get_found(AncsScanEntry* out, size_t max);
 bool ancs_get_connected(AncsPhoneInfo& out);
-size_t ancs_get_notes(AncsNote* out, size_t max);
 // Одно сообщение по позиции от конца: 0 — самое свежее. Экран читает кольцо
 // по одному, а не копией целиком.
 bool ancs_get_note(AncsNote& out, size_t posFromEnd);

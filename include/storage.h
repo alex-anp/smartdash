@@ -20,7 +20,7 @@ bool storage_sd_ready();
 String storage_sd_label();
 String storage_get_last_elm();
 void storage_save_last_elm(const String &addr);
-// Тип BLE-адреса: -1 = не сохранён (старая прошивка), 0 = public, 1 = random.
+// Тип BLE-адреса: -1 = не сохранён, 0 = public, 1 = random.
 int storage_get_last_elm_type();
 void storage_save_last_elm_type(uint8_t type);
 // Имя успешно подключённого адаптера: нужно для экрана информации о ELM после
@@ -43,8 +43,8 @@ void storage_save_last_phone_name(const String& name);
 String storage_get_no_multi_elm();
 void storage_save_no_multi_elm(const String &addr);
 // Протокол, на котором выяснилось отсутствие `010C0D`: запись о multi-PID
-// действительна только для него (на CAN формат ответов другой). -1 = старая
-// запись без протокола, её не применяем — дешевле один раз перепроверить.
+// действительна только для него (на CAN формат ответов другой). -1 = записи
+// нет, её не применяем — дешевле один раз перепроверить.
 int storage_get_no_multi_proto();
 void storage_save_no_multi_proto(uint8_t idx);
 
@@ -67,9 +67,8 @@ int storage_get_last_elm_proto();
 void storage_save_last_elm_proto(uint8_t idx);
 
 // Последний и лучший замер разгона. Формат строки задаёт dragrace.cpp:
-// "target,total_cs,cs0|cs1|...", пустая строка = замеров ещё не было.
-// Лучший результат хранится отдельно для каждой цели (60/80/100).
-String storage_get_drag_last();
+// "target,total_cs,cs0|cs1|...". Лучший результат хранится отдельно для
+// каждой цели (60/80/100).
 void storage_save_drag_last(const String& line);
 String storage_get_drag_best(uint16_t target);
 void storage_save_drag_best(uint16_t target, const String& line);
@@ -95,8 +94,8 @@ size_t storage_log_tail_start(size_t tailBytes);
 void storage_clear_log();
 
 // Журнал навигации: поток уведомлений ANCS пишется в отдельный файл /nav.log
-// (+ /nav.prev.log при 512 КБ), механика та же, что у /elm.log. Отдельный
-// мьютекс и дескриптор: журналы независимы, запись одного не ждёт другого.
+// (+ /nav.prev.log при 512 КБ). Свой мьютекс и дескриптор: запись одного
+// журнала не ждёт другого.
 void storage_nav_log(const char* fmt, ...);
 void storage_nav_log_v(const char* fmt, va_list args);
 size_t storage_nav_log_size();

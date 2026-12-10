@@ -52,7 +52,7 @@ void trip_init();      // загрузить счётчики из NVS (один
 // устаревший кэш выглядел бы свежим.
 // load_pct/load_ms — расчётная нагрузка 0104 и момент её ответа: по ним
 // модель (src/fuel_model.cpp) считает расход на ЭБУ без 015E/0110. Параметры
-// необязательные, чтобы вызовы из тестового режима и старый код не ломались.
+// необязательные: вызовы без данных нагрузки допустимы.
 void trip_feed(uint32_t t_ms, int speed_kmh, int rpm, int coolant_c, float volt,
                bool connected, float fuel_lph = 0.0f, bool hasFuel = false,
                uint32_t fuel_ms = 0, float load_pct = 0.0f, bool hasLoad = false,

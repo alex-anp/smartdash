@@ -172,15 +172,14 @@ void recalcDerived() {
   }
 }
 
-// Обнуление всех счётчиков. Общая часть ручного сброса (удержание на экране,
-// команда `trip reset`) и автоматического при переполнении поля пробега:
-// отличается только строка в журнале.
-void resetCounters(const char* event) {
+// Обнуление счётчиков и кэшей источников расхода. Следующий сэмпл начнёт
+// интервал заново, поэтому старые значения не начислятся поверх новых.
+void clearState() {
   stats = TripStats();
   distRemainder = 0;
   fuelUl = 0;
   fuelFrac = 0.0f;
-  lastSampleMs = 0;   // следующий сэмпл начнёт интервал заново
+  lastSampleMs = 0;
   lastConnected = false;
   lastFuelLph = 0.0f;
   fuelValid = false;
@@ -193,6 +192,13 @@ void resetCounters(const char* event) {
   lastCoolant = COOLANT_NO_DATA;
   lastTier = FuelModelTier::Off;
   lastModelLph = 0.0f;
+}
+
+// Сброс поездки: общая часть ручного сброса (удержание на экране, команда
+// `trip reset`) и автоматического при переполнении поля пробега. Отличается
+// только строка в журнале.
+void resetCounters(const char* event) {
+  clearState();
   // Нули тоже нужно записать, иначе после перезагрузки вернётся старый пробег.
   persisted = false;
   trip_save();
@@ -202,26 +208,10 @@ void resetCounters(const char* event) {
 }  // namespace
 
 void trip_init() {
-  stats = TripStats();
-  distRemainder = 0;
-  fuelUl = 0;
-  fuelFrac = 0.0f;
+  clearState();
   load();
   recalcDerived();
   persisted = true;
-  lastSampleMs = 0;
-  lastConnected = false;
-  lastFuelLph = 0.0f;
-  fuelValid = false;   // до первого ответа 015E или нагрузки начислять не по чему
-  lastFuelAnswerMs = 0;
-  fuelStampMs = 0;
-  lastLoadPct = 0.0f;
-  loadValid = false;
-  lastLoadAnswerMs = 0;
-  loadStampMs = 0;
-  lastCoolant = COOLANT_NO_DATA;
-  lastTier = FuelModelTier::Off;
-  lastModelLph = 0.0f;
   lastSaveMs = millis();
 }
 

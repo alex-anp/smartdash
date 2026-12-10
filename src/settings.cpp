@@ -5,7 +5,7 @@
  * замера. Напряжение хранится в десятых долях вольта, чтобы не держать float
  * в Preferences. После загрузки и после каждого изменения вызывается
  * settings_normalize(): она восстанавливает шаги значений и порядок порогов,
- * чтобы сохранённая вручную или старой прошивкой комбинация не сломала рендер.
+ * чтобы произвольная комбинация из NVS не сломала рендер.
  *
  * Настройки пишутся и применяются только из UI-задачи (веб-форма, About,
  * Serial), поэтому флаги журналов сразу доезжают до писателей через
@@ -38,8 +38,8 @@ int snapInt(int v, int lo, int hi, int step) {
 }  // namespace
 
 void settings_normalize() {
-  // Значения из NVS тоже могут быть испорчены старой прошивкой: не даём
-  // нечисловым float попасть в lroundf().
+  // Значения из NVS могут быть какими угодно: не даём нечисловым float
+  // попасть в lroundf().
   auto finite = [](float v, float fallback) { return isfinite(v) ? v : fallback; };
   const float voltLow = finite(gSettings.voltLow, 11.0f);
   const float voltMid = finite(gSettings.voltMid, 12.0f);
@@ -80,8 +80,8 @@ void settings_init() {
   gSettings.bootAnim = true;
   // По умолчанию AP выключен: радио и HTTP не тратят ресурсы, пока они не нужны.
   gSettings.webEnabled = false;
-  // Журналы включены по умолчанию — они и раньше писались всегда. Подканалы
-  // сохранены раздельно, чтобы можно было выключить только личный nav-журнал.
+  // Журналы включены по умолчанию. Подканалы сохранены раздельно, чтобы можно
+  // было выключить только личный nav-журнал.
   gSettings.logsEnabled = true;
   gSettings.logElm = true;
   gSettings.logNav = true;
@@ -99,8 +99,8 @@ void settings_init() {
   gSettings.voltHigh = p.getUInt("cfg_volt_hi", (uint32_t)lroundf(gSettings.voltHigh * 10.0f)) / 10.0f;
   gSettings.bootAnim = p.getUInt("cfg_boot_anim", 1) != 0;
   gSettings.webEnabled = p.getUInt("cfg_web_enabled", 0) != 0;
-  // Ключ cfg_logs=0 означает «мастер выключен». Отдельного cfg_logs_enabled
-  // нет: старое значение 0 и отсутствие ключа должны читаться по-разному.
+  // cfg_logs = мастер записи; отсутствие ключа даёт дефолт, а явный 0 —
+  // выключенный мастер.
   gSettings.logsEnabled = p.getUInt("cfg_logs", 1) != 0;
   gSettings.logElm = p.getUInt("cfg_log_elm", 1) != 0;
   gSettings.logNav = p.getUInt("cfg_log_nav", 1) != 0;

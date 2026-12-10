@@ -521,12 +521,11 @@ bool useChars(NimBLERemoteCharacteristic* w, NimBLERemoteCharacteristic* n) {
 }
 
 // Чем больше баллов, тем вероятнее, что это UART-характеристика ELM.
-// Стандартные GAP/Device Info (2Axx) не подходят: в логе уже было
-// write=0x2a00 (Device Name), из-за чего AT-команды не доходили до адаптера.
+// Стандартные GAP/Device Info (2Axx) не подходят: AT-команды через них до
+// адаптера не доходят.
 int uartScore(const String& u, bool write) {
   // Vgate vLinker / iCar Pro: сервис 18F0, notify=2AF0, write=2AF1.
-  // Это единственные 2Axx, которые могут быть UART; 2A00 (Device Name)
-  // по-прежнему исключён, из-за него и появился этот запрет.
+  // Это единственные 2Axx, которые могут быть UART; остальные 2Axx исключены.
   if (u == "2AF0" || u == "2AF1") {
     if (write) return u == "2AF1" ? 95 : 70;
     return u == "2AF0" ? 95 : 70;
@@ -682,9 +681,8 @@ bool sendCmdAsync(const char* cmd, uint32_t timeoutMs) {
   if (outLen + 1 > sizeof(out)) return false;
   memcpy(out, cmd, outLen);
   out[outLen] = '\r';
-  // WRITE_REQ можно запрашивать только у характеристики с флагом WRITE.
-  // У клонов с FFF1 = WRITE_NO_RSP старый код (!canWrite()) запрашивал
-  // неподдерживаемый WRITE_REQ и все AT-команды падали.
+  // WRITE_REQ можно запрашивать только у характеристики с флагом WRITE:
+  // у клонов FFF1 бывает WRITE_NO_RSP, и запрос WRITE_REQ обрывает AT-команды.
   bool response = chrWrite->canWrite();
   bool ok = chrWrite->writeValue((uint8_t*)out, outLen + 1, response);
   if (!ok) return false;
@@ -762,11 +760,11 @@ static bool startConnect(const NimBLEAddress& addr, const String& addrText, uint
     }
     client = NimBLEDevice::createClient();
     client->setClientCallbacks(&clientCB, false);
-    // 24..40 = 30..50 мс, supervision timeout 200 = 2 с: надёжнее для клонов,
-    // чем прежние 15 мс / 510 мс.
+    // 24..40 = 30..50 мс, supervision timeout 200 = 2 с: клоны надёжнее
+    // держат такой интервал, чем минимальный.
     client->setConnectionParams(24, 40, 0, 200);
-    // Внимание: аргумент — МИЛЛИСЕКУНДЫ. Прежнее значение 3 означало 3 мс,
-    // из-за чего попытка подключения обрывалась почти сразу.
+    // Аргумент — МИЛЛИСЕКУНДЫ: слишком малое значение обрывает попытку
+    // подключения почти сразу.
     client->setConnectTimeout(5000);
   }
 

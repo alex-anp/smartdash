@@ -64,8 +64,8 @@ class LGFX : public lgfx::LGFX_Device {
     }
 
     {
-      // Подсветка через PWM; яркость задаётся одним фиксированным уровнем в
-      // display_init() — регулятора в настройках пока нет.
+      // Подсветка через PWM; яркость задаётся одним фиксированным уровнем
+      // в display_init().
       auto cfg = _light.config();
       cfg.pin_bl = TFT_BLK;
       cfg.invert = false;

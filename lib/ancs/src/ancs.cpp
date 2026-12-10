@@ -480,13 +480,10 @@ void releasePending(Pending& p);
 Pending* allocPending() {
   for (size_t i = 0; i < ANCS_MAX_PENDING; i++) {
     if (pend[i].used) continue;
-    // Слот обнуляется при выдаче, а не только при вытеснении. Публикация
-    // освобождает слот через `used = false`, оставляя в нём got=GOT_ALL,
-    // requested=true и текст прежнего уведомления. Новое событие получало такой
-    // слот, видело `requested == true` (запрос атрибутов пропускался) и
-    // `got == GOT_ALL` (checkPendingTimeouts() считал текст собранным) — на
-    // экран уходило СТАРОЕ сообщение под новым UID, без единого запроса
-    // атрибутов в журнале.
+    // Слот обнуляется при выдаче, а не только при вытеснении: после публикации
+    // в нём остаются got=GOT_ALL, requested=true и текст прошлого уведомления,
+    // и новое событие получило бы их как готовый ответ — на экран ушло бы
+    // старое сообщение под новым UID без запроса атрибутов.
     if (dsContSlot == &pend[i]) dsContSlot = nullptr;
     resetPending(pend[i]);
     return &pend[i];
@@ -1758,10 +1755,8 @@ void drainDs() {
     }
     if (cont) {
       // Продолжение — это ЧИСТЫЕ данные: ни commandID, ни UID, ни attrID.
-      // Проверено арифметикой по журналу: остаток 45 байт приходил пакетом
-      // ровно в 45 байт, а `c.len - 1` съедал первый из них — в тексте
-      // пропадала буква (`по к<0xbe>роткому` → `по кроткому`), а недобор
-      // `left=1` не закрывался никогда.
+      // Весь пакет идёт в значение: вычитание единицы съедало первый байт, и в
+      // тексте пропадала буква, а недобор `left=1` не закрывался никогда.
       const size_t take = c.len;
       const size_t used = take < cont->attrLeft ? take : cont->attrLeft;
       cont->attrLeft -= (uint16_t)used;
@@ -2010,9 +2005,8 @@ void printNotes() {
   // погашенные печатаются отдельной строкой-счётчиком, чтобы дамп объяснял
   // разницу.
   console("ANCS notes: %u (%u active)\r\n", (unsigned)total, (unsigned)active);
-  // Порядок печати — как на экране: по номеру прихода события. Кольцо хранит
-  // записи в порядке готовности атрибутов, и дамп в этом порядке не совпадал
-  // бы с тем, что видит пользователь.
+  // Порядок печати — как на экране: по номеру прихода события, а не в порядке
+  // готовности атрибутов, в котором записи лежат в кольце.
   //
   // Копия — одна запись за шаг и под мьютексом: AncsNote весит
   // ~470 байт, и массив из 99 штук в стек ancsTask (6 КБ) не влез бы.
@@ -2305,8 +2299,6 @@ void ancs_set_capacity(size_t notes) {
   if (!capacityLocked) noteCapacity = notes;
 }
 
-size_t ancs_capacity() { return noteCapacity; }
-
 void ancs_init(AncsHost* h) {
   host = h;
   capacityLocked = true;
@@ -2391,37 +2383,12 @@ void ancs_connect(const String& addr) {
   req.connect = true;
 }
 
-size_t ancs_get_found(AncsScanEntry* out, size_t max) {
-  if (!out || max == 0) return 0;
-  lockState();
-  size_t n = foundCount < max ? foundCount : max;
-  for (size_t i = 0; i < n; i++) memcpy(&out[i], &found[i], sizeof(AncsScanEntry));
-  unlockState();
-  return n;
-}
-
 bool ancs_get_connected(AncsPhoneInfo& out) {
   lockState();
   const bool valid = linkedValid;
   if (valid) out = linked;
   unlockState();
   return valid;
-}
-
-size_t ancs_get_notes(AncsNote* out, size_t max) {
-  if (!out || max == 0 || !notes || !noteOrder) return 0;
-  lockState();
-  // Порядок: от старых к новым по номеру прихода события (seq), а не по
-  // порядку публикации в кольце. Погашенные записи не отдаются.
-  rebuildOrderLocked();
-  const size_t total = noteActive;
-  const size_t first = total > max ? total - max : 0;
-  size_t n = 0;
-  for (size_t k = first; k < total && n < max; k++) {
-    memcpy(&out[n++], &notes[noteOrder[k]], sizeof(AncsNote));
-  }
-  unlockState();
-  return n;
 }
 
 // Одно сообщение по позиции от конца: 0 — самое свежее. Нужна потому, что
@@ -2441,18 +2408,13 @@ bool ancs_get_note(AncsNote& out, size_t posFromEnd) {
   return foundNote;
 }
 
-// Симуляция одного уведомления без телефона: 'nav note app=... title=... msg=...'.
-// Вызывается из задачи приложения, поэтому
-// копирование в буфер симуляции идёт под stateMutex: ancs_loop() читает его в
-// BLE-задаче, и без блокировки тексты могли бы зачитаться наполовину
-// записанными. Очередь однолитровая: пока ancs_loop() не разобрал предыдущее,
-// новое отвергается.
-bool ancs_sim_note(const char* app, const char* title, const char* msg) {
-  return ancs_sim_event(0, 0, app, title, msg);
-}
-
-// Событие по известному UID: ev 1 — modified (текст обновился на месте),
-// ev 2 — removed (уведомление убрали из шторки). uid 0 с ev 0 — новый note.
+// Симуляция события без телефона: 'nav note [uid=<n> ev=<0|1|2>] app=...'.
+// Вызывается из задачи приложения, поэтому копирование в буфер симуляции идёт
+// под stateMutex: ancs_loop() читает его в BLE-задаче, и без блокировки тексты
+// могли бы зачитаться наполовину записанными. Очередь однолитровая: пока
+// ancs_loop() не разобрал предыдущее, новое отвергается. ev 1 — modified
+// (текст обновился на месте), ev 2 — removed (убрали из шторки); uid 0 с ev 0
+// — новое уведомление.
 bool ancs_sim_event(uint32_t uid, uint8_t ev, const char* app, const char* title,
                     const char* msg) {
   lockState();
@@ -2639,11 +2601,11 @@ bool ancs_handle_line(const char* line) {
         p = end;
       }
       if (klen == 3 && strncmp(key, "app", 3) == 0) {
-        snprintf(app, sizeof(app), "%s", val);
+        copyText(app, sizeof(app), val);
       } else if (klen == 5 && strncmp(key, "title", 5) == 0) {
-        snprintf(title, sizeof(title), "%s", val);
+        copyText(title, sizeof(title), val);
       } else if (klen == 3 && strncmp(key, "msg", 3) == 0) {
-        snprintf(msg, sizeof(msg), "%s", val);
+        copyText(msg, sizeof(msg), val);
       } else if (klen == 3 && strncmp(key, "uid", 3) == 0) {
         uid = (uint32_t)strtoul(val, nullptr, 10);
       } else if (klen == 2 && strncmp(key, "ev", 2) == 0) {

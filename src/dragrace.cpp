@@ -121,7 +121,7 @@ void drag_feed(uint32_t t_ms, int rpm, int speed_kmh, bool connected) {
     // Максимум скорости и момент его достижения остаются на экране после финиша.
     if (speed_kmh > result.peak_speed) {
       result.peak_speed = (uint16_t)speed_kmh;
-      result.peak_cs = t_ms >= launchT ? (t_ms - launchT) / 10 : 0;
+      result.peak_cs = elapsedAt(t_ms);
     }
     // За один сэмпл могли проскочить сразу несколько отметок — фиксируем все.
     while (savedSplits < DRAG_MAX_SPLITS) {
@@ -129,8 +129,7 @@ void drag_feed(uint32_t t_ms, int rpm, int speed_kmh, bool connected) {
       if (k > target) break;
       if (!havePrev || prevSpeed >= k || speed_kmh < k || speed_kmh <= prevSpeed) break;
 
-      uint32_t crossed = crossTime(prevT, prevSpeed, t_ms, speed_kmh, k);
-      uint32_t cs = crossed >= launchT ? (crossed - launchT) / 10 : 0;
+      const uint32_t cs = elapsedAt(crossTime(prevT, prevSpeed, t_ms, speed_kmh, k));
       result.split_cs[savedSplits] = cs;
       result.delta_cs[savedSplits] = savedSplits == 0 ? cs : cs - result.split_cs[savedSplits - 1];
       result.has[savedSplits] = true;

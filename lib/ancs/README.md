@@ -20,7 +20,7 @@ HID-аксессуар, iPhone сам подключается к нему, а �
   Modified обновляют запись на месте, Removed гасит её, новое подключение
   очищает кольцо.
 - Контроль живости линка и дедлайн обнаружения характеристик.
-- Симуляция уведомлений без телефона: `ancs_sim_note()` / `ancs_sim_event()`.
+- Симуляция уведомлений без телефона: `ancs_sim_event()`.
 
 ## Подключение
 
@@ -69,7 +69,6 @@ void setup() {
 
 ```cpp
 void ancs_set_capacity(size_t notes);
-size_t ancs_capacity();
 
 void ancs_init(AncsHost* host);
 bool ancs_is_enabled();
@@ -87,10 +86,8 @@ bool ancs_auto_connect();
 
 AncsStatus ancs_status();
 bool ancs_get_connected(AncsPhoneInfo& out);
-size_t ancs_get_found(AncsScanEntry* out, size_t max);
 size_t ancs_found_count();
 
-size_t ancs_get_notes(AncsNote* out, size_t max);
 bool ancs_get_note(AncsNote& out, size_t posFromEnd);
 bool ancs_note_pos(uint32_t uid, size_t& posFromEnd);
 size_t ancs_note_count();
@@ -119,9 +116,8 @@ bool ancs_handle_line(const char* line);   // CLI приложения
 
 ### Кольцо уведомлений
 
-Размер кольца задаётся `ancs_set_capacity()` до `ancs_init()`; `ancs_capacity()`
-возвращает текущее значение. Всё, что не поместилось в кольцо, вытесняет самые
-старые записи.
+Размер кольца задаётся `ancs_set_capacity()` до `ancs_init()`. Всё, что не
+поместилось в кольцо, вытесняет самые старые записи.
 
 `AncsNote` — состояние уведомления в шторке телефона, а не строка истории.
 Повторное Added или Modified с тем же `uid` обновляет запись, Removed помечает

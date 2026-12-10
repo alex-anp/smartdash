@@ -62,6 +62,13 @@ void redirect_to_root() {
   server.send(302, "text/plain", "");
 }
 
+// Ответ на POST по схеме PRG: код 303 возвращает браузер на GET-страницу,
+// поэтому F5 не повторяет изменение.
+void prgRedirect(const char* location) {
+  server.sendHeader("Location", location);
+  server.send(303, "text/plain", "OK");
+}
+
 String htmlEscape(const String& s) {
   String out;
   out.reserve(s.length() + 8);
@@ -97,6 +104,11 @@ bool sameSecret(const String& a, const String& b) {
   return diff == 0;
 }
 
+// Отказ в доступе: ответ 403 без тела страницы.
+void sendForbidden() {
+  server.send(403, "text/plain; charset=utf-8", "Forbidden");
+}
+
 // Все мутации — только POST с токеном из формы, полученной с этой же страницы.
 bool csrfValid() {
   return server.method() == HTTP_POST && csrfToken.length() && server.hasArg("csrf") &&
@@ -104,6 +116,74 @@ bool csrfValid() {
 }
 
 bool boolArg(const char* key) { return server.arg(key) == "1"; }
+
+// Проверка CSRF и действие над журналом (on/off) — общая для /log и /nav.
+void handle_log_toggle(bool* flag, const char* redirectUri) {
+  if (!csrfValid()) {
+    sendForbidden();
+    return;
+  }
+  const String action = server.arg("action");
+  if (action != "on" && action != "off") {
+    server.send(400, "text/plain; charset=utf-8", "Bad request");
+    return;
+  }
+  settings_set_log_channel(flag, action == "on");
+  prgRedirect(redirectUri);
+}
+
+// Потоковая отдача журнала порциями: целиком (?all=1) или последние
+// HTTP_TAIL_BYTES. Чтение идёт с карты кусками, в памяти держится один буфер.
+struct LogStream {
+  size_t size;                                          // полный размер файла
+  size_t (*tailStart)(size_t tailBytes);                // начало хвоста
+  size_t (*read)(char* dst, size_t len, size_t pos);    // чтение куска
+  void (*hold)(bool on);                                // запрет ротации
+  const char* downName;                                 // имя для ?dl=1
+};
+
+// Отдача содержимого порциями фиксированного размера: в памяти держится один
+// буфер, длина ответа неизвестна заранее (CONTENT_LENGTH_UNKNOWN). Контекст
+// чтения передаётся непрозрачным указателем — так потоковый CSV и журнал
+// используют один и тот же цикл.
+using ReadChunk = size_t (*)(const void* ctx, char* dst, size_t len, size_t pos);
+
+void streamChunks(const void* ctx, size_t size, size_t start, ReadChunk read,
+                  const char* mime) {
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, mime, "");
+  char buf[512];
+  size_t pos = start;
+  while (pos < size) {
+    size_t want = sizeof(buf);
+    if (want > size - pos) want = size - pos;
+    const size_t n = read(ctx, buf, want, pos);
+    if (!n) break;
+    server.sendContent(buf, n);
+    pos += n;
+  }
+  server.sendContent("");
+}
+
+size_t readLogChunk(const void* ctx, char* dst, size_t len, size_t pos) {
+  return static_cast<const LogStream*>(ctx)->read(dst, len, pos);
+}
+
+size_t readDragChunk(const void* ctx, char* dst, size_t len, size_t pos) {
+  return storage_drag_read_named(*(const String*)ctx, dst, len, pos);
+}
+
+void stream_log(const LogStream& log) {
+  if (boolArg("dl")) {
+    server.sendHeader("Content-Disposition",
+                      String("attachment; filename=\"") + log.downName + "\"");
+  }
+  // Ротация во время выгрузки сдвинула бы границы prev/cur и оборвала чанки.
+  log.hold(true);
+  const size_t start = boolArg("all") ? 0 : log.tailStart(HTTP_TAIL_BYTES);
+  streamChunks(&log, log.size, start, readLogChunk, "text/plain; charset=utf-8");
+  log.hold(false);
+}
 
 // toInt() принимает "12abc" как 12 — здесь нужен строгий целочисленный разбор.
 bool strictInt(const String& v, int& out) {
@@ -119,6 +199,17 @@ bool strictInt(const String& v, int& out) {
   }
   out = (int)(v[0] == '-' ? -(int64_t)n : (int64_t)n);
   return true;
+}
+
+// Индекс заезда из query. Список меняется, поэтому индекс проверяется по
+// текущему количеству файлов; вне диапазона — 404.
+bool dragIndexArg(int& index) {
+  return strictInt(server.arg("n"), index) && index >= 0 &&
+         (size_t)index < storage_drag_count();
+}
+
+void sendDragNotFound() {
+  server.send(404, "text/plain; charset=utf-8", "Drag run not found");
 }
 
 // Строгий разбор десятичного числа из поля формы. Клавиатура iOS в локали с
@@ -157,6 +248,74 @@ String numField(const char* key, const char* label, const String& value,
   h += inputmode;
   h += "' required>";
   return h;
+}
+
+// Раскрывающийся список: подпись, имя поля и набор значений. Выбранный пункт
+// помечается `selected`, поэтому значение приходит из настроек.
+struct SelectOption {
+  int value;
+  const char* text;
+};
+
+String selectField(const char* name, const char* label,
+                   const SelectOption* opts, size_t count, int current) {
+  String h = "<label><span>";
+  h += label;
+  h += "</span></label><select name='";
+  h += name;
+  h += "'>";
+  for (size_t i = 0; i < count; i++) {
+    h += "<option value='";
+    h += String(opts[i].value);
+    h += "'";
+    if (current == opts[i].value) h += " selected";
+    h += ">";
+    h += opts[i].text;
+    h += "</option>";
+  }
+  return h + "</select>";
+}
+
+// Переключатель ON/OFF — тот же список с двумя пунктами.
+String onOffField(const char* name, const char* label, bool on) {
+  static const SelectOption opts[] = {{1, "ON"}, {0, "OFF"}};
+  return selectField(name, label, opts, 2, on ? 1 : 0);
+}
+
+// Плашка результата: ok — подтверждение, err — ошибка.
+String noticeBox(const char* cls, const char* text) {
+  return "<p class='" + String(cls) + "'>" + text + "</p>";
+}
+
+// Строка «Storage: … (microSD)» — одинакова на страницах журналов и заездов.
+String storageHint() {
+  return "<p class='hint'>Storage: " + htmlEscape(storage_sd_label()) +
+         " (microSD)</p>";
+}
+
+// Начало POST-формы: CSRF-токен и скрытое поле action. Дополнительные поля
+// (индекс заезда, имя файла) вызывающий добавляет к результату сам.
+String postForm(const String& action, const char* value = nullptr) {
+  String h = "<form method='post' action='" + action + "'>" + csrfField();
+  if (value) h += "<input type='hidden' name='action' value='" + String(value) + "'>";
+  return h;
+}
+
+// Кнопка отправки. confirm != nullptr — браузер спрашивает подтверждение.
+String submitButton(const String& label, const char* cls = "btn",
+                    const char* confirm = nullptr) {
+  String h = "<button type='submit' class='" + String(cls) + "'";
+  if (confirm) {
+    h += " onclick=\"return confirm('";
+    h += confirm;
+    h += "')\"";
+  }
+  return h + ">" + label + "</button>";
+}
+
+// Ссылка-кнопка в общем стиле: class задаёт вид (btn / btn alt / btn danger).
+String btnLink(const String& label, const String& href, const char* cls = "btn") {
+  return "<a class='" + String(cls) + "' href='" + href + "'>" + label + "</a>";
 }
 
 // Общий каркас для всех страниц, чтобы корень, настройки и журнал выглядели одинаково.
@@ -212,11 +371,11 @@ String rootPage() {
   p += htmlEscape(web_ap_ssid());
   p += "</p><p class='hint'>Wi-Fi is on only while WEB is enabled on the device.</p>";
   p += "</fieldset>";
-  p += "<a class='btn' href='/settings'>SETTINGS</a>";
-  p += "<a class='btn' href='/fuel'>SET FUEL CALIBRATION</a>";
-  p += "<a class='btn alt' href='/drag'>DRAG LOG</a>";
-  p += "<a class='btn alt' href='/log'>ELM LOG</a>";
-  p += "<a class='btn alt' href='/nav'>NAV LOG</a>";
+  p += btnLink("SETTINGS", "/settings");
+  p += btnLink("SET FUEL CALIBRATION", "/fuel");
+  p += btnLink("DRAG LOG", "/drag", "btn alt");
+  p += btnLink("ELM LOG", "/log", "btn alt");
+  p += btnLink("NAV LOG", "/nav", "btn alt");
   return p + pageTail();
 }
 
@@ -228,18 +387,18 @@ String rootPage() {
 String fuelCalPage(bool saved, bool cleared, int err) {
   String p = pageHead("Fuel calibration");
   const float k = fuel_model_calib() / 1000.0f;
-  if (saved) p += "<p class='ok'>Calibration saved.</p>";
-  if (cleared) p += "<p class='ok'>Calibration reset to 1.000.</p>";
+  if (saved) p += noticeBox("ok", "Calibration saved.");
+  if (cleared) p += noticeBox("ok", "Calibration reset to 1.000.");
   // Ошибки приходят кодом в query, а не текстом ответа: так пользователь
   // остаётся на странице с формой и видит, что именно не так.
   if (err == 1) {
-    p += "<p class='err'>Enter both distance and litres, greater than zero.</p>";
+    p += noticeBox("err", "Enter both distance and litres, greater than zero.");
   } else if (err == 2) {
-    p += "<p class='err'>The trip has no fuel data yet: reset the trip on the "
-         "device, ride some kilometres, then enter the numbers again.</p>";
+    p += noticeBox("err", "The trip has no fuel data yet: reset the trip on the "
+                          "device, ride some kilometres, then enter the numbers again.");
   } else if (err == 3) {
-    p += "<p class='err'>Resulting calibration is out of range "
-         "(0.300-3.000): check the distance and litres.</p>";
+    p += noticeBox("err", "Resulting calibration is out of range "
+                          "(0.300-3.000): check the distance and litres.");
   }
 
   p += "<fieldset><legend>NOW</legend>";
@@ -281,26 +440,23 @@ String fuelCalPage(bool saved, bool cleared, int err) {
        "saving.</p>";
   p += "</fieldset></form>";
 
-  p += "<form method='post' action='/fuel'>" + csrfField() +
-       "<input type='hidden' name='action' value='reset'>"
-       "<button type='submit' class='btn danger' "
-       "onclick=\"return confirm('Reset calibration to 1.000?')\">RESET TO 1.000"
-       "</button></form>";
-  p += "<a class='btn alt' href='/'>MAIN</a>";
+  p += postForm("/fuel", "reset") +
+       submitButton("RESET TO 1.000", "btn danger", "Reset calibration to 1.000?") +
+       "</form>";
+  p += btnLink("MAIN", "/", "btn alt");
   return p + pageTail();
 }
 
 // POST /fuel: либо калибровка по паре «пробег + литры», либо сброс к 1.000.
 void handle_fuel_cal_post() {
   if (!csrfValid()) {
-    server.send(403, "text/plain; charset=utf-8", "Forbidden");
+    sendForbidden();
     return;
   }
   if (server.hasArg("action") && server.arg("action") == "reset") {
     fuel_model_set_calib(FUEL_CALIB_DEFAULT);
     storage_log("FUEL calib reset to 1.000 (web)");
-    server.sendHeader("Location", "/fuel?cleared=1");
-    server.send(303, "text/plain", "OK");
+    prgRedirect("/fuel?cleared=1");
     return;
   }
 
@@ -310,8 +466,7 @@ void handle_fuel_cal_post() {
   // подставлять «что-нибудь» вместо них — значит молча испортить калибровку.
   if (!decimalArg("dist_km", distKm) || !decimalArg("fuel_l", litres) ||
       distKm <= 0.0f || litres <= 0.0f) {
-    server.sendHeader("Location", "/fuel?err=1");
-    server.send(303, "text/plain", "OK");
+    prgRedirect("/fuel?err=1");
     return;
   }
   // Фактический расход в л/100 км и отношение к тому, что показал прибор.
@@ -322,8 +477,7 @@ void handle_fuel_cal_post() {
   if (st.fuel_dist_m < FUEL_CAL_MIN_DIST_M || st.avg_l100_x10 == 0) {
     // Сверять не с чем: прибор ещё не накопил литров. Отдельный код, чтобы
     // пользователь понял: дело не в форме, а в отсутствии данных.
-    server.sendHeader("Location", "/fuel?err=2");
-    server.send(303, "text/plain", "OK");
+    prgRedirect("/fuel?err=2");
     return;
   }
   const float shownL100 = st.avg_l100_x10 / 10.0f;
@@ -335,8 +489,7 @@ void handle_fuel_cal_post() {
   const float nextK = (float)fuel_model_calib() * factor;
   if (!isfinite(nextK) || nextK < (float)FUEL_CALIB_MIN ||
       nextK > (float)FUEL_CALIB_MAX) {
-    server.sendHeader("Location", "/fuel?err=3");
-    server.send(303, "text/plain", "OK");
+    prgRedirect("/fuel?err=3");
     return;
   }
   const uint16_t next = (uint16_t)lroundf(nextK);
@@ -344,98 +497,89 @@ void handle_fuel_cal_post() {
   fuel_model_set_calib(next);
   storage_log("FUEL calib %.3f -> %.3f (web: %.1f l/100 vs %.1f)", prev / 1000.0f,
               fuel_model_calib() / 1000.0f, actualL100, shownL100);
-  server.sendHeader("Location", "/fuel?saved=1");
-  server.send(303, "text/plain", "OK");
+  prgRedirect("/fuel?saved=1");
+}
+
+// Описание страницы журнала: у ELM и NAV отличается только подпись, эндпоинты
+// текста, порог ротации и необязательная подсказка.
+struct LogPageDesc {
+  const char* title;
+  const char* legend;
+  const char* pageUri;     // форма переключения записи (/log, /nav)
+  const char* textUri;     // текст и выгрузка (/elm-log, /nav-log)
+  const char* rotation;    // порог ротации для подсказки
+  const char* hint;        // дополнительный абзац (nullptr — нет)
+  const char* clearPrompt; // текст подтверждения очистки
+  bool on;
+  size_t size;
+};
+
+String logPage(const LogPageDesc& d, const char* clearedMsg) {
+  String p = pageHead(d.title);
+  if (clearedMsg) {
+    p += noticeBox("ok", clearedMsg);
+  }
+  p += "<fieldset><legend>";
+  p += d.legend;
+  p += "</legend><p class='hint'>Recording: ";
+  p += d.on ? "<b>ON</b>" : "<b>OFF</b>";
+  if (!gSettings.logsEnabled) p += " (master switch is off)";
+  p += "</p>" + storageHint() + "<p class='hint'>Stored: ";
+  p += String(d.size);
+  p += " bytes (rotation at ";
+  p += d.rotation;
+  p += ")</p>";
+  if (d.hint) {
+    p += "<p class='hint'>";
+    p += d.hint;
+    p += "</p>";
+  }
+  p += "</fieldset>";
+  // Запись переключается здесь же: не нужно уходить в общие настройки, чтобы
+  // выключить диагностику на время, когда журнал не нужен.
+  p += postForm(d.pageUri, d.on ? "off" : "on") +
+       submitButton(d.on ? "STOP RECORDING" : "START RECORDING", "btn alt") + "</form>";
+  const String uri(d.textUri);
+  p += "<div class='row'>" + btnLink("VIEW TAIL", uri) +
+       btnLink("VIEW FULL LOG", uri + "?all=1") + "</div>";
+  p += "<div class='row'>" + btnLink("DOWNLOAD TAIL", uri + "?dl=1", "btn alt") +
+       btnLink("DOWNLOAD FULL", uri + "?all=1&amp;dl=1", "btn alt") + "</div>";
+  p += postForm(d.textUri, "clear") +
+       submitButton("CLEAR LOG", "btn danger", d.clearPrompt) + "</form>";
+  p += btnLink("MAIN", "/", "btn alt");
+  return p + pageTail();
 }
 
 // Журнал — отдельная страница; /elm-log остаётся текстовым эндпоинтом.
 String logPage(bool cleared) {
-  const bool on = gSettings.logsEnabled && gSettings.logElm;
-  String p = pageHead("ELM log");
-  if (cleared) p += "<p class='ok'>Log cleared.</p>";
-  p += "<fieldset><legend>ELM LOG</legend>";
-  p += "<p class='hint'>Recording: ";
-  p += on ? "<b>ON</b>" : "<b>OFF</b>";
-  if (!gSettings.logsEnabled) p += " (master switch is off)";
-  p += "</p>";
-  p += "<p class='hint'>Storage: ";
-  p += htmlEscape(storage_sd_label());
-  p += " (microSD)</p>";
-  p += "<p class='hint'>Stored: ";
-  p += String(storage_log_size());
-  p += " bytes (rotation at 1 MB)</p>";
-  p += "<p class='hint'>Text view shows the last 32 KB by default.</p>";
-  p += "</fieldset>";
-  // Запись переключается здесь же: не нужно уходить в общие настройки, чтобы
-  // выключить диагностику на время, когда журнал не нужен.
-  p += "<form method='post' action='/log'>" + csrfField() +
-       "<input type='hidden' name='action' value='" + (on ? "off" : "on") + "'>"
-       "<button type='submit' class='btn alt'>" + (on ? "STOP RECORDING" : "START RECORDING") +
-       "</button></form>";
-  p += "<div class='row'>";
-  p += "<a class='btn' href='/elm-log'>VIEW TAIL</a>";
-  p += "<a class='btn' href='/elm-log?all=1'>VIEW FULL LOG</a></div>";
-  p += "<div class='row'>";
-  p += "<a class='btn alt' href='/elm-log?dl=1'>DOWNLOAD TAIL</a>";
-  p += "<a class='btn alt' href='/elm-log?all=1&amp;dl=1'>DOWNLOAD FULL</a></div>";
-  p += "<form method='post' action='/elm-log'>" + csrfField() +
-       "<input type='hidden' name='action' value='clear'>"
-       "<button type='submit' class='btn danger' "
-       "onclick=\"return confirm('Clear ELM log?')\">CLEAR LOG</button></form>";
-  p += "<a class='btn alt' href='/'>MAIN</a>";
-  return p + pageTail();
+  const LogPageDesc d{"ELM log", "ELM LOG", "/log", "/elm-log", "1 MB",
+                      "Text view shows the last 32 KB by default.",
+                      "Clear ELM log?", gSettings.logsEnabled && gSettings.logElm,
+                      storage_log_size()};
+  return logPage(d, cleared ? "Log cleared." : nullptr);
 }
 
 // Журнал навигации: страница в том же стиле, что и /log; текст — /nav-log,
 // очистка — POST /nav-log с CSRF-токеном.
 String navPage(bool cleared) {
-  const bool on = gSettings.logsEnabled && gSettings.logNav;
-  String p = pageHead("Nav log");
-  if (cleared) p += "<p class='ok'>Nav log cleared.</p>";
-  p += "<fieldset><legend>NAV LOG</legend>";
-  p += "<p class='hint'>Recording: ";
-  p += on ? "<b>ON</b>" : "<b>OFF</b>";
-  if (!gSettings.logsEnabled) p += " (master switch is off)";
-  p += "</p>";
-  p += "<p class='hint'>Storage: ";
-  p += htmlEscape(storage_sd_label());
-  p += " (microSD)</p>";
-  p += "<p class='hint'>Stored: ";
-  p += String(storage_nav_log_size());
-  p += " bytes (rotation at 512 KB)</p>";
-  p += "<p class='hint'>Notifications from the phone (ANCS) for the maneuver "
-       "parser dataset. Personal messages are logged too - clear the log after "
-       "export.</p>";
-  p += "</fieldset>";
-  p += "<form method='post' action='/nav'>" + csrfField() +
-       "<input type='hidden' name='action' value='" + (on ? "off" : "on") + "'>"
-       "<button type='submit' class='btn alt'>" + (on ? "STOP RECORDING" : "START RECORDING") +
-       "</button></form>";
-  p += "<div class='row'>";
-  p += "<a class='btn' href='/nav-log'>VIEW TAIL</a>";
-  p += "<a class='btn' href='/nav-log?all=1'>VIEW FULL LOG</a></div>";
-  p += "<div class='row'>";
-  p += "<a class='btn alt' href='/nav-log?dl=1'>DOWNLOAD TAIL</a>";
-  p += "<a class='btn alt' href='/nav-log?all=1&amp;dl=1'>DOWNLOAD FULL</a></div>";
-  p += "<form method='post' action='/nav-log'>" + csrfField() +
-       "<input type='hidden' name='action' value='clear'>"
-       "<button type='submit' class='btn danger' "
-       "onclick=\"return confirm('Clear nav log?')\">CLEAR LOG</button></form>";
-  p += "<a class='btn alt' href='/'>MAIN</a>";
-  return p + pageTail();
+  const LogPageDesc d{"Nav log", "NAV LOG", "/nav", "/nav-log", "512 KB",
+                      "Notifications from the phone (ANCS) for the maneuver "
+                      "parser dataset. Personal messages are logged too - clear "
+                      "the log after export.",
+                      "Clear nav log?", gSettings.logsEnabled && gSettings.logNav,
+                      storage_nav_log_size()};
+  return logPage(d, cleared ? "Nav log cleared." : nullptr);
 }
 
 // Каждый заезд лежит отдельным CSV. Со списка открывается страница просмотра
 // с графиком и таблицей (/drag-view), скачивание и удаление — рядом в одном ряду.
 String dragPage(bool cleared, bool deleted) {
   String p = pageHead("Drag log");
-  if (cleared) p += "<p class='ok'>Drag logs cleared.</p>";
-  if (deleted) p += "<p class='ok'>Drag run deleted.</p>";
+  if (cleared) p += noticeBox("ok", "Drag logs cleared.");
+  if (deleted) p += noticeBox("ok", "Drag run deleted.");
   const size_t n = storage_drag_count();
   p += "<fieldset><legend>DRAG RUNS</legend>";
-  p += "<p class='hint'>Storage: ";
-  p += htmlEscape(storage_sd_label());
-  p += " (microSD)</p>";
+  p += storageHint();
   p += "<p class='hint'>Stored: ";
   p += String(n);
   p += " runs (last 20 kept)</p>";
@@ -464,24 +608,20 @@ String dragPage(bool cleared, bool deleted) {
       p += "</p><p class='hint'>";
       p += String(storage_drag_size_named(name));
       p += " bytes</p><div class='row'>";
-      p += "<a class='btn' href='/drag-view?n=" + idx + "'>VIEW</a>";
-      p += "<a class='btn alt' href='/drag-csv?n=" + idx +
-           "&amp;dl=1'>DOWNLOAD</a>";
-      p += "<form method='post' action='/drag-delete'>" + csrfField() +
+      p += btnLink("VIEW", "/drag-view?n=" + idx);
+      p += btnLink("DOWNLOAD", "/drag-csv?n=" + idx + "&amp;dl=1", "btn alt");
+      p += postForm("/drag-delete") +
            "<input type='hidden' name='n' value='" + idx + "'>"
-           "<input type='hidden' name='name' value='" + htmlEscape(name) + "'>"
-           "<button type='submit' class='btn danger' "
-           "onclick=\"return confirm('Delete this run?')\">DELETE</button></form>";
+           "<input type='hidden' name='name' value='" + htmlEscape(name) + "'>" +
+           submitButton("DELETE", "btn danger", "Delete this run?") + "</form>";
       p += "</div></fieldset>";
     }
   }
 
   p += "<div class='row'>";
-  p += "<form method='post' action='/drag'>" + csrfField() +
-       "<input type='hidden' name='action' value='clear'>"
-       "<button type='submit' class='btn danger' "
-       "onclick=\"return confirm('Clear all drag logs?')\">CLEAR ALL</button></form>";
-  p += "<a class='btn alt' href='/'>MAIN</a></div>";
+  p += postForm("/drag", "clear") +
+       submitButton("CLEAR ALL", "btn danger", "Clear all drag logs?") + "</form>";
+  p += btnLink("MAIN", "/", "btn alt") + "</div>";
   return p + pageTail();
 }
 
@@ -501,7 +641,7 @@ String dragViewPage(size_t index) {
   p += "<div id='summary' class='hint'></div>";
   p += "<div class='tablewrap'><table id='samples'></table></div>";
   p += "<div class='row'>";
-  p += "<a class='btn alt' href='/drag'>BACK</a>";
+  p += btnLink("BACK", "/drag", "btn alt");
   p += "<a class='btn' href='/drag-csv?n=" + String(index) +
        "&amp;dl=1'>DOWNLOAD CSV</a></div>";
   p += "<script>";
@@ -722,7 +862,7 @@ String dragViewPage(size_t index) {
 
 String settingsPage(bool saved) {
   String p = pageHead("Settings");
-  if (saved) p += "<p class='ok'>Saved.</p>";
+  if (saved) p += noticeBox("ok", "Saved.");
 
   p += "<form method='post' action='/settings'>" + csrfField();
   p += "<fieldset><legend>Tachometer</legend>";
@@ -748,34 +888,15 @@ String settingsPage(bool saved) {
   // Панель ST77916 поддерживает только кратные 90°, остальные значения
   // settings_normalize() округляет до ближайшего.
   p += "<fieldset><legend>Display</legend>";
-  p += "<label><span>ROTATION</span></label><select name='rotation'>";
-  static const int rotations[] = {0, 90, 180, 270};
-  for (int r : rotations) {
-    p += "<option value='";
-    p += String(r);
-    p += "'";
-    if (gSettings.rotation == r) p += " selected";
-    p += ">";
-    p += String(r);
-    p += " deg</option>";
-  }
-  p += "</select></fieldset>";
+  static const SelectOption rotations[] = {
+      {0, "0 deg"}, {90, "90 deg"}, {180, "180 deg"}, {270, "270 deg"}};
+  p += selectField("rotation", "ROTATION", rotations, 4, gSettings.rotation);
+  p += "</fieldset>";
 
   p += "<fieldset><legend>Logs</legend>";
-  auto selectOnOff = [&p](const char* name, const char* label, bool on) {
-    p += "<label><span>";
-    p += label;
-    p += "</span></label><select name='";
-    p += name;
-    p += "'><option value='1'";
-    if (on) p += " selected";
-    p += ">ON</option><option value='0'";
-    if (!on) p += " selected";
-    p += ">OFF</option></select>";
-  };
-  selectOnOff("logs_enabled", "MASTER", gSettings.logsEnabled);
-  selectOnOff("log_elm", "ELM LOG", gSettings.logElm);
-  selectOnOff("log_nav", "NAV LOG", gSettings.logNav);
+  p += onOffField("logs_enabled", "MASTER", gSettings.logsEnabled);
+  p += onOffField("log_elm", "ELM LOG", gSettings.logElm);
+  p += onOffField("log_nav", "NAV LOG", gSettings.logNav);
   p += "<p class='hint'>MASTER stops both channels; the channel switches keep their "
        "state for when it is turned back on. START on a log page turns MASTER on too, "
        "so the other channel resumes as well if its switch is ON. Recording starts and "
@@ -802,16 +923,11 @@ String settingsPage(bool saved) {
   p += "</p>";
   p += "<p class='hint'>Set it from the trip distance and the litres filled at "
        "the pump - no need to guess a multiplier.</p>";
-  p += "<a class='btn' href='/fuel'>SET FUEL CALIBRATION</a>";
+  p += btnLink("SET FUEL CALIBRATION", "/fuel");
   p += "</fieldset>";
 
   p += "<fieldset><legend>Other</legend>";
-  p += "<label><span>BOOT ANIM</span></label><select name='boot_anim'>";
-  p += "<option value='1'";
-  if (gSettings.bootAnim) p += " selected";
-  p += ">ON</option><option value='0'";
-  if (!gSettings.bootAnim) p += " selected";
-  p += ">OFF</option></select>";
+  p += onOffField("boot_anim", "BOOT ANIM", gSettings.bootAnim);
   p += "<label><span>MODEL</span></label><input type='text' name='model' maxlength='";
   p += String(SETTINGS_MODEL_LEN - 1);
   p += "' value='";
@@ -822,15 +938,15 @@ String settingsPage(bool saved) {
   p += "<button type='submit'>SAVE</button></form>";
   p += "<p class='hint'>Limits are clamped automatically (e.g. redline keeps "
        "2000 rpm before the scale maximum).</p>";
-  p += "<a class='btn alt' href='/'>MAIN</a>";
-  p += "<a class='btn alt' href='/drag'>DRAG LOG</a>";
-  p += "<a class='btn alt' href='/log'>ELM LOG</a>";
+  p += btnLink("MAIN", "/", "btn alt");
+  p += btnLink("DRAG LOG", "/drag", "btn alt");
+  p += btnLink("ELM LOG", "/log", "btn alt");
   return p + pageTail();
 }
 
 void handle_settings_post() {
   if (!csrfValid()) {
-    server.send(403, "text/plain; charset=utf-8", "Forbidden");
+    sendForbidden();
     return;
   }
   Settings next = gSettings;
@@ -870,8 +986,8 @@ void handle_settings_post() {
   parseFloat("volt_mid", next.voltMid);
   parseFloat("volt_hi", next.voltHigh);
   parseInt("rotation", next.rotation);
-  // Флаги журналов: отсутствие поля (старая страница из кэша браузера) означает
-  // «не трогать», а не «включить».
+  // Флаги журналов: отсутствие поля (например, страница из кэша браузера)
+  // означает «не трогать», а не «включить».
   auto parseFlag = [&ok](const char* key, bool& dst) {
     if (!server.hasArg(key)) return;
     const String v = server.arg(key);
@@ -908,8 +1024,7 @@ void handle_settings_post() {
   ui_settings_changed();
 
   // PRG: обновление страницы не повторяет сохранение.
-  server.sendHeader("Location", "/settings?saved=1");
-  server.send(303, "text/plain", "OK");
+  prgRedirect("/settings?saved=1");
 }
 
 // Непосредственная работа с радио. Вызывается из worker-задачи, поэтому здесь ни
@@ -990,72 +1105,26 @@ void web_init() {
     server.send(200, "text/html; charset=utf-8", logPage(boolArg("cleared")));
   });
   // Переключение записи ELM-журнала прямо со страницы журнала (PRG-редирект).
-  server.on("/log", HTTP_POST, []() {
-    if (!csrfValid()) {
-      server.send(403, "text/plain; charset=utf-8", "Forbidden");
-      return;
-    }
-    const String action = server.arg("action");
-    if (action != "on" && action != "off") {
-      server.send(400, "text/plain; charset=utf-8", "Bad request");
-      return;
-    }
-    settings_set_log_channel(&gSettings.logElm, action == "on");
-    server.sendHeader("Location", "/log");
-    server.send(303, "text/plain", "OK");
-  });
+  server.on("/log", HTTP_POST, []() { handle_log_toggle(&gSettings.logElm, "/log"); });
 
   // Журнал навигации: страница в том же стиле, текст — /nav-log, очистка — POST.
   server.on("/nav", HTTP_GET, []() {
     server.send(200, "text/html; charset=utf-8", navPage(boolArg("cleared")));
   });
-  server.on("/nav", HTTP_POST, []() {
-    if (!csrfValid()) {
-      server.send(403, "text/plain; charset=utf-8", "Forbidden");
-      return;
-    }
-    const String action = server.arg("action");
-    if (action != "on" && action != "off") {
-      server.send(400, "text/plain; charset=utf-8", "Bad request");
-      return;
-    }
-    settings_set_log_channel(&gSettings.logNav, action == "on");
-    server.sendHeader("Location", "/nav");
-    server.send(303, "text/plain", "OK");
-  });
+  server.on("/nav", HTTP_POST, []() { handle_log_toggle(&gSettings.logNav, "/nav"); });
   server.on("/nav-log", HTTP_POST, []() {
     if (!csrfValid() || server.arg("action") != "clear") {
-      server.send(403, "text/plain; charset=utf-8", "Forbidden");
+      sendForbidden();
       return;
     }
     storage_clear_nav_log();
-    server.sendHeader("Location", "/nav?cleared=1");
-    server.send(303, "text/plain", "OK");
+    prgRedirect("/nav?cleared=1");
   });
   server.on("/nav-log", HTTP_GET, []() {
-    // Ротация во время выгрузки сдвинула бы границы prev/cur — запрещаем.
-    storage_hold_nav_rotation(true);
-    const size_t size = storage_nav_log_size();
-    const bool full = boolArg("all");
-    const size_t start = full ? 0 : storage_nav_log_tail_start(HTTP_TAIL_BYTES);
-    if (boolArg("dl")) {
-      server.sendHeader("Content-Disposition", String("attachment; filename=\"") +
-                        (full ? "nav-full.log" : "nav-tail.log") + "\"");
-    }
-    server.setContentLength(CONTENT_LENGTH_UNKNOWN);
-    server.send(200, "text/plain; charset=utf-8", "");
-    char buf[512];
-    size_t pos = start;
-    while (pos < size) {
-      size_t want = sizeof(buf);
-      if (want > size - pos) want = size - pos;
-      size_t n = storage_read_nav_log(buf, want, pos);
-      if (!n) break;
-      server.sendContent(buf, n);
-      pos += n;
-    }
-    server.sendContent("");
-    storage_hold_nav_rotation(false);
+    const LogStream log{storage_nav_log_size(), storage_nav_log_tail_start,
+                        storage_read_nav_log, storage_hold_nav_rotation,
+                        boolArg("all") ? "nav-full.log" : "nav-tail.log"};
+    stream_log(log);
   });
 
   // Подробные данные заездов: по одному CSV на заезд в /drag.
@@ -1065,19 +1134,17 @@ void web_init() {
   });
   server.on("/drag", HTTP_POST, []() {
     if (!csrfValid() || server.arg("action") != "clear") {
-      server.send(403, "text/plain; charset=utf-8", "Forbidden");
+      sendForbidden();
       return;
     }
     storage_drag_clear();
-    server.sendHeader("Location", "/drag?cleared=1");
-    server.send(303, "text/plain", "OK");
+    prgRedirect("/drag?cleared=1");
   });
 
   server.on("/drag-view", HTTP_GET, []() {
     int index = 0;
-    if (!strictInt(server.arg("n"), index) || index < 0 ||
-        (size_t)index >= storage_drag_count()) {
-      server.send(404, "text/plain; charset=utf-8", "Drag run not found");
+    if (!dragIndexArg(index)) {
+      sendDragNotFound();
       return;
     }
     server.send(200, "text/html; charset=utf-8", dragViewPage((size_t)index));
@@ -1087,27 +1154,23 @@ void web_init() {
   // файл, если список сдвинулся после открытия страницы.
   server.on("/drag-delete", HTTP_POST, []() {
     if (!csrfValid()) {
-      server.send(403, "text/plain; charset=utf-8", "Forbidden");
+      sendForbidden();
       return;
     }
     int index = 0;
     const String name = server.arg("name");
-    if (!strictInt(server.arg("n"), index) || index < 0 ||
-        (size_t)index >= storage_drag_count() ||
-        name != storage_drag_name((size_t)index)) {
-      server.send(404, "text/plain; charset=utf-8", "Drag run not found");
+    if (!dragIndexArg(index) || name != storage_drag_name((size_t)index)) {
+      sendDragNotFound();
       return;
     }
     storage_drag_remove(name);
-    server.sendHeader("Location", "/drag?deleted=1");
-    server.send(303, "text/plain", "OK");
+    prgRedirect("/drag?deleted=1");
   });
 
   server.on("/drag-csv", HTTP_GET, []() {
     int index = 0;
-    if (!strictInt(server.arg("n"), index) || index < 0 ||
-        (size_t)index >= storage_drag_count()) {
-      server.send(404, "text/plain; charset=utf-8", "Drag run not found");
+    if (!dragIndexArg(index)) {
+      sendDragNotFound();
       return;
     }
     // Имя разрешаем один раз и используем для всех чанков: перечисление
@@ -1116,59 +1179,25 @@ void web_init() {
     if (server.arg("dl") == "1") {
       server.sendHeader("Content-Disposition", "attachment; filename=\"" + name + "\"");
     }
-    server.setContentLength(CONTENT_LENGTH_UNKNOWN);
-    server.send(200, "text/csv; charset=utf-8", "");
-    const size_t size = storage_drag_size_named(name);
-    char buf[512];
-    size_t pos = 0;
-    while (pos < size) {
-      size_t want = sizeof(buf);
-      if (want > size - pos) want = size - pos;
-      const size_t got = storage_drag_read_named(name, buf, want, pos);
-      if (!got) break;
-      server.sendContent(buf, got);
-      pos += got;
-    }
-    server.sendContent("");
+    streamChunks(&name, storage_drag_size_named(name), 0, readDragChunk,
+                 "text/csv; charset=utf-8");
   });
 
   // Журнал подключений сохраняется во флэше и переживает перезагрузку.
   // GET ?all=1 — весь файл, POST с токеном — очистка и редирект на /log.
   server.on("/elm-log", HTTP_POST, []() {
     if (!csrfValid() || server.arg("action") != "clear") {
-      server.send(403, "text/plain; charset=utf-8", "Forbidden");
+      sendForbidden();
       return;
     }
     storage_clear_log();
-    server.sendHeader("Location", "/log?cleared=1");
-    server.send(303, "text/plain", "OK");
+    prgRedirect("/log?cleared=1");
   });
   server.on("/elm-log", HTTP_GET, []() {
-    // Ротация во время выгрузки сдвинула бы границы prev/cur и оборвала чанки.
-    storage_hold_log_rotation(true);
-    const size_t size = storage_log_size();
-    const bool full = boolArg("all");
-    const size_t start = full ? 0 : storage_log_tail_start(HTTP_TAIL_BYTES);
-
-    // ?dl=1 — скачивание файлом, а не просмотр текстом в браузере.
-    if (boolArg("dl")) {
-      server.sendHeader("Content-Disposition", String("attachment; filename=\"") +
-                        (full ? "elm-full.log" : "elm-tail.log") + "\"");
-    }
-    server.setContentLength(CONTENT_LENGTH_UNKNOWN);
-    server.send(200, "text/plain; charset=utf-8", "");
-    char buf[512];
-    size_t pos = start;
-    while (pos < size) {
-      size_t want = sizeof(buf);
-      if (want > size - pos) want = size - pos;
-      size_t n = storage_read_log(buf, want, pos);
-      if (!n) break;
-      server.sendContent(buf, n);
-      pos += n;
-    }
-    server.sendContent("");
-    storage_hold_log_rotation(false);
+    const LogStream log{storage_log_size(), storage_log_tail_start,
+                        storage_read_log, storage_hold_log_rotation,
+                        boolArg("all") ? "elm-full.log" : "elm-tail.log"};
+    stream_log(log);
   });
 
   // Проверки «есть ли интернет» у Android/Apple/Windows. На каждый такой запрос

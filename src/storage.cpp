@@ -38,7 +38,6 @@
 #include <vector>
 
 static Preferences prefs;
-static SemaphoreHandle_t logMutex = nullptr;
 // Карта смонтирована, и в неё можно писать. false — карты нет, она не
 // смонтировалась или пропала на ходу; тогда запись молча пропускается.
 static volatile bool sdReady = false;
@@ -124,27 +123,35 @@ static void noteWrite(bool ok, int err = 0) {
   portEXIT_CRITICAL(&sdFailMux);
 }
 
-// Файл журнала держим открытым: open/close на каждую строку стоит десятки мс
-// и превращался в заметный простой основного цикла (см. PERF period).
-static File logFile;
-static bool logFileOpen = false;
-// Размер текущего журнала считаем сами: File::size() на FAT — это stat(), а
-// проверка порога ротации идёт на каждой строке.
-static size_t logFileBytes = 0;
-// Неудачный open (карта сбойная, файл занят) не повторяем на каждой строке:
-// open на FAT стоит миллисекунды.
-static uint32_t logOpenRetryAt = 0;
-static volatile bool holdLogRotation = false;
+// Канал журнала: свой мьютекс, дескриптор и порог ротации. Механика у /elm.log
+// и /nav.log одна, отличаются путь, порог и размер буфера строки.
+//
+// Файл держим открытым: open/close на каждую строку стоит десятки мс и заметно
+// затягивает основной цикл (см. PERF period). Размер считаем сами: File::size()
+// на FAT — это stat(), а порог ротации проверяется на каждой строке. Неудачный
+// open не повторяем на каждой строке: open на FAT стоит миллисекунды.
+struct LogChannel {
+  SemaphoreHandle_t mutex = nullptr;
+  File file;
+  bool open = false;
+  size_t bytes = 0;
+  uint32_t openRetryAt = 0;
+  bool holdRotation = false;
+  const char* path = nullptr;
+  const char* prevPath = nullptr;
+  uint32_t rotateBytes = 0;
+  volatile bool* enabled = nullptr;   // выключатель канала из настроек
+};
 
-// Журнал навигации (ANCS) — независимые мьютекс и дескриптор. Файл меньше
-// (512 КБ на файл), но держится открытым между строками по той же причине:
-// частые уведомления в поездке.
-static SemaphoreHandle_t navLogMutex = nullptr;
-static File navLogFile;
-static bool navLogFileOpen = false;
-static size_t navLogFileBytes = 0;
-static uint32_t navOpenRetryAt = 0;
-static volatile bool holdNavRotation = false;
+// У каждого канала свой мьютекс: уведомления приходят из ancsTask, и запись
+// NAVS/NAVD не должна ждать выгрузки /elm.log в вебе.
+//
+// Порог ротации nav-журнала меньше, чем у elm: уведомления идут пачками, а
+// выгрузка «всего файла» в браузер должна оставаться быстрой.
+static LogChannel elmLog{nullptr, File(), false, 0, 0, false,
+                         "/elm.log", "/elm.prev.log", 1024 * 1024, &logElmOn};
+static LogChannel navLog{nullptr, File(), false, 0, 0, false,
+                         "/nav.log", "/nav.prev.log", 512 * 1024, &logNavOn};
 
 static const char* NS = "smartdash";
 static const char* KEY_LAST_ELM = "last_elm";
@@ -168,17 +175,6 @@ static const char* KEY_DRAG_LAST = "drag_last";
 static const char* KEY_DRAG_BEST_OLD = "drag_best";  // совместимость со старой прошивкой
 static const char* KEY_LOG_BOOT = "log_boot";
 
-static const char* LOG_PATH = "/elm.log";
-static const char* LOG_PREV_PATH = "/elm.prev.log";
-
-static const char* NAV_LOG_PATH = "/nav.log";
-static const char* NAV_LOG_PREV_PATH = "/nav.prev.log";
-
-static const uint32_t LOG_ROTATE_BYTES = 1024 * 1024;  // 1 МБ на файл
-// Ротация nav-журнала реже, чем у elm: 512 КБ на файл. Карта большая, но
-// уведомления идут пачками, а выгрузка «всего файла» в браузер должна
-// оставаться быстрой.
-static const uint32_t NAV_LOG_ROTATE_BYTES = 512 * 1024;
 static const size_t SERIAL_TAIL_BYTES = 16 * 1024;
 // Неудачный open журнала не повторяем на каждой строке: open на FAT стоит
 // миллисекунды, а строки PERF идут каждые 5 с.
@@ -202,63 +198,34 @@ static uint32_t dragSeq = 0;
 static std::vector<String> dragCache;
 static bool dragCacheValid = false;
 
-// Вызывается только под logMutex.
-static void ensureLogOpen() {
-  if (logFileOpen || !sdReady || sdLost || !logElmOn) return;
+// Вызывается только под мьютексом своего канала.
+static void ensureLogOpen(LogChannel& ch) {
+  if (ch.open || !sdReady || sdLost || !*ch.enabled) return;
   const uint32_t now = millis();
-  if ((int32_t)(now - logOpenRetryAt) < 0) return;  // open() на FAT — миллисекунды
-  logFile = SD_MMC.open(LOG_PATH, "a");
+  if ((int32_t)(now - ch.openRetryAt) < 0) return;  // open() на FAT — миллисекунды
+  ch.file = SD_MMC.open(ch.path, "a");
   // errno снимаем сразу после open(): причина отказа важна, пока она свежая.
-  const int err = logFile ? 0 : errno;
-  logFileOpen = (bool)logFile;
-  if (!logFileOpen) {
-    logOpenRetryAt = now + SD_OPEN_RETRY_MS;
+  const int err = ch.file ? 0 : errno;
+  ch.open = (bool)ch.file;
+  if (!ch.open) {
+    ch.openRetryAt = now + SD_OPEN_RETRY_MS;
     // Не смогли открыть файл на смонтированной карте — это тоже признак, что
     // карты уже нет (или она сбойная): три таких отказа подряд снимут mount.
     noteWrite(false, err);
     return;
   }
   // Размер существующего файла нужен, чтобы ротация сработала на уже большом
-  // журнале, а не только после 1 МБ, записанного за эту загрузку.
-  logFileBytes = logFile.size();
+  // журнале, а не только после первого мегабайта за эту загрузку.
+  ch.bytes = ch.file.size();
 }
 
-static void rotateLogIfNeeded() {
-  if (holdLogRotation || !logFileOpen || logFileBytes < LOG_ROTATE_BYTES) return;
-  logFile.close();
-  logFileOpen = false;
-  SD_MMC.remove(LOG_PREV_PATH);
-  SD_MMC.rename(LOG_PATH, LOG_PREV_PATH);
-  ensureLogOpen();
-}
-
-// --- Журнал навигации (ANCS) --------------------------------------------------
-// Механика ровно как у /elm.log, но с отдельными мьютексом, дескриптором и
-// порогом ротации (512 КБ). Отдельный мьютекс нарочно: уведомления приходят
-// из ancsTask, и запись NAVS/NAVD не должна ждать выгрузки /elm.log в вебе.
-
-static void ensureNavLogOpen() {
-  if (navLogFileOpen || !sdReady || sdLost || !logNavOn) return;
-  const uint32_t now = millis();
-  if ((int32_t)(now - navOpenRetryAt) < 0) return;
-  navLogFile = SD_MMC.open(NAV_LOG_PATH, "a");
-  const int err = navLogFile ? 0 : errno;
-  navLogFileOpen = (bool)navLogFile;
-  if (!navLogFileOpen) {
-    navOpenRetryAt = now + SD_OPEN_RETRY_MS;
-    noteWrite(false, err);
-    return;
-  }
-  navLogFileBytes = navLogFile.size();
-}
-
-static void rotateNavLogIfNeeded() {
-  if (holdNavRotation || !navLogFileOpen || navLogFileBytes < NAV_LOG_ROTATE_BYTES) return;
-  navLogFile.close();
-  navLogFileOpen = false;
-  SD_MMC.remove(NAV_LOG_PREV_PATH);
-  SD_MMC.rename(NAV_LOG_PATH, NAV_LOG_PREV_PATH);
-  ensureNavLogOpen();
+static void rotateLogIfNeeded(LogChannel& ch) {
+  if (ch.holdRotation || !ch.open || ch.bytes < ch.rotateBytes) return;
+  ch.file.close();
+  ch.open = false;
+  SD_MMC.remove(ch.prevPath);
+  SD_MMC.rename(ch.path, ch.prevPath);
+  ensureLogOpen(ch);
 }
 
 // Имена zero-padded, поэтому лексикографический порядок = порядок заездов.
@@ -327,18 +294,43 @@ static bool mountCard() {
 }
 
 static void closeFiles() {
-  if (logFileOpen) {
-    logFile.close();
-    logFileOpen = false;
-  }
-  if (navLogFileOpen) {
-    navLogFile.close();
-    navLogFileOpen = false;
+  for (LogChannel* ch : {&elmLog, &navLog}) {
+    if (ch->open) {
+      ch->file.close();
+      ch->open = false;
+    }
   }
   if (dragFile) {
     dragFile.close();
     dragFile = File();
   }
+}
+
+// Все три мьютекса (журналы и файл заезда) берутся неблокирующе в одном
+// порядке. Нужны обе операции: закрытие файлов при потере карты и открытие при
+// монтировании. false — писатель занят, попытку повторяет следующий такт.
+static bool lockAllFiles() {
+  if (xSemaphoreTake(dragMutex, 0) != pdTRUE) return false;
+  if (xSemaphoreTake(elmLog.mutex, 0) != pdTRUE) {
+    xSemaphoreGive(dragMutex);
+    return false;
+  }
+  if (xSemaphoreTake(navLog.mutex, 0) != pdTRUE) {
+    xSemaphoreGive(elmLog.mutex);
+    xSemaphoreGive(dragMutex);
+    return false;
+  }
+  return true;
+}
+
+static void unlockLogMutexes() {
+  xSemaphoreGive(navLog.mutex);
+  xSemaphoreGive(elmLog.mutex);
+}
+
+static void unlockAllFiles() {
+  unlockLogMutexes();
+  xSemaphoreGive(dragMutex);
 }
 
 // Обработка «карта пропала»: закрыть файлы и снять mount. Только UI-задача —
@@ -347,16 +339,7 @@ static void closeFiles() {
 // сбойной карте до таймаута FatFs (10 с), и UI-задача не должна его ждать.
 // Если не все мьютексы свободны, возвращаем false и пробуем в следующем такте.
 static bool detachCard() {
-  if (xSemaphoreTake(dragMutex, 0) != pdTRUE) return false;
-  if (xSemaphoreTake(logMutex, 0) != pdTRUE) {
-    xSemaphoreGive(dragMutex);
-    return false;
-  }
-  if (xSemaphoreTake(navLogMutex, 0) != pdTRUE) {
-    xSemaphoreGive(logMutex);
-    xSemaphoreGive(dragMutex);
-    return false;
-  }
+  if (!lockAllFiles()) return false;
   const bool wasReady = sdReady;
   closeFiles();
   sdReady = false;
@@ -366,9 +349,7 @@ static bool detachCard() {
   // открыть файл на файловой системе, которую прямо сейчас снимают.
   if (wasReady) SD_MMC.end();
   sdMounted = false;
-  xSemaphoreGive(navLogMutex);
-  xSemaphoreGive(logMutex);
-  xSemaphoreGive(dragMutex);
+  unlockAllFiles();
   sdRetryGapMs = SD_RETRY_MIN_MS;
   sdRetryAt = millis() + SD_RETRY_MIN_MS;
   return true;
@@ -378,31 +359,21 @@ static bool detachCard() {
 // attach вызывается сразу после успешного begin(), поэтому мьютексы свободны;
 // всё равно берём их неблокирующе — UI-задача не должна ждать писателя.
 static bool attachCard() {
-  if (xSemaphoreTake(dragMutex, 0) != pdTRUE) return false;
-  if (xSemaphoreTake(logMutex, 0) != pdTRUE) {
-    xSemaphoreGive(dragMutex);
-    return false;
-  }
-  if (xSemaphoreTake(navLogMutex, 0) != pdTRUE) {
-    xSemaphoreGive(logMutex);
-    xSemaphoreGive(dragMutex);
-    return false;
-  }
+  if (!lockAllFiles()) return false;
   sdReady = true;
   sdLost = false;
   sdRetryGapMs = SD_RETRY_MIN_MS;
   // Сброс перед открытием: иначе пауза неудачного open() из прошлого сеанса
   // отложит открытие журнала на SD_OPEN_RETRY_MS.
-  logOpenRetryAt = 0;
-  navOpenRetryAt = 0;
+  elmLog.openRetryAt = 0;
+  navLog.openRetryAt = 0;
   resetWriteFails();
-  ensureLogOpen();
-  ensureNavLogOpen();
+  ensureLogOpen(elmLog);
+  ensureLogOpen(navLog);
   // Неудачный open() во время самого монтирования ещё не значит, что карта
   // пропала (файл мог быть занят), — счёт начинаем после него.
   resetWriteFails();
-  xSemaphoreGive(navLogMutex);
-  xSemaphoreGive(logMutex);
+  unlockLogMutexes();
   // Каталог заездов перечисляем уже без журнальных мьютексов: скан каталога
   // занимает десятки мс, и elmTask не должен всё это время ждать записи строки.
   initDragDir();
@@ -447,9 +418,9 @@ static void logBootOnce() {
 
 void storage_init() {
   prefs.begin(NS, false);  // Namespace на чтение/запись
-  if (!logMutex) logMutex = xSemaphoreCreateMutex();
+  if (!elmLog.mutex) elmLog.mutex = xSemaphoreCreateMutex();
   if (!dragMutex) dragMutex = xSemaphoreCreateMutex();
-  if (!navLogMutex) navLogMutex = xSemaphoreCreateMutex();
+  if (!navLog.mutex) navLog.mutex = xSemaphoreCreateMutex();
   bootCount = prefs.getUInt(KEY_LOG_BOOT, 0) + 1;
   prefs.putUInt(KEY_LOG_BOOT, bootCount);
 
@@ -465,24 +436,20 @@ void storage_init() {
 // остался бы на карте до перезагрузки. Мьютексы берём только если свободны:
 // вызов идёт из UI-задачи, и ждать залипшего писателя ей нельзя.
 static void closeDisabledLogFiles() {
-  if (!logElmOn && logFileOpen && logMutex && xSemaphoreTake(logMutex, 0) == pdTRUE) {
-    logFile.flush();
-    logFile.close();
-    logFileOpen = false;
-    xSemaphoreGive(logMutex);
-  }
-  if (!logNavOn && navLogFileOpen && navLogMutex && xSemaphoreTake(navLogMutex, 0) == pdTRUE) {
-    navLogFile.flush();
-    navLogFile.close();
-    navLogFileOpen = false;
-    xSemaphoreGive(navLogMutex);
+  for (LogChannel* ch : {&elmLog, &navLog}) {
+    if (*ch->enabled || !ch->open || !ch->mutex) continue;
+    if (xSemaphoreTake(ch->mutex, 0) != pdTRUE) continue;
+    ch->file.flush();
+    ch->file.close();
+    ch->open = false;
+    xSemaphoreGive(ch->mutex);
   }
 }
 
 // Раз в такт loop(): забрать результат фонового монтирования, заметить пропажу
 // карты и, если её нет, запустить следующую попытку по таймеру.
 void storage_loop() {
-  if (!logMutex) return;
+  if (!elmLog.mutex) return;
 
   // Запись выключили, но закрыть файл сразу не удалось (писатель держал
   // мьютекс) — добираем здесь: иначе дескриптор останется открытым до
@@ -576,8 +543,8 @@ void storage_set_log_flags(bool elm, bool nav) {
   logNavOn = nav;
   // При включении время следующей попытки open() обнуляем: иначе пауза
   // SD_OPEN_RETRY_MS от прошлой неудачи отложит открытие файла.
-  if (elmChanged) logOpenRetryAt = 0;
-  if (navChanged) navOpenRetryAt = 0;
+  if (elmChanged) elmLog.openRetryAt = 0;
+  if (navChanged) navLog.openRetryAt = 0;
   closeDisabledLogFiles();
   // Маркер включения: строки BOOT в этом сеансе могло не быть (журнал был
   // выключен при монтировании), и без отметки непонятно, где началась запись.
@@ -704,7 +671,6 @@ void storage_save_last_elm_proto(uint8_t idx) {
   prefs.putUInt(KEY_LAST_ELM_PROTO, idx);
 }
 
-String storage_get_drag_last() { return prefs.getString(KEY_DRAG_LAST, ""); }
 void storage_save_drag_last(const String& line) { prefs.putString(KEY_DRAG_LAST, line); }
 
 // Ключ лучшего результата включает цель: 0-60 и 0-100 не должны перезаписывать
@@ -733,48 +699,56 @@ void storage_save_drag_best(uint16_t target, const String& line) {
   prefs.putString(key, line);
 }
 
-// Одна строка журнала. Переносы строк из ответов ELM заменяются на '|'.
-void storage_log_v(const char* fmt, va_list ap) {
-  if (!logMutex || !sdReady || sdLost || !logElmOn) return;
-  char line[168];  // 192 с учётом префикса "bN tS.mmm "
+// Одна строка журнала: текст форматируется в буфер канала, переносы строк
+// заменяются на '|', затем строка пишется с префиксом "bN tS.mmm". Буферы
+// приходят от вызывающего: у /nav.log строка заметно длиннее, чем у /elm.log.
+static void writeLogLine(LogChannel& ch, const char* fmt, va_list ap,
+                         char* line, size_t lineCap, char* full, size_t fullCap) {
+  if (!ch.mutex || !sdReady || sdLost || !*ch.enabled) return;
   va_list ap2;
   va_copy(ap2, ap);
-  vsnprintf(line, sizeof(line), fmt, ap2);
+  vsnprintf(line, lineCap, fmt, ap2);
   va_end(ap2);
-  for (size_t i = 0; i < sizeof(line); i++) {
+  for (size_t i = 0; i < lineCap; i++) {
     if (line[i] == '\r' || line[i] == '\n' || line[i] == '\t') line[i] = '|';
     if (line[i] == '\0') break;
   }
 
-  xSemaphoreTake(logMutex, portMAX_DELAY);
-  ensureLogOpen();
+  xSemaphoreTake(ch.mutex, portMAX_DELAY);
+  ensureLogOpen(ch);
   // Ротацию пробуем даже на заполненной карте: rename/remove места не требуют,
   // а освободившийся prev-файл даёт писать дальше.
-  rotateLogIfNeeded();
-  if (logFileOpen && !sdWriteBlocked()) {
+  rotateLogIfNeeded(ch);
+  if (ch.open && !sdWriteBlocked()) {
     const uint32_t t = millis();
-    char full[224];  // line[167] + префикс bN tSSSSSS.mmm + запас
-    const int n = snprintf(full, sizeof(full), "b%lu t%lu.%03lu %s", (unsigned long)bootCount,
+    const int n = snprintf(full, fullCap, "b%lu t%lu.%03lu %s", (unsigned long)bootCount,
                            (unsigned long)(t / 1000), (unsigned long)(t % 1000), line);
     // Неудачная запись = карта заполнена или её вынули. Файл закрываем сами,
     // а разбирается с потерей карты storage_loop() в UI-задаче: здесь нельзя
     // снимать mount, пока другие задачи держат свои файлы на той же карте.
     // println() возвращает число записанных байт, поэтому ловим и обрезанную
     // запись: диск заполнен или карта пропала посреди строки.
-    const size_t wrote = logFile.println(full);
+    const size_t wrote = ch.file.println(full);
     // errno читаем только при оборванной записи: при сбое самого snprintf
     // причина не в карте, и старый errno классифицировал бы её неверно.
     const int err = (n > 0 && wrote < (size_t)n) ? errno : 0;
     if (n <= 0 || wrote < (size_t)n) {
-      logFile.close();
-      logFileOpen = false;
+      ch.file.close();
+      ch.open = false;
       noteWrite(false, err);
     } else {
-      logFileBytes += wrote;
+      ch.bytes += wrote;
       noteWrite(true);
     }
   }
-  xSemaphoreGive(logMutex);
+  xSemaphoreGive(ch.mutex);
+}
+
+void storage_log_v(const char* fmt, va_list ap) {
+  // 192 байта с учётом префикса "bN tS.mmm ".
+  char line[168];
+  char full[224];
+  writeLogLine(elmLog, fmt, ap, line, sizeof(line), full, sizeof(full));
 }
 
 void storage_log(const char* fmt, ...) {
@@ -795,45 +769,42 @@ static size_t fileSize(const char* path) {
 }
 
 // Логическая длина журнала: сначала старый файл, затем текущий.
-size_t storage_log_size() {
-  if (!logMutex || !sdReady) return 0;
-  xSemaphoreTake(logMutex, portMAX_DELAY);
+static size_t logSize(LogChannel& ch) {
+  if (!ch.mutex || !sdReady) return 0;
+  xSemaphoreTake(ch.mutex, portMAX_DELAY);
   // Перепроверяем под мьютексом: detachCard() снимает mount и меняет флаг
   // только с ним же в руках, поэтому здесь значение согласовано с состоянием FS.
   if (!sdReady) {
-    xSemaphoreGive(logMutex);
+    xSemaphoreGive(ch.mutex);
     return 0;
   }
-  size_t n = fileSize(LOG_PREV_PATH);
-  if (logFileOpen) {
-    n += logFileBytes;  // считаем сами: stat() на FAT дороже, чем счётчик
-  } else {
-    n += fileSize(LOG_PATH);
-  }
-  xSemaphoreGive(logMutex);
+  size_t n = fileSize(ch.prevPath);
+  // Открытый файл считаем по счётчику: stat() на FAT дороже.
+  n += ch.open ? ch.bytes : fileSize(ch.path);
+  xSemaphoreGive(ch.mutex);
   return n;
 }
 
 // Порционное чтение с переходом через границу двух файлов.
-size_t storage_read_log(char* buf, size_t len, size_t offset) {
-  if (!logMutex || !sdReady || !buf || !len) return 0;
-  xSemaphoreTake(logMutex, portMAX_DELAY);
+static size_t readLog(LogChannel& ch, char* buf, size_t len, size_t offset) {
+  if (!ch.mutex || !sdReady || !buf || !len) return 0;
+  xSemaphoreTake(ch.mutex, portMAX_DELAY);
   if (!sdReady) {  // mount мог быть снят между проверкой и мьютексом
-    xSemaphoreGive(logMutex);
+    xSemaphoreGive(ch.mutex);
     return 0;
   }
-  if (logFileOpen) logFile.flush();  // читатель должен видеть последние строки
-  const size_t prevSize = fileSize(LOG_PREV_PATH);
-  const size_t curSize = logFileOpen ? logFileBytes : fileSize(LOG_PATH);
+  if (ch.open) ch.file.flush();  // читатель должен видеть последние строки
+  const size_t prevSize = fileSize(ch.prevPath);
+  const size_t curSize = ch.open ? ch.bytes : fileSize(ch.path);
   const char* path = nullptr;
   size_t inFileOffset = 0;
   size_t available = 0;
   if (offset < prevSize) {
-    path = LOG_PREV_PATH;
+    path = ch.prevPath;
     inFileOffset = offset;
     available = prevSize - offset;
   } else if (offset < prevSize + curSize) {
-    path = LOG_PATH;
+    path = ch.path;
     inFileOffset = offset - prevSize;
     available = curSize - inFileOffset;
   }
@@ -847,21 +818,14 @@ size_t storage_read_log(char* buf, size_t len, size_t offset) {
     }
     if (f) f.close();
   }
-  xSemaphoreGive(logMutex);
+  xSemaphoreGive(ch.mutex);
   return n;
-}
-
-void storage_hold_log_rotation(bool hold) {
-  if (!logMutex) return;
-  xSemaphoreTake(logMutex, portMAX_DELAY);
-  holdLogRotation = hold;
-  xSemaphoreGive(logMutex);
 }
 
 // Начало хвоста журнала, сдвинутое назад до границы строки. Иначе первая
 // строка выгрузки начинается с середины и выглядит мусором.
-size_t storage_log_tail_start(size_t tailBytes) {
-  const size_t size = storage_log_size();
+static size_t logTailStart(LogChannel& ch, size_t tailBytes) {
+  const size_t size = logSize(ch);
   if (!size || !tailBytes || size <= tailBytes) return 0;
   const size_t start = size - tailBytes;
   char buf[256];
@@ -869,7 +833,7 @@ size_t storage_log_tail_start(size_t tailBytes) {
   while (pos > 0) {
     const size_t len = pos > sizeof(buf) ? sizeof(buf) : pos;
     const size_t from = pos - len;
-    const size_t n = storage_read_log(buf, len, from);
+    const size_t n = readLog(ch, buf, len, from);
     if (!n) break;
     for (size_t i = n; i > 0; --i) {
       if (buf[i - 1] == '\n') return from + i;
@@ -879,60 +843,53 @@ size_t storage_log_tail_start(size_t tailBytes) {
   return start;  // одна очень длинная строка без переводов — отдаём как есть
 }
 
-void storage_clear_log() {
-  if (!logMutex || !sdReady) return;
-  xSemaphoreTake(logMutex, portMAX_DELAY);
-  if (!sdReady) {
-    xSemaphoreGive(logMutex);
-    return;
-  }
-  if (logFileOpen) {
-    logFile.close();
-    logFileOpen = false;
-    logFileBytes = 0;
-  }
-  SD_MMC.remove(LOG_PATH);
-  SD_MMC.remove(LOG_PREV_PATH);
-  xSemaphoreGive(logMutex);
+static void holdLogRotation(LogChannel& ch, bool hold) {
+  if (!ch.mutex) return;
+  xSemaphoreTake(ch.mutex, portMAX_DELAY);
+  ch.holdRotation = hold;
+  xSemaphoreGive(ch.mutex);
 }
 
-// --- Функции журнала навигации (объявления механики выше, у rotate) ----------
+static void clearLog(LogChannel& ch) {
+  if (!ch.mutex || !sdReady) return;
+  xSemaphoreTake(ch.mutex, portMAX_DELAY);
+  if (!sdReady) {
+    xSemaphoreGive(ch.mutex);
+    return;
+  }
+  if (ch.open) {
+    ch.file.close();
+    ch.open = false;
+    ch.bytes = 0;
+  }
+  SD_MMC.remove(ch.path);
+  SD_MMC.remove(ch.prevPath);
+  xSemaphoreGive(ch.mutex);
+}
+
+size_t storage_log_size() { return logSize(elmLog); }
+size_t storage_read_log(char* buf, size_t len, size_t offset) {
+  return readLog(elmLog, buf, len, offset);
+}
+void storage_hold_log_rotation(bool hold) { holdLogRotation(elmLog, hold); }
+size_t storage_log_tail_start(size_t tailBytes) { return logTailStart(elmLog, tailBytes); }
+void storage_clear_log() { clearLog(elmLog); }
+
+size_t storage_nav_log_size() { return logSize(navLog); }
+size_t storage_read_nav_log(char* buf, size_t len, size_t offset) {
+  return readLog(navLog, buf, len, offset);
+}
+void storage_hold_nav_rotation(bool hold) { holdLogRotation(navLog, hold); }
+size_t storage_nav_log_tail_start(size_t tailBytes) { return logTailStart(navLog, tailBytes); }
+void storage_clear_nav_log() { clearLog(navLog); }
 
 void storage_nav_log_v(const char* fmt, va_list ap) {
-  if (!navLogMutex || !sdReady || sdLost || !logNavOn) return;
   // 512 байт, а не 168 как у /elm.log: NAVD-строка несёт до ~250 байт текста
-  // уведомления, и обрезка на 167 рвала многобайтовый UTF-8 посреди символа
-  // (живой лог 2026-12-02: «...на Тверс»). Стек ancsTask (6144) это держит.
+  // уведомления, и меньший буфер рвёт многобайтовый UTF-8 посреди символа.
+  // Стек ancsTask (6144) это держит.
   char line[512];
-  va_list ap2;
-  va_copy(ap2, ap);
-  vsnprintf(line, sizeof(line), fmt, ap2);
-  va_end(ap2);
-  for (size_t i = 0; i < sizeof(line); i++) {
-    if (line[i] == '\r' || line[i] == '\n' || line[i] == '\t') line[i] = '|';
-    if (line[i] == '\0') break;
-  }
-
-  xSemaphoreTake(navLogMutex, portMAX_DELAY);
-  ensureNavLogOpen();
-  rotateNavLogIfNeeded();  // на заполненной карте ротация освобождает prev
-  if (navLogFileOpen && !sdWriteBlocked()) {
-    const uint32_t t = millis();
-    char full[540];
-    const int n = snprintf(full, sizeof(full), "b%lu t%lu.%03lu %s", (unsigned long)bootCount,
-                           (unsigned long)(t / 1000), (unsigned long)(t % 1000), line);
-    const size_t wrote = navLogFile.println(full);
-    const int err = (n > 0 && wrote < (size_t)n) ? errno : 0;
-    if (n <= 0 || wrote < (size_t)n) {
-      navLogFile.close();
-      navLogFileOpen = false;
-      noteWrite(false, err);
-    } else {
-      navLogFileBytes += wrote;
-      noteWrite(true);
-    }
-  }
-  xSemaphoreGive(navLogMutex);
+  char full[540];
+  writeLogLine(navLog, fmt, ap, line, sizeof(line), full, sizeof(full));
 }
 
 void storage_nav_log(const char* fmt, ...) {
@@ -942,121 +899,23 @@ void storage_nav_log(const char* fmt, ...) {
   va_end(ap);
 }
 
-static size_t navFileSize(const char* path) {
-  if (!sdReady || !path) return 0;
-  if (!SD_MMC.exists(path)) return 0;
-  File f = SD_MMC.open(path, "r");
-  if (!f) return 0;
-  const size_t n = f.size();
-  f.close();
-  return n;
-}
-
-size_t storage_nav_log_size() {
-  if (!navLogMutex || !sdReady) return 0;
-  xSemaphoreTake(navLogMutex, portMAX_DELAY);
+// Мьютекс файла заезда с повторной проверкой готовности карты: mount мог быть
+// снят между проверкой флага и захватом мьютекса.
+static bool lockDrag() {
+  if (!dragMutex) return false;
+  xSemaphoreTake(dragMutex, portMAX_DELAY);
   if (!sdReady) {
-    xSemaphoreGive(navLogMutex);
-    return 0;
+    xSemaphoreGive(dragMutex);
+    return false;
   }
-  size_t n = navFileSize(NAV_LOG_PREV_PATH);
-  if (navLogFileOpen) {
-    n += navLogFileBytes;
-  } else {
-    n += navFileSize(NAV_LOG_PATH);
-  }
-  xSemaphoreGive(navLogMutex);
-  return n;
-}
-
-size_t storage_read_nav_log(char* buf, size_t len, size_t offset) {
-  if (!navLogMutex || !sdReady || !buf || !len) return 0;
-  xSemaphoreTake(navLogMutex, portMAX_DELAY);
-  if (!sdReady) {
-    xSemaphoreGive(navLogMutex);
-    return 0;
-  }
-  if (navLogFileOpen) navLogFile.flush();
-  const size_t prevSize = navFileSize(NAV_LOG_PREV_PATH);
-  const size_t curSize = navLogFileOpen ? navLogFileBytes : navFileSize(NAV_LOG_PATH);
-  const char* path = nullptr;
-  size_t inFileOffset = 0;
-  size_t available = 0;
-  if (offset < prevSize) {
-    path = NAV_LOG_PREV_PATH;
-    inFileOffset = offset;
-    available = prevSize - offset;
-  } else if (offset < prevSize + curSize) {
-    path = NAV_LOG_PATH;
-    inFileOffset = offset - prevSize;
-    available = curSize - inFileOffset;
-  }
-
-  size_t n = 0;
-  if (path && available) {
-    File f = SD_MMC.open(path, "r");
-    if (f && f.seek(inFileOffset, SeekSet)) {
-      if (len > available) len = available;
-      n = f.read((uint8_t*)buf, len);
-    }
-    if (f) f.close();
-  }
-  xSemaphoreGive(navLogMutex);
-  return n;
-}
-
-void storage_hold_nav_rotation(bool hold) {
-  if (!navLogMutex) return;
-  xSemaphoreTake(navLogMutex, portMAX_DELAY);
-  holdNavRotation = hold;
-  xSemaphoreGive(navLogMutex);
-}
-
-size_t storage_nav_log_tail_start(size_t tailBytes) {
-  const size_t size = storage_nav_log_size();
-  if (!size || !tailBytes || size <= tailBytes) return 0;
-  const size_t start = size - tailBytes;
-  char buf[256];
-  size_t pos = start;
-  while (pos > 0) {
-    const size_t len = pos > sizeof(buf) ? sizeof(buf) : pos;
-    const size_t from = pos - len;
-    const size_t n = storage_read_nav_log(buf, len, from);
-    if (!n) break;
-    for (size_t i = n; i > 0; --i) {
-      if (buf[i - 1] == '\n') return from + i;
-    }
-    pos = from;
-  }
-  return start;
-}
-
-void storage_clear_nav_log() {
-  if (!navLogMutex || !sdReady) return;
-  xSemaphoreTake(navLogMutex, portMAX_DELAY);
-  if (!sdReady) {
-    xSemaphoreGive(navLogMutex);
-    return;
-  }
-  if (navLogFileOpen) {
-    navLogFile.close();
-    navLogFileOpen = false;
-    navLogFileBytes = 0;
-  }
-  SD_MMC.remove(NAV_LOG_PATH);
-  SD_MMC.remove(NAV_LOG_PREV_PATH);
-  xSemaphoreGive(navLogMutex);
+  return true;
 }
 
 // --- Подробные данные заезда -------------------------------------------------
 
 void storage_drag_begin(uint16_t target, uint32_t startMs) {
-  if (!dragMutex || !sdReady || sdLost || sdWriteBlocked()) return;
-  xSemaphoreTake(dragMutex, portMAX_DELAY);
-  if (!sdReady) {  // mount сняли между проверкой и мьютексом
-    xSemaphoreGive(dragMutex);
-    return;
-  }
+  if (!sdReady || sdLost || sdWriteBlocked()) return;
+  if (!lockDrag()) return;
   if (dragFile) {
     dragFile.close();
     dragFile = File();
@@ -1154,12 +1013,7 @@ void storage_drag_finish(uint32_t totalCs, const char* splits,
 }
 
 void storage_drag_reset() {
-  if (!dragMutex || !sdReady) return;
-  xSemaphoreTake(dragMutex, portMAX_DELAY);
-  if (!sdReady) {
-    xSemaphoreGive(dragMutex);
-    return;
-  }
+  if (!lockDrag()) return;
   if (dragFile) {
     String name = dragFile.name();
     int slash = name.lastIndexOf('/');
@@ -1181,24 +1035,14 @@ void storage_drag_reset() {
 }
 
 size_t storage_drag_count() {
-  if (!dragMutex || !sdReady) return 0;
-  xSemaphoreTake(dragMutex, portMAX_DELAY);
-  if (!sdReady) {
-    xSemaphoreGive(dragMutex);
-    return 0;
-  }
+  if (!lockDrag()) return 0;
   const size_t n = dragListCached().size();
   xSemaphoreGive(dragMutex);
   return n;
 }
 
 String storage_drag_name(size_t index) {
-  if (!dragMutex || !sdReady) return String();
-  xSemaphoreTake(dragMutex, portMAX_DELAY);
-  if (!sdReady) {
-    xSemaphoreGive(dragMutex);
-    return String();
-  }
+  if (!lockDrag()) return String();
   const std::vector<String>& files = dragListCached();
   String name = index < files.size() ? files[index] : String();
   xSemaphoreGive(dragMutex);
@@ -1206,14 +1050,10 @@ String storage_drag_name(size_t index) {
 }
 
 size_t storage_drag_size_named(const String& name) {
-  if (!name.length() || !dragMutex || !sdReady) return 0;
+  if (!name.length()) return 0;
   // Тот же мьютекс, что и у записи: иначе размер активного заезда читался бы без
   // flush() и веб обрезал бы CSV на первом же незаписанном байте.
-  xSemaphoreTake(dragMutex, portMAX_DELAY);
-  if (!sdReady) {
-    xSemaphoreGive(dragMutex);
-    return 0;
-  }
+  if (!lockDrag()) return 0;
   if (dragFile) dragFile.flush();
   File f = SD_MMC.open(dragPath(name).c_str(), "r");
   const size_t n = f ? f.size() : 0;
@@ -1223,12 +1063,8 @@ size_t storage_drag_size_named(const String& name) {
 }
 
 size_t storage_drag_read_named(const String& name, char* buf, size_t len, size_t offset) {
-  if (!dragMutex || !sdReady || !name.length() || !buf || !len) return 0;
-  xSemaphoreTake(dragMutex, portMAX_DELAY);
-  if (!sdReady) {
-    xSemaphoreGive(dragMutex);
-    return 0;
-  }
+  if (!name.length() || !buf || !len) return 0;
+  if (!lockDrag()) return 0;
   if (dragFile) dragFile.flush();  // незавершённый заезд тоже читаем полностью
   File f = SD_MMC.open(dragPath(name).c_str(), "r");
   size_t n = 0;
@@ -1269,11 +1105,7 @@ bool storage_drag_peak_named(const String& name, int* maxSpeedKmh, uint32_t* ela
   if (maxSpeedKmh) *maxSpeedKmh = 0;
   if (elapsedMs) *elapsedMs = 0;
   if (!name.length()) return false;
-  xSemaphoreTake(dragMutex, portMAX_DELAY);
-  if (!sdReady) {
-    xSemaphoreGive(dragMutex);
-    return false;
-  }
+  if (!lockDrag()) return false;
   if (dragFile) dragFile.flush();
   File f = SD_MMC.open(dragPath(name).c_str(), "r");
   if (!f) {
@@ -1315,14 +1147,12 @@ bool storage_drag_peak_named(const String& name, int* maxSpeedKmh, uint32_t* ela
 }
 
 void storage_drag_remove(const String& name) {
-  if (!dragMutex || !sdReady || !name.length()) return;
   // Имя приходит из веб-формы: не даём выйти за каталог /drag.
-  if (name.indexOf('/') >= 0 || name.indexOf('\\') >= 0 || !name.endsWith(".csv")) return;
-  xSemaphoreTake(dragMutex, portMAX_DELAY);
-  if (!sdReady) {
-    xSemaphoreGive(dragMutex);
+  if (!name.length() || name.indexOf('/') >= 0 || name.indexOf('\\') >= 0 ||
+      !name.endsWith(".csv")) {
     return;
   }
+  if (!lockDrag()) return;
   if (dragFile && String(dragFile.name()) == dragPath(name)) {
     dragFile.close();
     dragFile = File();
@@ -1339,12 +1169,7 @@ void storage_drag_remove(const String& name) {
 }
 
 void storage_drag_clear() {
-  if (!dragMutex || !sdReady) return;
-  xSemaphoreTake(dragMutex, portMAX_DELAY);
-  if (!sdReady) {
-    xSemaphoreGive(dragMutex);
-    return;
-  }
+  if (!lockDrag()) return;
   if (dragFile) {
     dragFile.close();
     dragFile = File();
@@ -1366,60 +1191,46 @@ void storage_drag_clear() {
   xSemaphoreGive(dragMutex);
 }
 
-void storage_dump_log_serial(bool all) {
-  storage_hold_log_rotation(true);
-  const size_t size = storage_log_size();
+// Выгрузка журнала по USB: хвост SERIAL_TAIL_BYTES или весь файл. Ротация на
+// время выгрузки запрещается, иначе границы prev/cur сдвинутся и куски
+// прочитаются из разных файлов.
+static bool dumpLogSerial(LogChannel& ch, const char* shortName, const char* longName,
+                          bool all) {
+  holdLogRotation(ch, true);
+  const size_t size = logSize(ch);
   if (!size) {
-    storage_hold_log_rotation(false);
-    Serial.println("ELM log: empty or microSD unavailable");
-    return;
+    holdLogRotation(ch, false);
+    Serial.printf("%s log: empty or microSD unavailable\n", shortName);
+    return false;
   }
-  const size_t start = all ? 0 : storage_log_tail_start(SERIAL_TAIL_BYTES);
+  const size_t start = all ? 0 : logTailStart(ch, SERIAL_TAIL_BYTES);
 
-  Serial.printf("\n=== ELM connection log (%s), %u bytes ===\n", all ? "all" : "tail",
+  Serial.printf("\n=== %s log (%s), %u bytes ===\n", longName, all ? "all" : "tail",
                 (unsigned int)(size - start));
   char buf[256];
   size_t pos = start;
   while (pos < size) {
     size_t want = sizeof(buf);
     if (want > size - pos) want = size - pos;
-    size_t n = storage_read_log(buf, want, pos);
+    const size_t n = readLog(ch, buf, want, pos);
     if (!n) break;
     Serial.write((uint8_t*)buf, n);
     pos += n;
   }
-  Serial.println("\n=== end of log ===");
-  Serial.println("Commands: log - tail, log all - full, log/nlog/logs on|off - recording, clear - reset, sim - test data, trip [reset] - trip counters, nav - ANCS, scr - screenshot, help - hint");
-  storage_hold_log_rotation(false);
+  holdLogRotation(ch, false);
+  return true;
 }
 
-// Выгрузка журнала навигации по USB: 'nav notelog' (хвост 16 КБ) и
-// 'nav notelog all'. Ротация на время выгрузки запрещается тем же способом,
-// что и у /elm.log.
-void storage_dump_nav_log_serial(bool all) {
-  storage_hold_nav_rotation(true);
-  const size_t size = storage_nav_log_size();
-  if (!size) {
-    storage_hold_nav_rotation(false);
-    Serial.println("NAV log: empty or microSD unavailable");
-    return;
-  }
-  const size_t start = all ? 0 : storage_nav_log_tail_start(SERIAL_TAIL_BYTES);
+void storage_dump_log_serial(bool all) {
+  if (!dumpLogSerial(elmLog, "ELM", "ELM connection", all)) return;
+  Serial.println("\n=== end of log ===");
+  Serial.println("Commands: log - tail, log all - full, log/nlog/logs on|off - recording, clear - reset, sim - test data, trip [reset] - trip counters, nav - ANCS, scr - screenshot, help - hint");
+}
 
-  Serial.printf("\n=== NAV notification log (%s), %u bytes ===\n", all ? "all" : "tail",
-                (unsigned int)(size - start));
-  char buf[256];
-  size_t pos = start;
-  while (pos < size) {
-    size_t want = sizeof(buf);
-    if (want > size - pos) want = size - pos;
-    size_t n = storage_read_nav_log(buf, want, pos);
-    if (!n) break;
-    Serial.write((uint8_t*)buf, n);
-    pos += n;
-  }
+// 'nav notelog' (хвост 16 КБ) и 'nav notelog all'.
+void storage_dump_nav_log_serial(bool all) {
+  if (!dumpLogSerial(navLog, "NAV", "NAV notification", all)) return;
   Serial.println("\n=== end of nav log ===");
-  storage_hold_nav_rotation(false);
 }
 
 // Дополнительно для скриптов и скриншотов: `sd` печатает состояние карты и
@@ -1431,13 +1242,11 @@ static void dumpSdState() {
   }
   // Открытые журналы держат данные в буфере FAT: без flush() листинг покажет
   // 0 байт у только что записанного файла, и это читается как «не пишется».
-  if (logMutex && xSemaphoreTake(logMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
-    if (logFileOpen) logFile.flush();
-    xSemaphoreGive(logMutex);
-  }
-  if (navLogMutex && xSemaphoreTake(navLogMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
-    if (navLogFileOpen) navLogFile.flush();
-    xSemaphoreGive(navLogMutex);
+  for (LogChannel* ch : {&elmLog, &navLog}) {
+    if (!ch->mutex) continue;
+    if (xSemaphoreTake(ch->mutex, pdMS_TO_TICKS(200)) != pdTRUE) continue;
+    if (ch->open) ch->file.flush();
+    xSemaphoreGive(ch->mutex);
   }
   if (dragMutex && xSemaphoreTake(dragMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
     if (dragFile) dragFile.flush();

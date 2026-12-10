@@ -336,23 +336,17 @@ void initDriver() {
   clearFound();
   useOwnScan();
 
-  // Вся работа с BLE вынесена с ядра UI: вызовы сканирования/подключения могут
-  // блокироваться на сотни миллисекунд и раньше замораживали тач и анимацию.
+  // Вся работа с BLE вынесена с ядра UI: вызовы сканирования и подключения
+  // блокируются на сотни миллисекунд и заморозили бы тач и анимацию.
   xTaskCreatePinnedToCore(elmTask, "elm", 6144, nullptr, 1, nullptr, 0);
 }
 
 // Публичный запрос: только флаги и копия цели. Все радио-вызовы и сброс
 // разделяемого состояния делает elm_loop() на своей задаче.
-void requestScan() {
-  char logged[24];
-  getTarget(logged, sizeof(logged));
-  clearTarget();
-  storage_log("SCAN start target=%s", logged[0] ? logged : "any");
-  // Явный запуск поиска — это вопрос «что слышно сейчас», а не «что слышали
-  // когда-то». Без сброса прежние строки живут до FOUND_TTL_MS, и после тапа
-  // Scan на экране остаётся RSSI уже ушедшего устройства. Фоновые перезапуски
-  // скана список не трогают — иначе имена мигали бы на каждом рестарте.
-  clearFound();
+
+// Поставить рабочей задаче перезапуск линка через сканирование. Прямое
+// подключение на следующем шаге отменяется: цель уже выбрана.
+void queueScan() {
   targetFailCount = 0;
   setStatus(ElmStatus::Scanning);
   requestDisconnect = true;
@@ -360,6 +354,19 @@ void requestScan() {
   requestDirectConnect = false;
   directConnectNext = false;
   needScanRestart = false;
+}
+
+void requestScan() {
+  char logged[24];
+  getTarget(logged, sizeof(logged));
+  clearTarget();
+  storage_log("SCAN start target=%s", logged[0] ? logged : "any");
+  // Явный запуск поиска отвечает на вопрос «что слышно сейчас». Без сброса
+  // прежние строки живут до FOUND_TTL_MS, и после тапа Scan на экране остаётся
+  // RSSI уже ушедшего устройства. Фоновые перезапуски скана список не трогают,
+  // иначе имена мигали бы на каждом рестарте.
+  clearFound();
+  queueScan();
   SD_LOGln("[ELM] scan start");
 }
 
@@ -386,13 +393,7 @@ void requestConnectSaved(const String& addr) {
 // MAC в качестве цели. В NVS адрес попадёт только после успешной инициализации.
 void requestConnect(const String& addr) {
   setTarget(addr);
-  targetFailCount = 0;
-  setStatus(ElmStatus::Scanning);
-  requestDisconnect = true;
-  requestScanStart = true;
-  requestDirectConnect = false;
-  directConnectNext = false;
-  needScanRestart = false;
+  queueScan();
   SD_LOG("[ELM] connect to %s\n", addr.c_str());
   storage_log("TAP target=%s", addr.c_str());
 }
@@ -419,7 +420,7 @@ void applyProfile() {
 }
 
 // Сброс текущего соединения и автомата команд. Выполняется только в elm_loop():
-// раньше elm_start_scan()/elm_connect() дёргали NimBLE из UI-задачи.
+// работа с NimBLE из UI-задачи блокировала бы тач.
 void cleanupLink() {
   requestDisconnect = false;
   if (client && client->isConnected()) {
@@ -545,8 +546,8 @@ void elm_loop() {
     }
   }
 
-  // Завершение скана без совпадения планировалось прямо из колбэка NimBLE —
-  // теперь только отсюда, чтобы retryAt/reconnectGap писал один владелец.
+  // Завершение скана без совпадения обрабатывается здесь, а не в колбэке
+  // NimBLE: retryAt/reconnectGap должен писать один владелец.
   if (scanEndedNoMatch) {
     scanEndedNoMatch = false;
     storage_log("SCAN end: no match");
