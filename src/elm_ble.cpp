@@ -90,7 +90,9 @@ namespace {
 // Найденные устройства и снимок DTC читают только обёртки elm_get_*() из этого
 // же файла, поэтому в elm_internal.h они не объявлены.
 ElmScanEntry found[MAX_FOUND];
+uint32_t foundSeenAt[MAX_FOUND];  // millis() последнего пакета от записи
 size_t foundCount = 0;
+uint32_t lastRssiAt = 0;  // millis() последнего запроса RSSI активного линка
 ElmDtcInfo dtc;  // последний ответ Mode 03
 
 // Запоминаем, к чему подключаемся. Вызывается до начала подключения, поэтому
@@ -108,16 +110,77 @@ void rememberLink(const String& addr, uint8_t type, bool typeKnown, const String
   portEXIT_CRITICAL(&foundMux);
 }
 
-// Добавить или обновить результат сканирования. Если список фиксированного размера
-// заполнен, заменяем запись с самым слабым RSSI, чтобы ближайшие адаптеры оставались видимыми.
-// Массив всегда отсортирован по убыванию RSSI: сильнейший сигнал первый.
+// Убрать записи, от которых давно не было пакетов. Вызывается под foundMux.
+// Порядок записей сохраняется (он задан entryBetter()), поэтому удаление —
+// сдвиг хвоста влево, а не обмен с последней.
+void pruneFoundLocked(uint32_t now) {
+  size_t w = 0;
+  for (size_t i = 0; i < foundCount; i++) {
+    if (now - foundSeenAt[i] > FOUND_TTL_MS) continue;
+    if (w != i) {
+      found[w] = found[i];
+      foundSeenAt[w] = foundSeenAt[i];
+    }
+    w++;
+  }
+  foundCount = w;
+}
+
+// Порядок строк: сначала то, что похоже на адаптер ELM327, затем по убыванию
+// RSSI. Одной сортировки по сигналу мало: телефон или наушники рядом дают
+// −40 dBm, а адаптер в бардачке — −85, и адаптер уезжает за нижний край.
+bool entryBetter(const ElmScanEntry& a, const ElmScanEntry& b) {
+  if (a.compatible != b.compatible) return a.compatible;
+  return a.rssi > b.rssi;
+}
+
+// Apple-устройства (iPhone, iPad, Watch, AirPods) и их служебные пакеты AirDrop/
+// Handoff несут manufacturer id 0x004C. Адаптер ELM327 не может быть
+// Apple-устройством, поэтому такие пакеты для экрана ELM — заведомый мусор, и в
+// эфире их большинство: без фильтра они занимают весь список и вытесняют адаптер.
+//
+// Проверяем ещё и имя: manufacturer data приходит в scan response, поэтому
+// первый пакет устройства успевает попасть в список как `<unknown>`. Имя
+// приходит в том же scan response, но проверка по нему дешевле и срабатывает,
+// даже если Apple не прислала mfg (Watch бывает и без неё).
+bool isAppleDevice(const NimBLEAdvertisedDevice* d) {
+  if (d->haveName()) {
+    String n = String(d->getName().c_str());
+    n.toUpperCase();
+    // Сравнение с начала строки, а не подстрокой: "IPAD" внутри "MYIPADLOCK"
+    // или "BEATS" внутри "HEARTBEATS" — не Apple, и скрывать их нельзя.
+    static const char* const kPrefixes[] = {
+        "AIRPODS", "IPHONE", "IPAD", "APPLE WATCH", "MACBOOK", "MAGIC MOUSE", "BEATS"};
+    for (const char* p : kPrefixes) {
+      if (n.startsWith(p)) return true;
+    }
+  }
+  if (d->getManufacturerDataCount() == 0) return false;
+  const std::string mfg = d->getManufacturerData();
+  if (mfg.size() < 2) return false;
+  // Company Identifier в manufacturer data — little-endian.
+  const uint16_t company = (uint16_t)((uint8_t)mfg[0] | ((uint8_t)mfg[1] << 8));
+  return company == 0x004C;
+}
+
+// Добавить или обновить результат сканирования. Если список фиксированного
+// размера заполнен, вытесняем худшую запись по тому же правилу entryBetter():
+// сильный сигнал не отдаёт место слабому, а не-адаптер уступает даже слабому
+// адаптеру. Массив всегда упорядочен entryBetter() — в начале лучшее.
 void recordFound(const NimBLEAdvertisedDevice* d, bool compatible) {
+  // Отсекаем до взятия мьютекса: это самая частая ветка, а портить ею
+  // критическую секцию незачем.
+  if (isAppleDevice(d)) return;
   const String addr = String(d->getAddress().toString().c_str());
   if (!addr.length()) return;
+  // Пустое имя — это не «устройство без имени», а «scan response ещё не пришёл».
+  // Имя прилетает отдельным пакетом, и следующий advertisement без него не должен
+  // стирать уже показанное: иначе строка мигает между именем и `<unknown>`.
   std::string name = d->haveName() ? d->getName() : "";
-  if (name.empty()) name = "<unknown>";
+  const uint32_t now = millis();
 
   portENTER_CRITICAL(&foundMux);
+  pruneFoundLocked(now);
   int idx = -1;
   for (size_t i = 0; i < foundCount; i++) {
     if (strcmp(found[i].address, addr.c_str()) == 0) {
@@ -129,37 +192,92 @@ void recordFound(const NimBLEAdvertisedDevice* d, bool compatible) {
     if (foundCount < MAX_FOUND) {
       idx = (int)foundCount++;
     } else {
-      // При переполнении списка оставляем самые сильные сигналы.
-      int weakest = 0;
+      // Список заполнен. Вытесняем худшую запись, но сильный сигнал не должен
+      // отдавать место слабому: иначе поток далёких пакетов постоянно выбивал бы
+      // ближний адаптер. Не-адаптер уступает место даже слабому адаптеру.
+      ElmScanEntry candidate;
+      memset(&candidate, 0, sizeof(candidate));
+      candidate.rssi = d->getRSSI();
+      candidate.compatible = compatible;
+      int worst = 0;
       for (size_t i = 1; i < foundCount; i++) {
-        if (found[i].rssi < found[weakest].rssi) weakest = (int)i;
+        if (entryBetter(found[worst], found[i])) worst = (int)i;
       }
-      idx = weakest;
+      if (!entryBetter(candidate, found[worst])) {
+        portEXIT_CRITICAL(&foundMux);
+        return;  // пришло то, что хуже всего уже известного — не запоминаем
+      }
+      idx = worst;
     }
+    // Новая строка: если имени ещё нет, будет видно `<unknown>` до scan response.
+    snprintf(found[idx].name, sizeof(found[idx].name), "%s",
+             name.empty() ? "<unknown>" : name.c_str());
+  } else if (!name.empty()) {
+    snprintf(found[idx].name, sizeof(found[idx].name), "%s", name.c_str());
   }
   snprintf(found[idx].address, sizeof(found[idx].address), "%s", addr.c_str());
-  snprintf(found[idx].name, sizeof(found[idx].name), "%s", name.c_str());
   found[idx].rssi = d->getRSSI();
   found[idx].compatible = compatible;
+  foundSeenAt[idx] = now;
 
-  // Переставляем запись в нужное место: вверх при усилении сигнала,
-  // вниз при ослаблении. Остальные записи уже отсортированы.
-  while (idx > 0 && found[idx].rssi > found[idx - 1].rssi) {
+  // Переставляем запись в нужное место: приоритет у похожих на ELM327, внутри
+  // группы — по силе сигнала. Остальные записи уже упорядочены тем же правилом.
+  while (idx > 0 && entryBetter(found[idx], found[idx - 1])) {
     ElmScanEntry tmp = found[idx - 1];
     found[idx - 1] = found[idx];
     found[idx] = tmp;
+    const uint32_t t = foundSeenAt[idx - 1];
+    foundSeenAt[idx - 1] = foundSeenAt[idx];
+    foundSeenAt[idx] = t;
     idx--;
   }
-  while (idx + 1 < (int)foundCount && found[idx].rssi < found[idx + 1].rssi) {
+  while (idx + 1 < (int)foundCount && entryBetter(found[idx + 1], found[idx])) {
     ElmScanEntry tmp = found[idx + 1];
     found[idx + 1] = found[idx];
     found[idx] = tmp;
+    const uint32_t t = foundSeenAt[idx + 1];
+    foundSeenAt[idx + 1] = foundSeenAt[idx];
+    foundSeenAt[idx] = t;
     idx++;
   }
   portEXIT_CRITICAL(&foundMux);
 }
 
 }  // namespace
+
+// Уровень сигнала активного линка обновляется только пока открыт экран ELM
+// Monitor. Флаг ставит UI-задача, читает elmTask — как diagMode.
+//
+// Зачем флаг, а не постоянный опрос: ble_gap_conn_rssi() — HCI-команда в
+// контроллер, и она встаёт в очередь команд рядом с запросами OBD. На главном
+// экране RSSI никто не видит, а опрос там важнее любого лишнего обмена.
+volatile bool rssiWatch = false;
+
+// Обновить RSSI активного линка запросом к контроллеру. При подключении по
+// сохранённому MAC advertisement не принимался и rememberLink() кладёт
+// rssi = -127, поэтому без этого запроса экран показывает «RSSI --».
+//
+// ble_gap_conn_rssi() не требует ATT и шифрования, поэтому её отказ не может
+// сам стать причиной ложного обрыва (в отличие от чтения Device Name). Чаще
+// раза в секунду не спрашиваем: экран всё равно обновляется раз в 600 мс.
+// Неудачу пропускаем — обрыв определяет колбэк onDisconnect, дублировать эту
+// логику здесь нельзя.
+void refreshLinkRssi() {
+  if (!rssiWatch) return;
+  if (!client || !connected || initState != INIT_DONE) return;
+  const uint32_t now = millis();
+  if (now - lastRssiAt < RSSI_POLL_MS) return;
+  lastRssiAt = now;
+  const uint16_t handle = client->getConnHandle();
+  if (handle == BLE_HS_CONN_HANDLE_NONE) return;
+  int8_t rssi = 0;
+  if (ble_gap_conn_rssi(handle, &rssi) != 0) return;
+  portENTER_CRITICAL(&foundMux);
+  if (connected) linked.rssi = rssi;
+  portEXIT_CRITICAL(&foundMux);
+}
+
+void setRssiWatch(bool enabled) { rssiWatch = enabled; }
 
 void clearFound() {
   portENTER_CRITICAL(&foundMux);
@@ -323,12 +441,28 @@ ScanCB scanCB;
 // Объект сканирования в NimBLE один на всё устройство. Пока ANCS держит радио,
 // он ставит свои колбэки и фильтры, поэтому перед каждым стартом возвращаем
 // себе настройки — setScanCallbacks() и параметры идемпотентны.
+//
+// Второй аргумент setScanCallbacks() — wantDuplicates, и здесь обязано быть true.
+// С false библиотека включает filter_duplicates, а контроллер ESP32 в режиме
+// CONFIG_BT_CTRL_SCAN_DUPL_TYPE_DEVICE репортит адрес только один раз за всё
+// время после загрузки. Scan response приходит с того же адреса, поэтому
+// отбрасывается вместе с именем: NimBLE держит устройство в waiting list до
+// таймаута, а кэш дубликатов (reset time = 0, не сбрасывается) блокирует и
+// обновление RSSI. С true контроллер отдаёт каждый пакет, NimBLE сам склеивает
+// adv + scan response и вызывает onResult() уже с именем.
+//
+// Окно скана равно интервалу: scan response приходит в ответ на наш scan request,
+// и при узком окне часть запросов остаётся без ответа. Скан идёт короткими
+// сессиями по SCAN_TIME_MS, так что непрерывное слушание не мешает опросу OBD.
 void useOwnScan() {
   NimBLEScan* s = NimBLEDevice::getScan();
-  s->setScanCallbacks(&scanCB, false);  // false = дубликаты не нужны (фильтр включён)
+  s->setScanCallbacks(&scanCB, true);  // true = дубликаты нужны (фильтр выключен)
   s->setActiveScan(true);
-  s->setInterval(45);
-  s->setWindow(15);
+  s->setInterval(SCAN_INTERVAL_MS);
+  s->setWindow(SCAN_WINDOW_MS);
+  // Иначе NimBLE ждёт scan response до 10.24 с и отдаёт устройство без имени,
+  // когда скан закончился раньше ответа.
+  s->setScanResponseTimeout(SCAN_RSP_TIMEOUT_MS);
 }
 
 // Колбэк отключения только фиксирует факт обрыва: он выполняется в задаче
@@ -684,10 +818,13 @@ bool connectToSavedAddr() {
 }
 
 // Снимок для отрисовки. Копируем под foundMux, чтобы UI не обходил массив,
-// который одновременно могут менять колбэки сканирования.
+// который одновременно могут менять колбэки сканирования. Протухшие записи
+// отсеиваем здесь же: если рядом никого нет, новых пакетов не будет и в
+// recordFound() чистка не сработает — строки остались бы на экране навсегда.
 static size_t snapshotFound(ElmScanEntry* out, size_t max) {
   if (!out || max == 0) return 0;
   portENTER_CRITICAL(&foundMux);
+  pruneFoundLocked(millis());
   size_t n = foundCount < max ? foundCount : max;
   for (size_t i = 0; i < n; i++) {
     memcpy(&out[i], &found[i], sizeof(ElmScanEntry));

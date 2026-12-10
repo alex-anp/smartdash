@@ -348,6 +348,11 @@ void requestScan() {
   getTarget(logged, sizeof(logged));
   clearTarget();
   storage_log("SCAN start target=%s", logged[0] ? logged : "any");
+  // Явный запуск поиска — это вопрос «что слышно сейчас», а не «что слышали
+  // когда-то». Без сброса прежние строки живут до FOUND_TTL_MS, и после тапа
+  // Scan на экране остаётся RSSI уже ушедшего устройства. Фоновые перезапуски
+  // скана список не трогают — иначе имена мигали бы на каждом рестарте.
+  clearFound();
   targetFailCount = 0;
   setStatus(ElmStatus::Scanning);
   requestDisconnect = true;
@@ -624,6 +629,10 @@ void elm_loop() {
 
   if (connected) obdPoll();
 
+  // Уровень сигнала живого линка. Функция сразу выходит, если экран ELM Monitor
+  // не открыт (rssiWatch), чтобы не занимать HCI-очередь на такте опроса OBD.
+  if (connected) refreshLinkRssi();
+
   if (connected && initState == INIT_DONE && millis() - pollStatAt >= POLLSTAT_MS) {
     pollStatAt = millis();
     obdPollStatReport();
@@ -714,6 +723,10 @@ void elm_connect(const String& addr) { elm::requestConnect(addr); }
 bool elm_is_connected() { return elm::isConnected(); }
 
 void elm_set_race_mode(bool enabled) { elm::setRaceMode(enabled); }
+
+// Уровень сигнала живого линка нужен только на экране ELM Monitor: там он и
+// опрашивается, чтобы не занимать HCI-очередь на такте опроса OBD.
+void elm_set_rssi_watch(bool enabled) { elm::setRssiWatch(enabled); }
 
 void elm_set_diag_mode(bool enabled) { elm::setDiagMode(enabled); }
 

@@ -23,8 +23,32 @@
 // Тайминги и размеры, общие для транспорта и автомата.
 constexpr uint32_t SCAN_TIME_MS = 4000;
 constexpr uint32_t CMD_TIMEOUT_MS = 1200;
+
+// Сколько запись живёт в списке найденных без новых пакетов. Список не
+// очищается между сессиями скана (иначе имена мигали бы на каждом рестарте),
+// поэтому протухшие записи надо убирать по времени: иначе устройство, ушедшее
+// из эфира, навсегда занимает строку и вытесняет то, что реально рядом.
+//
+// Порог обязан быть больше максимальной паузы между попытками скана, иначе
+// список пустеет между ними: в установившемся режиме elm327.cpp откладывает
+// рестарт на PAUSE_MAX (60 с), а сам скан идёт SCAN_TIME_MS (4 с).
+constexpr uint32_t FOUND_TTL_MS = 90000;
+
+// Параметры поиска рассчитаны на обычное BLE-устройство, а не только на адаптер.
+// Имя (Complete/Shortened Local Name) почти никогда не лежит в основном пакете:
+// 31 байт уже занят UUID/производителем, поэтому имя приходит отдельным пакетом
+// scan response в ответ на наш scan request. Чтобы его не потерять, окно скана
+// равно интервалу (слушаем непрерывно, пока идёт поиск) и ответ на scan request
+// ждём меньше, чем длится сам скан: дефолт NimBLE — 10.24 с, то есть больше
+// SCAN_TIME_MS, и к концу скана устройство отдавалось без имени.
+constexpr uint16_t SCAN_INTERVAL_MS = 45;
+constexpr uint16_t SCAN_WINDOW_MS = 45;  // = интервалу: активный скан без «глухих» пауз
+constexpr uint32_t SCAN_RSP_TIMEOUT_MS = 1500;
+// Как часто переспрашивать RSSI активного линка у контроллера. Экран ELM
+// перерисовывается раз в 600 мс, чаще опрашивать смысла нет.
+constexpr uint32_t RSSI_POLL_MS = 1000;
 constexpr size_t RX_RING_SIZE = 512;  // кольцо ответов адаптера
-constexpr size_t MAX_FOUND = 8;       // строк в списке найденных устройств
+constexpr size_t MAX_FOUND = 6;       // слотов списка: по одному на видимую строку
 
 enum InitState { INIT_IDLE, INIT_SEND, INIT_WAIT, INIT_DONE, INIT_FAIL };
 enum CmdState { CMD_IDLE, CMD_WAIT };
@@ -148,6 +172,16 @@ void obdOnLinkReset(bool diag);
 void obdOnLinkLost();
 void obdPoll();
 void obdPollStatReport();
+
+// --- Транспорт (elm_ble.cpp) ---
+// Уровень сигнала активного линка запрашивается у контроллера только пока открыт
+// экран ELM Monitor: HCI-команда уходит в контроллер, и на такте опроса OBD она
+// лишняя. Без этого запроса при подключении по сохранённому MAC (advertisement
+// не принимался) экран показывает «RSSI --». Флаг ставит UI-задача
+// (drawScreenFrame/switchScreen), читает elmTask — как diagMode.
+extern volatile bool rssiWatch;
+void setRssiWatch(bool enabled);
+void refreshLinkRssi();
 
 // --- Точки входа автомата (elm327.cpp), вызываются публичными обёртками ---
 void initDriver();

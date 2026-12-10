@@ -258,7 +258,6 @@ inline void unlockDs() {
 
 AncsScanEntry found[ANCS_MAX_FOUND];
 size_t foundCount = 0;
-size_t ancsFound = 0;
 AncsPhoneInfo linked = {};
 bool linkedValid = false;
 // Кольцо записей шторки: запись живёт до вытеснения новой. Активные и
@@ -805,8 +804,9 @@ bool advertisesAncs(const NimBLEAdvertisedDevice* d) {
 void recordFound(const NimBLEAdvertisedDevice* d, bool ancs) {
   const String addr = String(d->getAddress().toString().c_str());
   if (!addr.length()) return;
+  // Имя приходит отдельным пакетом scan response. Пустой advertisement не должен
+  // стирать уже известное имя — иначе строка мигает между именем и `<unknown>`.
   std::string name = d->haveName() ? d->getName() : "";
-  if (name.empty()) name = "<unknown>";
 
   lockState();
   int idx = -1;
@@ -826,12 +826,14 @@ void recordFound(const NimBLEAdvertisedDevice* d, bool ancs) {
       }
       idx = weakest;
     }
+    copyText(found[idx].name, sizeof(found[idx].name),
+             name.empty() ? "<unknown>" : name.c_str());
+  } else if (!name.empty()) {
+    copyText(found[idx].name, sizeof(found[idx].name), name.c_str());
   }
   copyText(found[idx].address, sizeof(found[idx].address), addr.c_str());
-  copyText(found[idx].name, sizeof(found[idx].name), name.c_str());
   found[idx].rssi = d->getRSSI();
   found[idx].ancs = ancs;
-  if (ancs) ancsFound++;
 
   while (idx > 0 && found[idx].rssi > found[idx - 1].rssi) {
     const AncsScanEntry tmp = found[idx - 1];
@@ -1070,7 +1072,6 @@ void resetCaptures() {
   noteActive = 0;
   notesVersion++;
   foundCount = 0;
-  ancsFound = 0;
   unlockState();
   for (size_t i = 0; i < ANCS_MAX_PENDING; i++) resetPending(pend[i]);
   // Счётчики тоже с нуля: строка ANCSSTAT должна описывать текущий заход, а не
@@ -1246,13 +1247,16 @@ void startScan(const char* why) {
   scan->stop();
   // Объект сканирования на устройстве один. Хост обязан вернуть свои колбэки
   // при radioRelease() (см. AncsHost); здесь забираем объект себе.
-  scan->setScanCallbacks(&ancsScanCB, false);
+  scan->setScanCallbacks(&ancsScanCB, true);  // true = дубликаты нужны (фильтр выключен)
   scan->setActiveScan(true);
+  // Имя в рекламе почти всегда приходит отдельным пакетом scan response, поэтому
+  // окно равно интервалу, а ответ ждём меньше длительности скана. Те же параметры
+  // ставит useOwnScan() в src/elm_ble.cpp — объект сканирования один на устройство.
   scan->setInterval(45);
-  scan->setWindow(15);
+  scan->setWindow(45);
+  scan->setScanResponseTimeout(1500);
   lockState();
   foundCount = 0;
-  ancsFound = 0;
   unlockState();
   if (!scan->start(ANCS_SCAN_MS, false)) {
     alog("ANCS scan busy (%s)", why);
@@ -2089,7 +2093,6 @@ void ancs_loop_once() {
       // режиме показывает старый список, будто скан ещё жив.
       lockState();
       foundCount = 0;
-      ancsFound = 0;
       unlockState();
       host->radioRelease();
       setStatus(AncsStatus::Off);

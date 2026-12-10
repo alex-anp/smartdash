@@ -571,24 +571,30 @@ struct UiRect {
   }
 };
 
-// Кнопка Scan/To ELM на экране ELM Monitor.
-constexpr UiRect ELM_SCAN_BTN = {130, 94, 100, 28};
+// Кнопка Scan/To ELM на экране ELM Monitor: под списком найденных устройств.
+constexpr UiRect ELM_SCAN_BTN = {130, 294, 100, 28};
 // Кнопка Connect/Disconnect в окне Phone Monitor (шире, на той же строке).
 constexpr UiRect PHONE_BTN = {90, 94, 180, 28};
 // Кнопка WEB на экране About: центр между строкой статуса (y=264) и подсказкой
 // про свайп (y=340).
 constexpr UiRect WEB_BTN = {85, 278, 190, 48};
 
-// Список найденных адаптеров на ELM Monitor: до пяти строк по 28 px с шагом 30
-// (промежуток в 2 px не попадает в тап).
+// Список найденных адаптеров на ELM Monitor: одна колонка на всю ширину.
+//
+// Узкая ячейка дробит имена: на 280 px помещается полное имя и RSSI с единицами,
+// а при двух колонках имя обрезается уже на середине. Фильтр Apple-пакетов и
+// приоритет `compatible` держат в списке единицы, поэтому вторая колонка не нужна.
 constexpr int ELM_LIST_X = 40;
-constexpr int ELM_LIST_Y = 134;
+constexpr int ELM_LIST_Y = 92;
 constexpr int ELM_LIST_W = 280;
 constexpr int ELM_LIST_ROW_H = 28;
 constexpr int ELM_LIST_PITCH = 30;
-constexpr int ELM_LIST_ROWS = 5;
+constexpr int ELM_LIST_ROWS = 6;
+constexpr int ELM_LIST_COUNT = ELM_LIST_ROWS;  // всего ячеек = слотов хранения
+// Держать в согласии с MAX_FOUND (include/elm_internal.h): хранилище обязано
+// вмещать все видимые строки, иначе часть найденного молча не доедет до экрана.
 
-// Строка списка под точкой или -1, если точка вне списка/в промежутке.
+// Индекс записи под точкой или -1, если точка вне списка/в промежутке.
 int elm_list_row_at(int32_t x, int32_t y) {
   if (x < ELM_LIST_X || x > ELM_LIST_X + ELM_LIST_W) return -1;
   if (y < ELM_LIST_Y) return -1;
@@ -1209,13 +1215,14 @@ void draw_static() {
 
 // Человекочитаемая строка статуса для ELM Monitor. Если задан конкретный адрес,
 // он добавлен в текст — так проще понять, какое подключение не удалось.
+// Слово ELM в строках не повторяется: заголовок экрана уже называется ELM.
 String elm_status_text(ElmStatus s) {
   switch (s) {
     case ElmStatus::Idle:         return "Idle";
-    case ElmStatus::Scanning:     return "Scanning ELM devices";
+    case ElmStatus::Scanning:     return "Scanning devices";
     case ElmStatus::Connecting:   return connectTarget.length() ? ("Connecting " + connectTarget) : String("Connecting...");
-    case ElmStatus::Initializing: return "Initializing ELM...";
-    case ElmStatus::Connected:    return connectTarget.length() ? ("Connected: " + connectTarget) : String("Connected to ELM");
+    case ElmStatus::Initializing: return "Initializing...";
+    case ElmStatus::Connected:    return connectTarget.length() ? ("Connected: " + connectTarget) : String("Connected");
   }
   return "";
 }
@@ -1227,20 +1234,20 @@ void draw_connected_info(lgfx::LGFX_Device& d, const ElmConnectedInfo& info) {
   d.setTextDatum(middle_center);
 
   d.setTextColor(0x8410, TFT_BLACK);
-  d.drawString("NAME", SCREEN_CENTER_X, 148, 1);
+  d.drawString("NAME", SCREEN_CENTER_X, 104, 1);
   d.setTextColor(TFT_WHITE, TFT_BLACK);
   snprintf(buf, sizeof(buf), "%.22s", info.name);
-  d.drawString(buf, SCREEN_CENTER_X, 166, 2);
+  d.drawString(buf, SCREEN_CENTER_X, 122, 2);
 
   d.setTextColor(0x8410, TFT_BLACK);
-  d.drawString("ADDRESS", SCREEN_CENTER_X, 188, 1);
+  d.drawString("ADDRESS", SCREEN_CENTER_X, 144, 1);
   d.setTextColor(TFT_WHITE, TFT_BLACK);
-  d.drawString(info.address, SCREEN_CENTER_X, 206, 2);
+  d.drawString(info.address, SCREEN_CENTER_X, 162, 2);
 
   d.setTextColor(0x8410, TFT_BLACK);
-  d.drawString("PROTOCOL", SCREEN_CENTER_X, 226, 1);
+  d.drawString("PROTOCOL", SCREEN_CENTER_X, 184, 1);
   d.setTextColor(TFT_GREEN, TFT_BLACK);
-  d.drawString(info.proto, SCREEN_CENTER_X, 244, 2);
+  d.drawString(info.proto, SCREEN_CENTER_X, 202, 2);
 
   const char* type = !info.typeKnown ? "?" : (info.addrType == 0 ? "Public" : "Random");
   const uint32_t upS = (millis() - info.sinceMs) / 1000;
@@ -1252,11 +1259,42 @@ void draw_connected_info(lgfx::LGFX_Device& d, const ElmConnectedInfo& info) {
              (unsigned)(upS / 60), (unsigned)(upS % 60));
   }
   d.setTextColor(0xC618, TFT_BLACK);
-  d.drawString(buf, SCREEN_CENTER_X, 266, 1);
+  d.drawString(buf, SCREEN_CENTER_X, 226, 1);
+}
+
+// Обрезать строку по фактической ширине глифов. Font2 пропорциональный, поэтому
+// число символов ничего не говорит о ширине ("WWW" вдвое шире "iii"). Разрез
+// посреди многобайтового UTF-8-символа дал бы мусорные глифы, поэтому отступаем
+// до границы символа.
+void fit_text(lgfx::LGFX_Device& d, const char* src, char* dst, size_t cap,
+              int maxWidth, const lgfx::IFont* font) {
+  if (!cap) return;
+  size_t len = strlen(src);
+  if (len + 1 > cap) len = cap - 1;
+  for (;;) {
+    size_t cut = len;
+    // Не резать многобайтовый UTF-8: отступаем до его начала, иначе в конце
+    // строки окажется половина символа и шрифт нарисует мусор.
+    while (cut > 0 && ((unsigned char)src[cut] & 0xC0) == 0x80) cut--;
+    if (cut == 0) {
+      // Пустую строку не отдаём: ячейка без текста выглядит как сбой отрисовки.
+      // Оставляем первый символ целиком, даже если он шире maxWidth.
+      size_t first = 1;
+      while (first < len && ((unsigned char)src[first] & 0xC0) == 0x80) first++;
+      if (first + 1 > cap) first = cap - 1;
+      memcpy(dst, src, first);
+      dst[first] = '\0';
+      return;
+    }
+    memcpy(dst, src, cut);
+    dst[cut] = '\0';
+    if (d.textWidth(dst, font) <= maxWidth) return;
+    len = cut - 1;
+  }
 }
 
 // Полноэкранный экран подключения. Весь контент держится внутри вписанной окружности.
-// До подключения — статус и до пяти результатов BLE с цветом по уровню RSSI.
+// До подключения — статус и список найденных BLE-устройств с цветом по уровню RSSI.
 // После подключения — данные активного ELM; новый поиск только по тапу Scan.
 void draw_elm_screen() {
   auto& d = g();
@@ -1268,7 +1306,7 @@ void draw_elm_screen() {
   // Круглый экран: у верхнего и нижнего краёв доступная ширина меньше.
   // Держим всё внутри вписанной окружности (радиус ~175 от центра 180,180).
   d.setTextColor(TFT_WHITE, TFT_BLACK);
-  d.drawString("ELM", SCREEN_CENTER_X, 38, 4);
+  d.drawString("ELM", SCREEN_CENTER_X, 34, 2);
 
   ElmConnectedInfo info;
   const bool linked = elm_get_connected(info);
@@ -1277,21 +1315,22 @@ void draw_elm_screen() {
   const bool phoneHolds = elm_is_paused();
   uint16_t statusColor = linked ? TFT_GREEN :
                          (st == ElmStatus::Idle) ? 0x8410 : TFT_ORANGE;
+  // Заголовок экрана уже называется ELM, поэтому в строке статуса слово не
+  // повторяется.
+  const String statusText = linked ? String("CONNECTED")
+                                   : (phoneHolds ? String("PHONE HOLDS RADIO") : elm_status_text(st));
   d.setTextColor(phoneHolds ? TFT_ORANGE : statusColor, TFT_BLACK);
-  d.drawString(linked ? "ELM CONNECTED"
-                      : (phoneHolds ? "PHONE HOLDS RADIO" : elm_status_text(st)),
-               SCREEN_CENTER_X, 74, 2);
+  d.drawString(statusText, SCREEN_CENTER_X, 62, 2);
   if (!linked && !phoneHolds && (st == ElmStatus::Scanning || st == ElmStatus::Connecting || st == ElmStatus::Initializing))
   {
-    draw_status_dots(d, 300, 74, statusColor, 0x4208, dot_phase);
+    // Точки ставим сразу за текстом по его измеренной ширине: у края круга они
+    // читались как отдельный индикатор, не связанный со строкой статуса. Первая
+    // точка рисуется на 14 px левее центра группы, этот сдвиг учтён в отступе.
+    const int textRight = SCREEN_CENTER_X + d.textWidth(statusText, &fonts::Font2) / 2;
+    draw_status_dots(d, textRight + 34, 62, statusColor, 0x4208, dot_phase);
   }
 
-  d.drawRoundRect(ELM_SCAN_BTN.x, ELM_SCAN_BTN.y, ELM_SCAN_BTN.w, ELM_SCAN_BTN.h, 6, 0x4208);
-  d.setTextColor(0xC618, TFT_BLACK);
-  d.drawString(phoneHolds ? "To ELM" : "Scan", SCREEN_CENTER_X,
-               ELM_SCAN_BTN.y + ELM_SCAN_BTN.h / 2, 2);
-
-  d.drawFastHLine(40, 128, 280, 0x2104);
+  d.drawFastHLine(40, 84, 280, 0x2104);
 
   if (linked) {
     draw_connected_info(d, info);
@@ -1299,20 +1338,20 @@ void draw_elm_screen() {
   else if (phoneHolds)
   {
     d.setTextColor(0xC618, TFT_BLACK);
-    d.drawString("ANCS owns the radio", SCREEN_CENTER_X, 168, 2);
-    d.drawString("OBD polling is stopped while", SCREEN_CENTER_X, 196, 1);
-    d.drawString("the phone holds the radio", SCREEN_CENTER_X, 214, 1);
+    d.drawString("ANCS owns the radio", SCREEN_CENTER_X, 150, 2);
+    d.drawString("OBD polling is stopped while", SCREEN_CENTER_X, 182, 1);
+    d.drawString("the phone holds the radio", SCREEN_CENTER_X, 200, 1);
     d.setTextColor(0x8410, TFT_BLACK);
-    d.drawString("Tap To ELM to switch back", SCREEN_CENTER_X, 250, 1);
+    d.drawString("Tap To ELM to switch back", SCREEN_CENTER_X, 232, 1);
   }
   else
   {
-    ElmScanEntry entries[5];
-    size_t n = elm_get_found(entries, 5);
+    ElmScanEntry entries[ELM_LIST_COUNT];
+    size_t n = elm_get_found(entries, ELM_LIST_COUNT);
     if (n == 0) {
       d.setTextColor(0x8410, TFT_BLACK);
-      d.drawString("No BLE devices yet", SCREEN_CENTER_X, 190, 2);
-      d.drawString("Keep ELM nearby", SCREEN_CENTER_X, 214, 2);
+      d.drawString("No BLE devices yet", SCREEN_CENTER_X, 164, 2);
+      d.drawString("Keep ELM nearby", SCREEN_CENTER_X, 192, 2);
     } else {
       for (size_t i = 0; i < n; i++) {
         const ElmScanEntry& e = entries[i];
@@ -1320,31 +1359,39 @@ void draw_elm_screen() {
         uint16_t bg = e.compatible ? 0x0420 : 0x1082;
         d.fillRoundRect(ELM_LIST_X, y0, ELM_LIST_W, ELM_LIST_ROW_H, 5, bg);
 
-        char name[24];
-        snprintf(name, sizeof(name), "%.18s", e.name);
+        // Имя на всю ширину строки; обрезка по измеренной ширине Font2, потому
+        // что шрифт пропорциональный и число символов ничего не говорит о том,
+        // влезет строка или нет. Место под RSSI с единицами оставляем заранее.
+        char name[40];
+        fit_text(d, e.name, name, sizeof(name), ELM_LIST_W - 100, &fonts::Font2);
         d.setTextDatum(middle_left);
         d.setTextColor(TFT_WHITE, bg);
-        d.drawString(name, 50, y0 + 9, 2);
+        d.drawString(name, ELM_LIST_X + 10, y0 + 9, 2);
 
         // Короткий MAC (последние 8 символов) меньшим шрифтом на второй строке.
         const char* shortAddr = e.address;
         size_t len = strlen(shortAddr);
         if (len > 8) shortAddr += len - 8;
         d.setTextColor(0x8410, bg);
-        d.drawString(shortAddr, 50, y0 + 21, 1);
+        d.drawString(shortAddr, ELM_LIST_X + 10, y0 + 21, 1);
 
         char rssi[12];
         snprintf(rssi, sizeof(rssi), "%d dBm", e.rssi);
         d.setTextDatum(middle_right);
         d.setTextColor(e.rssi > -70 ? TFT_GREEN : TFT_ORANGE, bg);
-        d.drawString(rssi, 310, y0 + 14, 2);
+        d.drawString(rssi, ELM_LIST_X + ELM_LIST_W - 10, y0 + 14, 2);
       }
     }
   }
 
-  d.drawFastHLine(40, 288, 280, 0x2104);
-
+  // Кнопка внизу, под списком: сверху она отнимала место у строк, а сам список
+  // и есть главное на этом экране.
   d.setTextDatum(middle_center);
+  d.drawRoundRect(ELM_SCAN_BTN.x, ELM_SCAN_BTN.y, ELM_SCAN_BTN.w, ELM_SCAN_BTN.h, 6, 0x4208);
+  d.setTextColor(0xC618, TFT_BLACK);
+  d.drawString(phoneHolds ? "To ELM" : "Scan", SCREEN_CENTER_X,
+               ELM_SCAN_BTN.y + ELM_SCAN_BTN.h / 2, 2);
+
   flush();
 }
 
@@ -3293,8 +3340,8 @@ void handle_tap(int32_t x, int32_t y) {
   if (elm_is_connected()) return;
   const int row = elm_list_row_at(x, y);
   if (row >= 0) {
-    ElmScanEntry entries[ELM_LIST_ROWS];
-    size_t n = elm_get_found(entries, ELM_LIST_ROWS);
+    ElmScanEntry entries[ELM_LIST_COUNT];
+    size_t n = elm_get_found(entries, ELM_LIST_COUNT);
     if (row < (int)n) {
       connectTarget = entries[row].address;
       elm_connect(connectTarget);
@@ -3678,6 +3725,9 @@ void drawScreenFrame(Screen s) {
     connectTarget = "";
     elm_screen_dirty = false;
     last_elm_draw = millis();
+    // RSSI живого линка опрашиваем только пока экран открыт: HCI-команда встаёт
+    // в очередь рядом с запросами OBD и на главном экране лишняя.
+    elm_set_rssi_watch(true);
     // Поиск/подключение живут в elmTask и продолжаются при любой навигации:
     // открытие или закрытие экрана не должно сбрасывать состояние сканера.
     draw_elm_screen();
@@ -3762,6 +3812,11 @@ void applyScreenState(Screen next, bool resetCaches) {
     // DTC опрашиваем только пока экран открыт; уходя, сбрасываем старый список.
     elm_set_diag_mode(false);
     diagScreenDirty = true;
+  }
+  if (prev == Screen::ElmConnect) {
+    // Уровень сигнала нужен только на этом экране: снимаем флаг, чтобы HCI не
+    // опрашивал RSSI во время обычного опроса OBD на главном экране.
+    elm_set_rssi_watch(false);
   }
 
   if (!resetCaches) return;
