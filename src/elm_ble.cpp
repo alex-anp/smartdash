@@ -407,8 +407,9 @@ class ScanCB : public NimBLEScanCallbacks {
     if (!match && !wanted[0] && compatible) match = true;
     if (match) {
       SD_LOG("[ELM] match %s %s\n", addr.c_str(), name.c_str());
-      // Строку MATCH пишет connectToAdv(): storage_log() берёт мьютекс и пишет
-      // на карту, а этот колбэк выполняется в задаче NimBLE-хоста.
+      // Строку MATCH пишет connectToAdv() в elmTask: storage_log() из этого
+      // колбэка (задача NimBLE-хоста) кладёт строку в очередь без ожидания
+      // карты и мьютекса, но разбор advertisement всё равно принадлежит elmTask.
       NimBLEDevice::getScan()->stop();
       portENTER_CRITICAL(&pendingAdvMux);
       pendingAdv.valid = true;

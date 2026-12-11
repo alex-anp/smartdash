@@ -50,6 +50,13 @@ void report() {
               avgUs(snap[PERF_SERIAL]), snap[PERF_SERIAL].maxUs,
               avgUs(snap[PERF_LOG]), snap[PERF_LOG].maxUs,
               avgUs(snap[PERF_PERIOD]), snap[PERF_PERIOD].maxUs);
+  // Запись строк теперь в отдельной задаче: `log` выше — только стоимость
+  // постановки в очередь, а реальное время на карте видно в `logwr`.
+  // `drop` — строки, отброшенные при переполнении очереди: ненулевое значение
+  // значит, что карта (или сбойная запись) не успевает, а не что журнал «молчит».
+  storage_log("PERF logwr n=%u avg=%u max=%u us | drop=%lu",
+              snap[PERF_LOGW].count, avgUs(snap[PERF_LOGW]), snap[PERF_LOGW].maxUs,
+              (unsigned long)storage_log_dropped());
   // Внутренняя DRAM: свободно сейчас и минимум с загрузки. Минимум показывает
   // настоящий пик (AP + HTTP + BLE), который по статике из отчёта сборки не
   // виден. PSRAM печатается отдельной строкой: спрайт и кольца ANCS живут там.

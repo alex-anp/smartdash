@@ -12,28 +12,27 @@
  * ловит сама запись (неудачный println), а перемонтирование делает
  * storage_loop() в UI-задаче. Доступ из BLE-задачи и Serial/HTTP защищён
  * мьютексом.
+ *
+ * Журналы пишутся асинхронно: задачи-источники кладут готовую строку в
+ * FreeRTOS-очередь, а файл на карте трогает единственная loggerTask. Так
+ * задача не ждёт ни мьютекса канала, ни FatFs на сбойной карте.
  */
 #include "storage.h"
-#include "ancs.h"
 #include "config.h"
-#include "elm327.h"
-#include "fuel_model.h"
-#include "screenshot.h"
-#include "settings.h"
-#include "sim.h"
-#include "trip.h"
-#include "ui.h"
+#include "perf.h"
 
 #include <FS.h>
 #include <SD_MMC.h>
+#include <esp_heap_caps.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
 #include <freertos/semphr.h>
+#include <freertos/task.h>
 #include <algorithm>
-#include <ctype.h>
 #include <errno.h>
-#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <vector>
 
@@ -47,7 +46,8 @@ static volatile bool sdReady = false;
 static volatile bool sdMounted = false;
 // Запись не удалась: карту вынули или она сбойная. Снимать mount/close()
 // имеет право только UI-задача (storage_loop), потому что файлы на карте
-// держат три задачи; писатель лишь закрывает свой дескриптор и ставит флаг.
+// держат loggerTask и UI-задача (CSV заезда); писатель лишь закрывает свой
+// дескриптор и ставит флаг.
 static volatile bool sdLost = false;
 // Запись журналов разрешена. Флаги приходят из настроек (мастер + подканалы) и
 // читаются писателями из разных задач, поэтому они volatile, а файл при
@@ -63,7 +63,8 @@ static uint32_t sdRetryGapMs = SD_RETRY_MIN_MS;
 // Неудачная запись: карта заполнена или её вынули. Пара сбоев подряд — ещё не
 // повод снимать mount (FAT мог не найти места под кластер), а третья уже
 // означает, что карты нет. Успешная запись сбрасывает счётчик. Счётчик общий
-// для трёх писателей (elmTask, ancsTask, UI), поэтому меняется под спинлоком.
+// для loggerTask (журналы) и UI-задачи (CSV заезда), поэтому меняется под
+// спинлоком. Тот же спинлок защищает logDropped: её трогают все задачи-источники.
 static uint8_t sdWriteFails = 0;
 static portMUX_TYPE sdFailMux = portMUX_INITIALIZER_UNLOCKED;
 // Карта заполнена: это не пропажа карты, и снимать mount нельзя — иначе прибор
@@ -132,6 +133,7 @@ static void noteWrite(bool ok, int err = 0) {
 // open не повторяем на каждой строке: open на FAT стоит миллисекунды.
 struct LogChannel {
   SemaphoreHandle_t mutex = nullptr;
+  QueueHandle_t queue = nullptr;      // очередь строк к loggerTask
   File file;
   bool open = false;
   size_t bytes = 0;
@@ -148,9 +150,9 @@ struct LogChannel {
 //
 // Порог ротации nav-журнала меньше, чем у elm: уведомления идут пачками, а
 // выгрузка «всего файла» в браузер должна оставаться быстрой.
-static LogChannel elmLog{nullptr, File(), false, 0, 0, false,
+static LogChannel elmLog{nullptr, nullptr, File(), false, 0, 0, false,
                          "/elm.log", "/elm.prev.log", 1024 * 1024, &logElmOn};
-static LogChannel navLog{nullptr, File(), false, 0, 0, false,
+static LogChannel navLog{nullptr, nullptr, File(), false, 0, 0, false,
                          "/nav.log", "/nav.prev.log", 512 * 1024, &logNavOn};
 
 static const char* NS = "smartdash";
@@ -226,6 +228,216 @@ static void rotateLogIfNeeded(LogChannel& ch) {
   SD_MMC.remove(ch.prevPath);
   SD_MMC.rename(ch.path, ch.prevPath);
   ensureLogOpen(ch);
+}
+
+// --- Асинхронная запись журналов --------------------------------------------
+//
+// Задача-источник (elmTask, ancsTask, UI, веб, колбэки NimBLE) только
+// форматирует строку и кладёт её в очередь; файл на карте трогает одна
+// loggerTask. Раньше строка писалась прямо в источнике: мьютекс канала ждался
+// до portMAX_DELAY, а сбойная карта держала fwrite до таймаута FatFs (10 с) —
+// и вместе с писателем замирала UI-задача с тач-панелью. Теперь эти задержки
+// ни одна задача-источник не наследует.
+//
+// Очередь ограничена и не блокирует никогда: при переполнении строка
+// отбрасывается, счётчик потерь уходит в строку PERF. Время строки (tS.mmm)
+// снимается в момент постановки в очередь, а не при записи: иначе отложенная
+// запись соврала бы о времени события.
+//
+// Две очереди, а не одна: пачка длинных NAVD-строк (ANCS) не должна задерживать
+// протокольные строки /elm.log, и наоборот.
+static const uint8_t LOG_QUEUE_ELM_DEPTH = 32;
+static const uint8_t LOG_QUEUE_NAV_DEPTH = 24;
+// Пока задача спит, новая строка ждёт не дольше этого. Для журнала это
+// незаметно, а просыпаться 50 раз в секунду на пустой очереди почти бесплатно.
+static const uint32_t LOG_TASK_TICK_MS = 20;
+// Буфер полной строки: префикс "bN tS.mmm " (~20 байт) плюс текст и CRLF.
+static const size_t LOG_FULL_ELM = 224;
+static const size_t LOG_FULL_NAV = 560;
+
+struct LogMsgElm {
+  uint32_t tMs;
+  char text[168];
+};
+struct LogMsgNav {
+  uint32_t tMs;
+  char text[512];
+};
+
+// Счётчик отброшенных строк (переполнение очереди). Читается из perf.cpp.
+static volatile uint32_t logDropped = 0;
+// loggerTask извлёк сообщение, но ещё не дописал его: очередь уже пуста, а
+// файл — нет. Без флага выгрузка может прочитать журнал между dequeue и
+// записью и потерять последнюю строку.
+static volatile bool logWriterBusy = false;
+
+// Очереди и их хранилище. Память очереди — только внутренняя DRAM и никогда
+// PSRAM: во время записи во флеш (NVS, OTA) кэш отключается, и обращение к
+// PSRAM из другой задачи в этот момент роняет прибор. 17 КБ внутренней DRAM
+// при свободных сотнях килобайт на это не влияет.
+static StaticQueue_t elmQueueCtrl;
+static StaticQueue_t navQueueCtrl;
+static void* elmQueueStore = nullptr;
+static void* navQueueStore = nullptr;
+static QueueHandle_t elmQueue = nullptr;
+static QueueHandle_t navQueue = nullptr;
+
+static void* logAlloc(size_t n) {
+  return heap_caps_malloc(n, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+}
+
+// Переносы строк и табы в журнале заменяются на '|': одна строка файла — одно
+// событие, иначе выгрузку в веб и разбор сценариями рвёт на куски.
+static void sanitizeLogText(char* text, size_t cap) {
+  for (size_t n = 0; n + 1 < cap && text[n]; ++n) {
+    if (text[n] == '\r' || text[n] == '\n' || text[n] == '\t') text[n] = '|';
+  }
+}
+
+// Строка уже отформатирована вызывающей задачей — здесь только файл.
+static void writeLogLine(LogChannel& ch, const char* text, uint32_t tMs,
+                         char* full, size_t fullCap) {
+  if (!ch.mutex || !sdReady || sdLost || !*ch.enabled) return;
+  xSemaphoreTake(ch.mutex, portMAX_DELAY);
+  ensureLogOpen(ch);
+  // Ротацию пробуем даже на заполненной карте: rename/remove места не требуют,
+  // а освободившийся prev-файл даёт писать дальше.
+  rotateLogIfNeeded(ch);
+  if (ch.open && !sdWriteBlocked()) {
+    const int n = snprintf(full, fullCap, "b%lu t%lu.%03lu %s", (unsigned long)bootCount,
+                           (unsigned long)(tMs / 1000), (unsigned long)(tMs % 1000), text);
+    // Неудачная запись = карта заполнена или её вынули. Файл закрываем сами,
+    // а разбирается с потерей карты storage_loop() в UI-задаче: здесь нельзя
+    // снимать mount, пока другие задачи держат свои файлы на той же карте.
+    // println() возвращает число записанных байт, поэтому ловим и обрезанную
+    // запись: диск заполнен или карта пропала посреди строки.
+    const size_t wrote = ch.file.println(full);
+    // errno читаем только при оборванной записи: при сбое самого snprintf
+    // причина не в карте, и старый errno классифицировал бы её неверно.
+    const int err = (n > 0 && wrote < (size_t)n) ? errno : 0;
+    if (n <= 0 || wrote < (size_t)n) {
+      ch.file.close();
+      ch.open = false;
+      noteWrite(false, err);
+    } else {
+      ch.bytes += wrote;
+      noteWrite(true);
+    }
+  }
+  xSemaphoreGive(ch.mutex);
+}
+
+// Форматирование и постановка в очередь. Обе ветки — в своих структурах,
+// поэтому у /elm.log и /nav.log разный предел длины текста (168 и 512 байт).
+template <typename Msg>
+static void queueLog(LogChannel& ch, QueueHandle_t queue, const char* fmt, va_list ap) {
+  if (!queue || !ch.mutex || !sdReady || sdLost || !*ch.enabled) return;
+  Msg msg;
+  va_list ap2;
+  va_copy(ap2, ap);
+  vsnprintf(msg.text, sizeof(msg.text), fmt, ap2);
+  va_end(ap2);
+  sanitizeLogText(msg.text, sizeof(msg.text));
+  msg.tMs = millis();
+  // Никогда не ждём: журнал не имеет права тормозить опрос OBD или тач.
+  if (xQueueSend(queue, &msg, 0) != pdTRUE) {
+    portENTER_CRITICAL(&sdFailMux);
+    const uint32_t dropped = logDropped;
+    logDropped = dropped + 1;  // ++ у volatile даёт предупреждение -Wvolatile
+    portEXIT_CRITICAL(&sdFailMux);
+  }
+}
+
+// Единственный писатель журналов. Приоритет 0 — ниже elmTask/ancsTask (1):
+// радио и опрос OBD вытесняют запись, а не наоборот. Раньше эту же запись
+// делал сам elmTask, и долгий fwrite замораживал BLE; теперь он лишь
+// задерживает строки в очереди, а при переполнении они отбрасываются (drop).
+static void loggerTask(void*) {
+  LogMsgElm elm;
+  LogMsgNav nav;
+  char full[LOG_FULL_NAV];  // общий: у nav-строки префикс длиннее
+  auto writeElm = [&]() {
+    const uint32_t t = micros();
+    writeLogLine(elmLog, elm.text, elm.tMs, full, LOG_FULL_ELM);
+    perf_add(PERF_LOGW, micros() - t);
+  };
+  auto writeNav = [&]() {
+    const uint32_t t = micros();
+    writeLogLine(navLog, nav.text, nav.tMs, full, LOG_FULL_NAV);
+    perf_add(PERF_LOGW, micros() - t);
+  };
+  for (;;) {
+    // Флаг поднимается ДО извлечения из очереди, и это принципиально: если
+    // ставить его уже после xQueueReceive, между этими двумя шагами остаётся
+    // окно, в котором строка покинула очередь, но ещё не попала в файл. В
+    // этом окне drainLogQueue() увидел бы пустую очередь и опущенный флаг,
+    // решил бы, что писать больше нечего, и выгрузка не досчиталась бы
+    // последней строки — ровно то, от чего флаг и заводился.
+    logWriterBusy = true;
+    bool wrote = false;
+    // Обе очереди дренажим до конца: за время записи одной строки могла
+    // скопиться пачка (опрос OBD пишет сразу несколько строк при ошибке
+    // протокола). Обе создаются вместе, поэтому здесь они не nullptr.
+    while (xQueueReceive(elmQueue, &elm, 0) == pdTRUE) {
+      writeElm();
+      wrote = true;
+    }
+    while (xQueueReceive(navQueue, &nav, 0) == pdTRUE) {
+      writeNav();
+      wrote = true;
+    }
+    logWriterBusy = false;
+    // Работать нечего — спим. Просыпаться на пустой очереди 50 раз в секунду
+    // дешевле, чем держать блокирующий приём: он поднял бы logWriterBusy на
+    // всё время ожидания, и каждая выгрузка ждала бы полный такт впустую.
+    if (!wrote) vTaskDelay(pdMS_TO_TICKS(LOG_TASK_TICK_MS));
+  }
+}
+
+static void initLogQueues() {
+  elmQueueStore = logAlloc(LOG_QUEUE_ELM_DEPTH * sizeof(LogMsgElm));
+  navQueueStore = logAlloc(LOG_QUEUE_NAV_DEPTH * sizeof(LogMsgNav));
+  if (!elmQueueStore || !navQueueStore) {
+    free(elmQueueStore);
+    free(navQueueStore);
+    elmQueueStore = navQueueStore = nullptr;
+    return;  // без очередей журнал просто молчит, а прибор работает как обычно
+  }
+  elmQueue = xQueueCreateStatic(LOG_QUEUE_ELM_DEPTH, sizeof(LogMsgElm),
+                                (uint8_t*)elmQueueStore, &elmQueueCtrl);
+  navQueue = xQueueCreateStatic(LOG_QUEUE_NAV_DEPTH, sizeof(LogMsgNav),
+                                (uint8_t*)navQueueStore, &navQueueCtrl);
+  // Стек 6144: не только snprintf префикса, но и FatFs-запись (f_write →
+  // SDMMC-драйвер). Раньше эту же цепочку тянула elmTask с теми же 6144.
+  // Приоритет 0: запись журнала — самая низкая работа в системе, она уступает
+  // и elmTask/ancsTask, и UI-задаче. Очередь при переполнении теряет строки,
+  // но опрос OBD и тач не ждут диск.
+  if (!elmQueue || !navQueue ||
+      xTaskCreatePinnedToCore(loggerTask, "logger", 6144, nullptr, 0, nullptr, 0) != pdPASS) {
+    // Очередь без читателя — это утечка строк и 100 мс ожидания в каждой
+    // выгрузке. Лучше молчать совсем: канал остаётся выключенным.
+    elmQueue = navQueue = nullptr;
+    elmLog.queue = navLog.queue = nullptr;
+    free(elmQueueStore);
+    free(navQueueStore);
+    elmQueueStore = navQueueStore = nullptr;
+    return;
+  }
+  elmLog.queue = elmQueue;
+  navLog.queue = navQueue;
+}
+
+// Дождаться, пока задача-писатель разберёт очередь, или истечь сроку. Нужно
+// только явным выгрузкам (`log`, веб): без ожидания последние строки ещё лежат
+// в очереди, и «журнал пуст» выглядит как ошибка. Вызывается из UI-задачи,
+// поэтому срок короткий.
+static void drainLogQueue(LogChannel& ch, uint32_t timeoutMs) {
+  if (!ch.queue) return;
+  const uint32_t start = millis();
+  while (uxQueueMessagesWaiting(ch.queue) > 0 || logWriterBusy) {
+    if ((uint32_t)(millis() - start) >= timeoutMs) return;
+    vTaskDelay(1);
+  }
 }
 
 // Имена zero-padded, поэтому лексикографический порядок = порядок заездов.
@@ -421,6 +633,9 @@ void storage_init() {
   if (!elmLog.mutex) elmLog.mutex = xSemaphoreCreateMutex();
   if (!dragMutex) dragMutex = xSemaphoreCreateMutex();
   if (!navLog.mutex) navLog.mutex = xSemaphoreCreateMutex();
+  // Очереди и loggerTask — до первого storage_log(): строка BOOT пишется уже
+  // при монтировании карты. Задаче нужен уже созданный мьютекс канала.
+  initLogQueues();
   bootCount = prefs.getUInt(KEY_LOG_BOOT, 0) + 1;
   prefs.putUInt(KEY_LOG_BOOT, bootCount);
 
@@ -550,14 +765,6 @@ void storage_set_log_flags(bool elm, bool nav) {
   // выключен при монтировании), и без отметки непонятно, где началась запись.
   if (elmChanged && elm) storage_log("LOGS elm on");
   if (navChanged && nav) storage_nav_log("LOGS nav on");
-}
-
-// Ответ на `logs`/`log on|off`/`nlog on|off`: одно состояние на всех, чтобы
-// из терминала было видно и мастер, и подканалы.
-static void printLogFlags() {
-  Serial.printf("LOGS master=%s elm=%s nav=%s (drag always on)\r\n",
-                gSettings.logsEnabled ? "on" : "off", gSettings.logElm ? "on" : "off",
-                gSettings.logNav ? "on" : "off");
 }
 
 // Короткая подпись состояния карты для экрана About и веба: «32 GB» или
@@ -699,56 +906,9 @@ void storage_save_drag_best(uint16_t target, const String& line) {
   prefs.putString(key, line);
 }
 
-// Одна строка журнала: текст форматируется в буфер канала, переносы строк
-// заменяются на '|', затем строка пишется с префиксом "bN tS.mmm". Буферы
-// приходят от вызывающего: у /nav.log строка заметно длиннее, чем у /elm.log.
-static void writeLogLine(LogChannel& ch, const char* fmt, va_list ap,
-                         char* line, size_t lineCap, char* full, size_t fullCap) {
-  if (!ch.mutex || !sdReady || sdLost || !*ch.enabled) return;
-  va_list ap2;
-  va_copy(ap2, ap);
-  vsnprintf(line, lineCap, fmt, ap2);
-  va_end(ap2);
-  for (size_t i = 0; i < lineCap; i++) {
-    if (line[i] == '\r' || line[i] == '\n' || line[i] == '\t') line[i] = '|';
-    if (line[i] == '\0') break;
-  }
-
-  xSemaphoreTake(ch.mutex, portMAX_DELAY);
-  ensureLogOpen(ch);
-  // Ротацию пробуем даже на заполненной карте: rename/remove места не требуют,
-  // а освободившийся prev-файл даёт писать дальше.
-  rotateLogIfNeeded(ch);
-  if (ch.open && !sdWriteBlocked()) {
-    const uint32_t t = millis();
-    const int n = snprintf(full, fullCap, "b%lu t%lu.%03lu %s", (unsigned long)bootCount,
-                           (unsigned long)(t / 1000), (unsigned long)(t % 1000), line);
-    // Неудачная запись = карта заполнена или её вынули. Файл закрываем сами,
-    // а разбирается с потерей карты storage_loop() в UI-задаче: здесь нельзя
-    // снимать mount, пока другие задачи держат свои файлы на той же карте.
-    // println() возвращает число записанных байт, поэтому ловим и обрезанную
-    // запись: диск заполнен или карта пропала посреди строки.
-    const size_t wrote = ch.file.println(full);
-    // errno читаем только при оборванной записи: при сбое самого snprintf
-    // причина не в карте, и старый errno классифицировал бы её неверно.
-    const int err = (n > 0 && wrote < (size_t)n) ? errno : 0;
-    if (n <= 0 || wrote < (size_t)n) {
-      ch.file.close();
-      ch.open = false;
-      noteWrite(false, err);
-    } else {
-      ch.bytes += wrote;
-      noteWrite(true);
-    }
-  }
-  xSemaphoreGive(ch.mutex);
-}
-
 void storage_log_v(const char* fmt, va_list ap) {
-  // 192 байта с учётом префикса "bN tS.mmm ".
-  char line[168];
-  char full[224];
-  writeLogLine(elmLog, fmt, ap, line, sizeof(line), full, sizeof(full));
+  // 168 байт текста: столько же, сколько раньше писалось в /elm.log.
+  queueLog<LogMsgElm>(elmLog, elmQueue, fmt, ap);
 }
 
 void storage_log(const char* fmt, ...) {
@@ -757,6 +917,10 @@ void storage_log(const char* fmt, ...) {
   storage_log_v(fmt, ap);
   va_end(ap);
 }
+
+// Счётчик строк, отброшенных из-за переполнения очереди. Без него «журнал
+// молчит» не отличить от «строки не дошли»: PERF пишет это число.
+uint32_t storage_log_dropped() { return logDropped; }
 
 static size_t fileSize(const char* path) {
   if (!sdReady || !path) return 0;
@@ -771,6 +935,9 @@ static size_t fileSize(const char* path) {
 // Логическая длина журнала: сначала старый файл, затем текущий.
 static size_t logSize(LogChannel& ch) {
   if (!ch.mutex || !sdReady) return 0;
+  // Строки ещё могут лежать в очереди: без ожидания свежий журнал выглядел бы
+  // пустым, а счётчик байт — отставшим. Срок короткий: это UI-задача.
+  drainLogQueue(ch, 100);
   xSemaphoreTake(ch.mutex, portMAX_DELAY);
   // Перепроверяем под мьютексом: detachCard() снимает mount и меняет флаг
   // только с ним же в руках, поэтому здесь значение согласовано с состоянием FS.
@@ -852,6 +1019,8 @@ static void holdLogRotation(LogChannel& ch, bool hold) {
 
 static void clearLog(LogChannel& ch) {
   if (!ch.mutex || !sdReady) return;
+  // Строки, поставленные до очистки, не должны появиться в новом файле.
+  drainLogQueue(ch, 100);
   xSemaphoreTake(ch.mutex, portMAX_DELAY);
   if (!sdReady) {
     xSemaphoreGive(ch.mutex);
@@ -886,10 +1055,7 @@ void storage_clear_nav_log() { clearLog(navLog); }
 void storage_nav_log_v(const char* fmt, va_list ap) {
   // 512 байт, а не 168 как у /elm.log: NAVD-строка несёт до ~250 байт текста
   // уведомления, и меньший буфер рвёт многобайтовый UTF-8 посреди символа.
-  // Стек ancsTask (6144) это держит.
-  char line[512];
-  char full[540];
-  writeLogLine(navLog, fmt, ap, line, sizeof(line), full, sizeof(full));
+  queueLog<LogMsgNav>(navLog, navQueue, fmt, ap);
 }
 
 void storage_nav_log(const char* fmt, ...) {
@@ -1235,7 +1401,8 @@ void storage_dump_nav_log_serial(bool all) {
 
 // Дополнительно для скриптов и скриншотов: `sd` печатает состояние карты и
 // список файлов в корне — так проверяется, что TF-слот реально смонтирован.
-static void dumpSdState() {
+// Живёт здесь, а не в serial_cli: нужны внутренние sdReady/elmLog/dragFile.
+void storage_dump_sd_state() {
   if (!sdReady) {
     Serial.println("SD: not mounted (no card or mount failed)");
     return;
@@ -1282,202 +1449,3 @@ static void dumpSdState() {
   drag.close();
 }
 
-// Печать расхода в строке `trip`: источник (измерение или модель), текущие
-// литры в час и накопленное. Без источника калибровку не с чем сверять —
-// непонятно, «модель занижает» или «модель вообще не работает».
-static void printFuelState() {
-  Serial.printf("FUEL calib=%.3f tier=%s lph=%.2f total=%.1f ml dist=%lu m\n",
-                fuel_model_calib() / 1000.0, trip_fuel_tier_name(),
-                (double)trip_fuel_lph(), (double)(trip_fuel_ml()),
-                (unsigned long)trip_fuel_dist_m());
-  // Запись «на этом адаптере нет 015E/0110»: без неё не понять, почему прибор
-  // сразу идёт на 0104 или, наоборот, каждый раз тратит ~30 с на перебор.
-  const int proto = storage_get_fuel_no_pid_proto();
-  Serial.printf("FUEL no_pid_elm=%s proto=%d\n",
-                storage_get_fuel_no_pid_elm().c_str(), proto);
-}
-
-// Счётчики текущей поездки для сценариев симуляции: скрипт не может открыть
-// экран глазами, а по этим строкам видно, что реально накопилось.
-static void printTripStats() {
-  const TripStats st = trip_stats();
-  // Пробег печатается тем же правилом, что и на экране: до 100 км — три целых
-  // разряда и десятая («000.9» для 996 м), дальше — целые километры («9999»).
-  // Иначе 996 м выглядят в консоли как «1.00 km», а на экране как «000.9 km», и
-  // сверка сценария идёт с расхождением. Десятая — это (м % 1000) / 100, а не
-  // м / 100: второе дало бы десятки километров под видом десятых («009.9»).
-  char dist[16];
-  if (st.distance_m < 100000u) {
-    snprintf(dist, sizeof(dist), "%03u.%u", (unsigned)(st.distance_m / 1000u),
-             (unsigned)((st.distance_m % 1000u) / 100u));
-  } else {
-    snprintf(dist, sizeof(dist), "%u", (unsigned)(st.distance_m / 1000u));
-  }
-  // Средний расход — тоже как на экране: прочерк, пока он неизвестен.
-  char fuel[16];
-  if (st.fuel_dist_m < 100u || !st.hasFuel) {
-    snprintf(fuel, sizeof(fuel), "--");
-  } else {
-    snprintf(fuel, sizeof(fuel), "%u.%u", (unsigned)(st.avg_l100_x10 / 10u),
-             (unsigned)(st.avg_l100_x10 % 10u));
-  }
-  // Температура и напряжение — с теми же прочерками, что на экране: иначе
-  // «нет данных» печаталось бы как `maxcool=-1000 minvolt=0.0`, и по строке
-  // нельзя было бы отличить отсутствие сэмплов от настоящего нуля.
-  char cool[8];
-  if (st.max_coolant <= COOLANT_NO_DATA) {
-    snprintf(cool, sizeof(cool), "--");
-  } else {
-    snprintf(cool, sizeof(cool), "%d", (int)st.max_coolant);
-  }
-  char volt[8];
-  if (st.min_volt_dv == 0) {
-    snprintf(volt, sizeof(volt), "--");
-  } else {
-    snprintf(volt, sizeof(volt), "%u.%u", (unsigned)(st.min_volt_dv / 10u),
-             (unsigned)(st.min_volt_dv % 10u));
-  }
-  Serial.printf("TRIP dist=%s km (%lu m) time=%u:%02u:%02u avg=%u km/h "
-                "maxspd=%u maxrpm=%u maxcool=%s minvolt=%s fuel=%s l/100km\n",
-                dist, (unsigned long)st.distance_m,
-                (unsigned)(st.engine_ms / 3600000u),
-                (unsigned)((st.engine_ms / 60000u) % 60u),
-                (unsigned)((st.engine_ms / 1000u) % 60u),
-                (unsigned)st.avg_speed, (unsigned)st.max_speed,
-                (unsigned)st.max_rpm, cool, volt, fuel);
-}
-
-// Неблокирующий разбор команд из USB Serial: verb [arg].
-void storage_serial_loop() {
-  // 512 байт: команды 'nav note' несут кириллицу в UTF-8 (2 байта на символ),
-  // и 128-байтового буфера не хватало — строка отбрасывалась молча, как
-  // «Unknown command».
-  static char line[512];
-  static size_t len = 0;
-
-  // Пока идёт бинарная выгрузка кадра, пришедшие команды только мешают потоку:
-  // читаем и выбрасываем их, чтобы не испортить сэмплы и контрольную сумму.
-  if (screenshot_busy()) {
-    while (Serial.available() > 0) (void)Serial.read();
-    return;
-  }
-
-  while (Serial.available() > 0) {
-    char c = (char)Serial.read();
-    if (c == '\r' || c == '\n') {
-      if (len == 0) continue;
-      line[len] = '\0';
-      len = 0;
-
-      // Тестовый режим читает тот же поток, поэтому 'sim ...' разбирается
-      // здесь, а не отдельным читателем Serial (иначе строки перехватывались
-      // бы пополам между двумя обработчиками). ANCS-команды 'nav ...' — там же.
-      if (sim_handle_line(line)) continue;
-      if (ancs_handle_line(line)) continue;
-      if (screenshot_handle_line(line)) continue;
-
-      char verb[16] = {0};
-      char arg[8] = {0};
-      size_t vi = 0, ai = 0;
-      bool inArg = false;
-      for (char* p = line; *p; ++p) {
-        if (*p == ' ' || *p == '\t') {
-          if (vi) inArg = true;
-          continue;
-        }
-        if (!inArg) {
-          if (vi + 1 < sizeof(verb)) verb[vi++] = (char)tolower((unsigned char)*p);
-        } else if (ai + 1 < sizeof(arg)) {
-          arg[ai++] = (char)tolower((unsigned char)*p);
-        }
-      }
-
-      if (strcmp(verb, "log") == 0 || strcmp(verb, "l") == 0) {
-        // `log on|off` переключает канал, `log`/`log all` — выгрузка.
-        if (strcmp(arg, "on") == 0 || strcmp(arg, "off") == 0) {
-          settings_set_log_channel(&gSettings.logElm, strcmp(arg, "on") == 0);
-          printLogFlags();
-        } else {
-          storage_dump_log_serial(strcmp(arg, "all") == 0);
-        }
-      } else if (strcmp(verb, "nlog") == 0) {
-        // Отдельный глагол, потому что `nav ...` целиком принадлежит ANCS.
-        if (strcmp(arg, "on") == 0 || strcmp(arg, "off") == 0) {
-          settings_set_log_channel(&gSettings.logNav, strcmp(arg, "on") == 0);
-          printLogFlags();
-        } else {
-          Serial.println("usage: nlog on|off");
-        }
-      } else if (strcmp(verb, "logs") == 0) {
-        if (strcmp(arg, "on") == 0 || strcmp(arg, "off") == 0) {
-          settings_set_logs_enabled(strcmp(arg, "on") == 0);
-          printLogFlags();
-        } else {
-          printLogFlags();
-        }
-      } else if (strcmp(verb, "clear") == 0 || strcmp(verb, "c") == 0) {
-        storage_clear_log();
-        Serial.println("ELM log cleared");
-      } else if (strcmp(verb, "view") == 0) {
-        // Отладочный переход: нужен, чтобы снять новый экран скриншотом без тапов.
-        // Глагол именно `view`: `screen` занят под alias выгрузки кадра в
-        // screenshot_handle_line().
-        if (ui_show_screen(arg)) {
-          Serial.printf("view: %s\r\n", arg);
-        } else {
-          Serial.println("usage: view dash|trip|drag|diag|nav|phone|elm|about");
-        }
-      } else if (strcmp(verb, "trip") == 0) {
-        // Счётчики поездки: `trip` — напечатать, `trip reset` — обнулить.
-        // Нужно для сценариев симуляции: сброс жестом удержания скрипту
-        // недоступен, а распечатка показывает, что реально накопилось в NVS,
-        // без чтения экрана глазами.
-        if (strcmp(arg, "reset") == 0) {
-          trip_reset();
-          Serial.println("trip: reset");
-        } else {
-          printTripStats();
-        }
-      } else if (strcmp(verb, "fuel") == 0) {
-        // Калибровка и диагностика модели расхода (src/fuel_model.cpp).
-        // `fuel k=1.34` — множитель из сверки по баку: залили полный, trip
-        // reset, проехали D км, залили L литров, фактический 100·L/D поделили
-        // на показанный прибором. `fuel` без аргумента печатает состояние.
-        if (arg[0] == 'k' && arg[1] == '=') {
-          // arg собран по одному символу, обрезан до 7 знаков и приведён к
-          // нижнему регистру. Дробную часть из него не восстановить, поэтому
-          // множитель читаем заново из исходной строки после '='.
-          const char* eq = strchr(line, '=');
-          const float k = eq ? (float)atof(eq + 1) : 1.0f;
-          const uint16_t permille = (uint16_t)lroundf(k * 1000.0f);
-          fuel_model_set_calib(permille);
-          Serial.printf("fuel: calib=%.3f\n", fuel_model_calib() / 1000.0f);
-        } else if (strcmp(arg, "reset") == 0) {
-          // Сброс кэша «этот адаптер не отдаёт 015E/0110». Нужен после смены
-          // адаптера или прошивки ЭБУ, чтобы перебор PID прошёл заново.
-          // NVS чистим здесь, а сам автомат опроса возвращаем к началу через
-          // elm_reset_fuel_poll(): без этого fuelPoll остался бы FUEL_OFF до
-          // переподключения, и команда не давала бы того, что обещает.
-          storage_save_fuel_no_pid_elm("");
-          storage_save_fuel_no_pid_proto(0xFF);
-          elm_reset_fuel_poll();
-          Serial.println("fuel: no_pid cache cleared, poll reset");
-        } else {
-          printFuelState();
-        }
-      } else if (strcmp(verb, "sd") == 0) {
-        dumpSdState();
-      } else if (strcmp(verb, "help") == 0 || strcmp(verb, "h") == 0) {
-        Serial.println("Commands: log, log all, log on|off, nlog on|off, logs [on|off], clear, "
-                       "sd - card state, sim (rpm/spd/coolant/volt), sim off, trip [reset], "
-                       "fuel [k=1.34|reset], nav help, view <screen>, scr - screenshot");
-      } else {
-        Serial.println("Unknown command. Type 'help'.");
-      }
-    } else if (len + 1 < sizeof(line)) {
-      line[len++] = c;
-    } else {
-      len = 0;  // слишком длинная строка — сбрасываем
-    }
-  }
-}

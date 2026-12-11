@@ -74,9 +74,14 @@ String storage_get_drag_best(uint16_t target);
 void storage_save_drag_best(uint16_t target, const String& line);
 
 // Одна строка: "b<boot> t<секунды>.<мс> <сообщение>".
+// Вызов только форматирует строку и кладёт её в очередь: файл на карте пишет
+// отдельная loggerTask (core 0, приоритет 0). Никаких ожиданий диска и
+// мьютексов из задачи-источника; при переполнении очереди строка отбрасывается.
 void storage_log(const char* fmt, ...);
 // То же для обёрток с va_list (мост к библиотеке ANCS).
 void storage_log_v(const char* fmt, va_list args);
+// Сколько строк отброшено из-за переполнения очереди (для строки PERF).
+uint32_t storage_log_dropped();
 
 // Включение записи журналов. Выключенный канал не пишет новые строки и сразу
 // закрывает свой файл (данные не теряются — они уже на карте); чтение, очистка
@@ -131,6 +136,8 @@ void storage_drag_clear();
 void storage_dump_log_serial(bool all);
 // То же для журнала навигации: 'nav notelog' / 'nav notelog all'.
 void storage_dump_nav_log_serial(bool all);
-void storage_serial_loop();
+// Состояние карты и листинг файлов — команда `sd`. Живёт здесь, потому что
+// нужны внутренние флаги mount и открытые дескрипторы журналов.
+void storage_dump_sd_state();
 
 #endif

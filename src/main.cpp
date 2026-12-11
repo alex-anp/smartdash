@@ -23,6 +23,7 @@
 #include "ui.h"
 #include "perf.h"
 #include "screenshot.h"
+#include "serial_cli.h"
 #include "settings.h"
 #include "storage.h"
 #include "trip.h"
@@ -82,7 +83,7 @@ void loop() {
   perf_add(PERF_WEB, micros() - t);
 
   t = micros();
-  storage_serial_loop();  // Команды 'log' / 'clear' / 'scr' через USB Serial
+  serial_cli_loop();      // Команды 'log' / 'trip' / 'scr' через USB Serial
   screenshot_loop();      // Порционная передача кадра, если запрошен скриншот
   storage_loop();         // Монтирование/пропажа карты: только UI-задача трогает mount
   perf_add(PERF_SERIAL, micros() - t);
