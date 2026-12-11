@@ -2,7 +2,7 @@
  * Данные ELM327: разбор ответов OBD-II и профили опроса.
  *
  * Модуль ничего не знает про BLE: он получает строку ответа от транспорта
- * (elm_ble.cpp) и складывает разобранные значения в снимок DashData, который
+ * (elm_ble.cpp) и складывает разобранные значения в снимок VehicleSample, который
  * забирает UI. Здесь же живёт автомат опроса — какой PID спросить следующим:
  *
  *   Dash — быстрые PID как можно чаще, температура, напряжение и расход
@@ -21,12 +21,13 @@
 #include <string.h>
 
 #include "storage.h"
+#include "vehicle_state.h"
 
 namespace elm {
 
 // Поля, которые видит автомат и транспорт: снимок для UI и режим multi-PID.
 // Всё остальное состояние опроса ниже и наружу не выходит.
-DashData dash;            // собирается только в elmTask
+VehicleSample dash;       // собирается только в elmTask
 bool useMultiPid = true;  // 010C0D даёт обороты и скорость за один ответ
 // Протокол, на котором идёт текущий опрос (индекс в protoCmds elm327.cpp):
 // 0 = CAN 29/500, 1 = KWP fast, 2 = KWP slow, 3 = авто. Влияет на формат
@@ -131,8 +132,8 @@ bool containsIgnoreCase(const String& haystack, const char* needle) {
 // Таймштамп ставим в BLE-задаче. Для ответа OBD берём середину интервала
 // запрос→ответ: значение EFI относится к моменту обработки команды, а не к моменту,
 // когда парсер дочитал последний байт. Для служебных снимков tx/rx остаются нулями.
-void pushData(const DashData& d, bool fromCmd) {
-  DashData snap = d;
+void pushData(const VehicleSample& d, bool fromCmd) {
+  VehicleSample snap = d;
   const uint32_t now = millis();
   if (fromCmd && cmdSentAt != 0) {
     snap.t_tx_ms = cmdSentAt;
@@ -144,7 +145,7 @@ void pushData(const DashData& d, bool fromCmd) {
     snap.t_rx_ms = 0;
     snap.t_ms = now;
   }
-  ui_set_data(snap);
+  vehicle_publish(snap, SampleSource::Elm);
 }
 
 bool respHasError(const String& s) {
@@ -639,7 +640,6 @@ void handlePoll() {
       storage_log("POLL %s -> %s", cmdPending.c_str(), cmdResp.c_str());
       pollLogBudget--;
     }
-    dash.connected = true;
 
     // DTC — не сэмпл для дашборда: не зовём pushData() и не крутим pollGap,
     // иначе NO DATA разогнал бы адаптивную паузу и испортил бы замер.
@@ -902,7 +902,6 @@ void obdOnProfileChanged() {
 // 010C/010D тоже забывается: её второй половины уже не будет.
 void obdOnLinkReset(bool diag) {
   dash = {};
-  dash.connected = false;
   fastPairHasRpm = false;
   clearDtc();
   requestDtcSoon = diag;
@@ -911,7 +910,6 @@ void obdOnLinkReset(bool diag) {
 
 // Обрыв связи: значения прошлого соединения больше не действительны.
 void obdOnLinkLost() {
-  dash.connected = false;
   pushData(dash);
 }
 

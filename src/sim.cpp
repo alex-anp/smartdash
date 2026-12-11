@@ -2,12 +2,14 @@
  * Тестовый режим: имитация потока снимков OBD через USB Serial.
  *
  * Задача — проверить рендер дашборда на плате без подключённого адаптера.
- * Снимок уходит в UI точно таким же путём, как и данные из BLE-задачи: ui_loop()
- * забирает sim_get_data() вместо ui_get_data(). Поэтому все виджеты, дуга RPM
- * и индикатор "ELM OK" работают с тестовыми значениями так же, как с реальными.
+ * Снимок уходит в UI точно таким же путём, как и данные из BLE-задачи: sim
+ * публикует его в общую почту vehicle_state с источником SampleSource::Sim.
+ * Поэтому все виджеты, дуга RPM и индикатор "ELM OK" работают с тестовыми
+ * значениями так же, как с реальными.
  *
  * NimBLE и elmTask не трогаются: если адаптер подключён, его снимки в тестовом
- * режиме просто игнорируются и не перебивают картинку на экране.
+ * режиме просто игнорируются и не перебивают картинку на экране — фильтр стоит
+ * в vehicle_publish().
  */
 #include "sim.h"
 
@@ -21,8 +23,7 @@
 namespace {
 
 bool active = false;
-DashData simData;   // последние заданные значения
-bool pending = false;
+VehicleSample simData;   // последние заданные значения
 
 // Подменённый ответ Mode 03 для экрана Diag. В симуляции нечем ответить на
 // запрос кодов, поэтому центр берёт этот снимок вместо реального.
@@ -121,7 +122,6 @@ void defaults() {
 // t_ms — середина интервала запрос→ответ.
 void publish() {
   uint32_t t = millis();
-  simData.connected = true;
   simData.t_tx_ms = t;
   simData.t_rx_ms = t + 20;
   simData.t_ms = t + 10;
@@ -131,7 +131,10 @@ void publish() {
   // не отдаёт ни 015E, ни 0110.
   if (simData.hasFuel) simData.fuel_ms = t;
   if (simData.hasLoad) simData.load_ms = t;
-  pending = true;
+  // Сначала объявляем себя главным источником: иначе первый же ответ адаптера
+  // успел бы лечь в почту раньше и тест показывал бы живые данные.
+  vehicle_set_source(SampleSource::Sim);
+  vehicle_publish(simData, SampleSource::Sim);
   Serial.printf("SIM rpm=%d spd=%d coolant=%d volt=%.1f load=%d adv=%.1f air=%d thr=%d rthr=%d fuel=%.1f\n",
                 simData.rpm, simData.speed_kmh, simData.coolant_c, simData.volt,
                 (int)lroundf(simData.engine_load), simData.timing_adv, simData.intake_c,
@@ -283,11 +286,13 @@ bool sim_handle_line(const char* line) {
   }
   if (n == 2 && lowerEq(tok[1], "off")) {
     active = false;
-    pending = false;
     // Без ELM после выключения симуляции новых снимков нет, и UI продолжал бы
-    // показывать последний тестовый кадр. Подсовываем чистый снимок «нет данных».
-    DashData noData;
-    ui_set_data(noData);
+    // показывать последний тестовый кадр. Возвращаем источник адаптеру и
+    // подсовываем чистый снимок «нет данных» с источником None: он принимается
+    // всегда и стирает последний кадр.
+    vehicle_set_source(SampleSource::Elm);
+    VehicleSample noData;
+    vehicle_publish(noData, SampleSource::None);
     Serial.println("SIM off");
     return true;
   }
@@ -430,9 +435,3 @@ bool sim_get_dtc(ElmDtcInfo& out) {
   return true;
 }
 
-bool sim_get_data(DashData& out) {
-  if (!pending) return false;
-  out = simData;
-  pending = false;
-  return true;
-}

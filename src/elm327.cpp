@@ -13,8 +13,8 @@
  *  - Разбор ответов и профили опроса живут в elm_obd.cpp; здесь остаётся
  *    только выбор момента, когда их позвать.
  *
- * Снимок DashData публикует elm_obd.cpp через ui_set_data(): UI сам выполняет
- * отрисовку и никогда не обращается к BLE-объектам напрямую.
+ * Снимок VehicleSample публикует elm_obd.cpp через vehicle_publish(): UI сам
+ * выполняет отрисовку и никогда не обращается к BLE-объектам напрямую.
  */
 #include "elm_internal.h"
 
@@ -287,7 +287,6 @@ void handleInit() {
     portEXIT_CRITICAL(&foundMux);
     if (nameToSave.length() && nameToSave != "<unknown>") storage_save_last_elm_name(nameToSave);
     setStatus(ElmStatus::Connected);
-    dash.connected = true;
     pushData(dash);
     SD_LOG("[ELM] init done, proto %s\n", protoCmds[curProto()]);
     storage_log("INIT done proto=%s addr=%s", protoCmds[curProto()], pendingAddr.c_str());

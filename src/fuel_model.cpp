@@ -20,7 +20,7 @@
 #include <Preferences.h>
 #include <math.h>
 
-#include "ui.h"  // COOLANT_NO_DATA: «температуры ещё нет»
+#include "vehicle_state.h"  // COOLANT_NO_DATA: «температуры ещё нет»
 
 namespace {
 

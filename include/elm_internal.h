@@ -18,7 +18,7 @@
 #include <freertos/FreeRTOS.h>
 
 #include "elm327.h"
-#include "ui.h"
+#include "vehicle_state.h"
 
 // Тайминги и размеры, общие для транспорта и автомата.
 constexpr uint32_t SCAN_TIME_MS = 4000;
@@ -103,7 +103,7 @@ extern volatile bool diagMode;  // экран диагностики: обычн
 extern volatile bool intentionalDisconnect;  // onDisconnect не должен считать это неудачей MAC
 
 // --- Состояние разбора OBD (elm_obd.cpp) ---
-extern DashData dash;     // снимок для UI, собирается в elmTask
+extern VehicleSample dash;  // снимок для UI, собирается в elmTask
 extern bool useMultiPid;  // 010C0D даёт обороты и скорость за один ответ
 // Протокол, на котором сейчас идёт опрос (индекс в таблице protoCmds
 // elm327.cpp). От него зависит разбор Mode 03 (у CAN есть байт-счётчик кодов)
@@ -154,7 +154,7 @@ void setDtc(const ElmDtcInfo& snap);
 // --- Контракт разбора OBD ---
 bool respHasError(const String& s);
 bool respHasPid(const String& s);
-void pushData(const DashData& d, bool fromCmd = false);
+void pushData(const VehicleSample& d, bool fromCmd = false);
 
 // Хуки автомата в состояние опроса: сбросы при инициализации, смене профиля и
 // обрыве связи. Держат поля опроса внутри elm_obd.cpp.

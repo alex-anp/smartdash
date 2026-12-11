@@ -191,7 +191,8 @@ smartdash/
 │   ├── screenshot.h      # Отладочная выгрузка кадра по USB
 │   ├── settings.h        # Пользовательские настройки в NVS
 │   ├── storage.h         # NVS + журналы и заезды на microSD
-│   ├── ui.h              # Данные дашборда и UI-API
+│   ├── ui.h              # UI-API: экраны, кадр, отладочный переход
+│   ├── vehicle_state.h   # Снимок состояния авто и почта для UI
 │   ├── ancs_host_impl.h  # Мост lib/ancs -> UI
 │   ├── font_digits.h, segment_digits.h, *_icon.h
 │   │                     # Сгенерированные шрифты, цифры и иконки
@@ -210,6 +211,7 @@ smartdash/
 │   ├── sim.cpp           # Тестовый режим sim: снимки без адаптера
 │   ├── storage.cpp       # NVS, журналы и CSV заездов на microSD, монтирование карты
 │   ├── ui.cpp            # Рендер, анимация, тач/свайпы, экраны
+│   ├── vehicle_state.cpp # Публикация снимка и забор его в UI-задаче
 │   ├── segment_digits.cpp, temp_icon.cpp, snowflake_icon.cpp, battery_icon.cpp
 │   │                     # Сгенерированные из масок цифры и иконки
 │   ├── font_digits.cpp   # BMPfont шкалы RPM
@@ -224,12 +226,14 @@ smartdash/
 Потоки данных:
 
 ```
-ELM327 (BLE) -> elmTask (core 0) -> DashData+t_ms -> snapshot -> ui_loop() (core 1) -> PSRAM sprite -> display
+ELM327 (BLE) -> elmTask (core 0) -> VehicleSample+t_ms -> vehicle_publish() -> vehicle_take() (core 1) -> PSRAM sprite -> display
                                       \-> dragrace.cpp (сэмплы, отметки, результат) -> NVS/журнал
 ```
 
-Порядок `setup()`: `storage_init` → display → ui → web → elm → ancs. Менять нельзя: NVS
-должен быть открыт до чтения сохранённого адреса ELM, а `ancs_init()` идёт после
+Порядок `setup()`: `storage_init` → `vehicle_state_init` → settings → fuel_model → trip →
+display → ui → web → elm → ancs. Менять нельзя: NVS должен быть открыт до чтения
+сохранённого адреса ELM, почта снимков — до `elm_init()` (BLE-задача публикует в неё
+первый же ответ), а `ancs_init()` идёт после
 `elm_init()`, потому что `NimBLEDevice::init()` вызывается там и второй раз не вызывается.
 `storage_init()` карту не монтирует: первый такт `loop()` запускает `sdmount` на core 0,
 поэтому старт не ждёт TF-слот (на пустом слоте `SD_MMC.begin()` занимает до секунды).
@@ -344,7 +348,9 @@ ELM327 (BLE) -> elmTask (core 0) -> DashData+t_ms -> snapshot -> ui_loop() (core
   отдаётся только после `010D` и только когда оба значения свежие, поэтому CSV не несёт
   новый `t_ms` со старыми оборотами
 - Сэмпл несёт `t_ms` = середину интервала запрос→ответ (`t_tx_ms`/`t_rx_ms` — границы);
-  снимки `DashData` копируются под мьютексом, чтобы UI не рисовал полусэмпл
+  снимки `VehicleSample` копируются под мьютексом, чтобы UI не рисовал полусэмпл.
+  Почта одна на всех потребителей (`vehicle_publish()`/`vehicle_take()`), поэтому
+  Dash, Trip, Drag и CSV видят один и тот же сэмпл одного интервала опроса
 - Строка «скорость - время»: цифра 24×36, сегмент 4 px; три разряда под скорость
   (`055`) и четыре под таймер (`05.35`, после 100 с — минуты через `:`). Неактивный
   разряд серый (`0x4208`), активные сегменты белые. Без ELM, симуляции и сохранённого

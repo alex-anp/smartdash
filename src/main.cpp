@@ -27,6 +27,7 @@
 #include "settings.h"
 #include "storage.h"
 #include "trip.h"
+#include "vehicle_state.h"
 #include "web.h"
 
 // Мост библиотеки ANCS к проекту: радио у ELM327, журналы на microSD, NVS.
@@ -44,6 +45,7 @@ void setup() {
   delay(100);
 
   storage_init();   // Открыть NVS до первого чтения сохранённого адреса ELM
+  vehicle_state_init();  // Почта снимков OBD: должна быть готова до elm_init()
   settings_init();  // Загрузить настройки из того же NVS до отрисовки UI
   fuel_model_init();// Калибровка расхода (модель по нагрузке/скорости)
   trip_init();      // Восстановить счётчики поездки из NVS (экран TRIP)

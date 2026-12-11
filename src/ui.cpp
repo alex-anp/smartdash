@@ -19,7 +19,6 @@
 #include <math.h>
 #include <string.h>
 #include <freertos/FreeRTOS.h>
-#include <freertos/semphr.h>
 #include <esp_heap_caps.h>
 
 #include "battery_icon.h"
@@ -170,9 +169,12 @@ DirtyRect dirtyRects[DIRTY_RECT_MAX];
 uint8_t dirtyRectCount = 0;
 bool needFullFlush = false;
 
-DashData cur;       // Последние значения (анимация или ELM), только UI-задача
-DashData drawn;     // Что сейчас нарисовано в спрайте
+VehicleSample cur;  // Последние значения (анимация или ELM), только UI-задача
+VehicleSample drawn;  // Что сейчас нарисовано в спрайте
 bool dirty = true;  // Хотя бы один виджет отличается от drawn
+// Что нарисовано в полосе статуса. Уровень линка приходит не из снимка, поэтому
+// не может быть полем VehicleSample: 0 — поиск, 1 — "ELM OK", 2 — "ELM OFF".
+int drawnLinkRank = -1;
 
 // Инерция стрелки тахометра: дуга рисуется по сглаженному значению, а не по
 // сырому cur.rpm. Падение медленнее роста. Сглаживание идёт каждый тик UI, а не
@@ -183,13 +185,28 @@ float shownRpm = 0.0f;
 uint32_t lastRpmSmoothMs = 0;
 bool static_drawn = false;
 
-// Snapshot из BLE-задачи. Он копируется под мьютексом и забирается в ui_loop(),
-// чтобы cur не менялся прямо во время отрисовки (и чтобы был таймштамп сэмпла).
-// Именно мьютекс, а не portMUX: DashData может вырасти, и цена копирования не
-// должна превращаться во время с выключенными прерываниями на BLE-ядре.
-DashData latest;
-bool haveLatest = false;
-SemaphoreHandle_t dataMutex = nullptr;
+// Уровень линка. Источник истины один — фасад ELM: снимок данных больше не
+// носит копию connected, поэтому Dash не может показать «ELM OK», когда
+// транспорта уже нет, и наоборот. Тестовый режим `sim` имитирует подключённый
+// адаптер, поэтому учитывается тем же правилом.
+enum class LinkIndicator : uint8_t {
+  Busy,  // адаптера нет, идёт поиск: мигающие точки
+  Ok,    // линк есть и инициализация завершена
+  Off    // радио отдано телефону (elm_is_paused)
+};
+
+// Порядок проверок задаёт приоритет: подключённый адаптер важнее паузы, потому
+// что на паузе elm_is_connected() уже false, а пауза с живым линком невозможна.
+LinkIndicator linkIndicator() {
+  if (elm_is_connected() || sim_is_active()) return LinkIndicator::Ok;
+  if (elm_is_paused()) return LinkIndicator::Off;
+  return LinkIndicator::Busy;
+}
+
+// Ранг для кэша отрисовки полосы статуса. Отдельное число, потому что
+// LinkIndicator не может быть полем VehicleSample: состояние связи приходит не
+// из снимка, а из фасада ELM.
+int linkRank(LinkIndicator li) { return (int)li; }
 
 // Одноразовая стартовая анимация. Идёт только пока ELM не подключён;
 // 40 шагов × 100 мс ≈ 4 секунды, затем все значения остаются нулями.
@@ -305,6 +322,10 @@ bool navScreenDirty = true;
 uint32_t last_phone_draw = 0;
 bool phoneScreenDirty = true;
 bool phoneHoldsRadio = false; // elm_is_paused() в прошлом такте
+// Состояние линка в прошлом такте: нужно, чтобы заметить именно переход
+// «был → пропал». Снимок данных этого перехода больше не несёт (connected из
+// него убран), а накопителю поездки нужно знать, что интервал разорван.
+bool linkWasConnected = false;
 AncsStatus lastAncsStatus = AncsStatus::Off;
 size_t lastNotes = 0;
 uint32_t lastNotesVersion = 0;
@@ -1152,15 +1173,18 @@ void draw_bottom_content(lgfx::LGFX_Device& d, int coolant_c, float volt,
 }
 
 // Индикатор ELM под нижним блоком — одинаковый у LCD и LED вариантов.
-void draw_elm_status(bool connected) {
+// Состояние линка приходит из фасада ELM (linkIndicator()), а не из снимка
+// данных: связь с OBD и значения PID — разные вещи, и склеивать их в одно поле
+// снимка нельзя, иначе копия живёт своей жизнью.
+void draw_elm_status(LinkIndicator link) {
   auto& d = g();
-  if (connected) {
+  if (link == LinkIndicator::Ok) {
     forgetBusyLine();
     d.setTextDatum(middle_center);
     d.setTextColor(TFT_GREEN, TFT_BLACK);
     d.drawString("ELM OK", SCREEN_CENTER_X, STATUS_Y, 2);
   }
-  else if (elm_is_paused())
+  else if (link == LinkIndicator::Off)
   {
     // Радио у телефона: адаптер не «потерян», а отдан сознательно.
     forgetBusyLine();
@@ -1208,7 +1232,8 @@ uint16_t intake_status_color(int intake_c) {
 // Нижний блок: рамка/фон по варианту сборки и содержимое с цветами своего
 // варианта. Вариант 0 — LCD: чёрные сегменты на оранжевой подсветке; вариант 1 —
 // LED: оранжевые активные сегменты на чёрном фоне, иконки красятся по порогам.
-void draw_bottom(int coolant_c, float volt, bool connected) {
+// Состояние линка не параметр: его берёт draw_elm_status() из фасада ELM.
+void draw_bottom(int coolant_c, float volt) {
   auto& d = g();
 #if SMARTDASH_BOTTOM_STYLE == 1
   d.fillRect(BOTTOM_X, BOTTOM_Y, BOTTOM_W, BOTTOM_H, TFT_BLACK);
@@ -1228,7 +1253,7 @@ void draw_bottom(int coolant_c, float volt, bool connected) {
   draw_bottom_content(d, coolant_c, volt, TFT_BLACK, LCD_SEG_OFF_COLOR,
                       TFT_BLACK, TFT_BLACK, TFT_BLACK);
 #endif
-  draw_elm_status(connected);
+  draw_elm_status(linkIndicator());
 }
 
 // Сбросить кэш виджетов дашборда: следующая отрисовка нарисует их заново.
@@ -1237,7 +1262,7 @@ void invalidateWidgetCache() {
   drawn.speed_kmh = -999;
   drawn.coolant_c = COOLANT_NO_DATA;
   drawn.volt = -999;
-  drawn.connected = !cur.connected;
+  drawnLinkRank = -1;
   dirty = true;
 }
 
@@ -3779,7 +3804,6 @@ void switchScreen(Screen next) {
 // Выделить спрайт и заполнить кэш отрисовки невозможными значениями, чтобы
 // первая же ui_show_dash() перерисовала все виджеты, включая видимый ноль.
 void ui_init() {
-  if (!dataMutex) dataMutex = xSemaphoreCreateMutex();
   pinMode(BTN_PIN, INPUT_PULLUP);
   apply_rotation();  // первый кадр рисуется в нужной ориентации
   if (!canvas_ok) {
@@ -3815,14 +3839,8 @@ void ui_init() {
     cur.speed_kmh = 0;
     cur.coolant_c = 0;
     cur.volt = 0.0f;
-    cur.connected = false;
   }
   settingsRedrawPending = false;
-
-  if (dataMutex) xSemaphoreTake(dataMutex, portMAX_DELAY);
-  latest = {};
-  haveLatest = false;
-  if (dataMutex) xSemaphoreGive(dataMutex);
   lastDragDraw = 0;
   dragScreenDirty = true;
   lastDragState = DragState::Disabled;
@@ -3833,29 +3851,6 @@ void ui_init() {
   lastDiagDraw = 0;
   diagScreenDirty = true;
   diagInvalidate();
-}
-
-// Вызывается из BLE-задачи. Только сохраняет снимок под мьютексом; сама отрисовка
-// остаётся на ядре UI, поэтому LGFX не используется из двух потоков.
-void ui_set_data(const DashData& data) {
-  if (dataMutex) xSemaphoreTake(dataMutex, portMAX_DELAY);
-  latest = data;
-  haveLatest = true;
-  if (dataMutex) xSemaphoreGive(dataMutex);
-}
-
-// UI забирает только самый свежий снимок. cur меняется исключительно в ui_loop(),
-// поэтому отрисовка не видит «полуобновлённых» значений.
-bool ui_get_data(DashData& out) {
-  if (dataMutex) xSemaphoreTake(dataMutex, portMAX_DELAY);
-  if (!haveLatest) {
-    if (dataMutex) xSemaphoreGive(dataMutex);
-    return false;
-  }
-  out = latest;
-  haveLatest = false;
-  if (dataMutex) xSemaphoreGive(dataMutex);
-  return true;
 }
 
 // Веб-форма сохранила новые значения. Обработка идёт в ui_loop(), чтобы не
@@ -3899,19 +3894,25 @@ void ui_show_dash() {
       draw_speed(shownSpeed);
       drawn.speed_kmh = shownSpeed;
     }
-    // Блок показывает десятые доли вольта, поэтому сравниваем тоже десятые:
-    // 13.84 -> 13.86 меняет цифру, но разница сырых float меньше 0.05.
-    const int drawnVoltTenths = constrain((int)lroundf(drawn.volt * 10.0f), 0, 199);
-    const int curVoltTenths = constrain((int)lroundf(cur.volt * 10.0f), 0, 199);
-    if (drawn.coolant_c != cur.coolant_c || drawnVoltTenths != curVoltTenths ||
-        drawn.connected != cur.connected) {
-      draw_bottom(cur.coolant_c, cur.volt, cur.connected);
-      drawn.coolant_c = cur.coolant_c;
-      drawn.volt = cur.volt;
-      drawn.connected = cur.connected;
-    }
     dirty = false;
   }
+
+  // Блок температуры/напряжения и полоса статуса живут вне флага dirty: уровень
+  // линка приходит не снимком, а из фасада ELM, поэтому «поиск → ELM OK» может
+  // смениться на такте, когда новых данных ещё нет.
+  // Блок показывает десятые доли вольта, поэтому сравниваем тоже десятые:
+  // 13.84 -> 13.86 меняет цифру, но разница сырых float меньше 0.05.
+  const int drawnVoltTenths = constrain((int)lroundf(drawn.volt * 10.0f), 0, 199);
+  const int curVoltTenths = constrain((int)lroundf(cur.volt * 10.0f), 0, 199);
+  const LinkIndicator link = linkIndicator();
+  if (drawn.coolant_c != cur.coolant_c || drawnVoltTenths != curVoltTenths ||
+      drawnLinkRank != linkRank(link)) {
+    draw_bottom(cur.coolant_c, cur.volt);
+    drawn.coolant_c = cur.coolant_c;
+    drawn.volt = cur.volt;
+    drawnLinkRank = linkRank(link);
+  }
+
   flushDirty();
 }
 
@@ -3949,28 +3950,23 @@ void ui_loop() {
 
   // Тестовый режим имитирует подключённый адаптер: стартовая анимация
   // останавливается, индикатор "ELM OK" загорается.
-  bool sim = sim_is_active();
-  bool connected = elm_is_connected() || sim;
+  const bool sim = sim_is_active();
+  const bool connected = elm_is_connected() || sim;
 
   // Забираем новый снимок до обработки ввода: экран замера получит сэмпл с
-  // таймштампом, а дашборд — актуальные значения. В тестовом режиме источник
-  // снимков — USB Serial, реальные данные от ELM его не перебивают.
-  DashData sample;
-  bool haveSample;
-  if (sim) {
-    haveSample = sim_get_data(sample);
-    DashData ignored;
-    ui_get_data(ignored);  // слить снимки BLE, пока идёт тест
-  } else {
-    haveSample = ui_get_data(sample);
-  }
+  // таймштампом, а дашборд — актуальные значения. Источник у снимка свой, но
+  // канал один: sim публикует в ту же почту, что и elmTask, поэтому тестовый и
+  // живой поток проходят через один и тот же код UI.
+  VehicleSample sample;
+  bool haveSample = vehicle_take(sample);
   if (haveSample) {
     cur = sample;
     dirty = true;
     // Поездка копится непрерывно, независимо от открытого экрана. Расход
     // приходит редко (раз в 5 с, медленный слот), флаг hasFuel отделяет «PID не
-    // поддерживается» от честного нуля.
-    trip_feed(cur.t_ms, cur.speed_kmh, cur.rpm, cur.coolant_c, cur.volt, cur.connected,
+    // поддерживается» от честного нуля. Состояние линка — из фасада ELM, а не
+    // из снимка: снимок приходит и тогда, когда связь только что пропала.
+    trip_feed(cur.t_ms, cur.speed_kmh, cur.rpm, cur.coolant_c, cur.volt, connected,
               cur.fuel_lph, cur.hasFuel, cur.fuel_ms,
               cur.engine_load, cur.hasLoad, cur.load_ms);
   }
@@ -4021,7 +4017,6 @@ void ui_loop() {
     // Напряжение: 16.0 -> 0 шагами по 0.5 В.
     float volt = 16.0f - s * 0.5f;
     cur.volt = volt > 0.0f ? volt : 0.0f;
-    cur.connected = false;
     dirty = true;
 
     if (s >= SWEEP_STEPS) {
@@ -4035,6 +4030,20 @@ void ui_loop() {
     }
   }
 
+  // Обрыв линка раньше приходил снимком с connected=false, и потребители сами
+  // видели потерю связи. Теперь connected живёт в фасаде ELM, поэтому переход
+  // «был линк → линка нет» надо обработать здесь:
+  //  - накопитель поездки обязан сбросить интервал, иначе следующий снимок
+  //    начислит пробег по последней скорости за всё время простоя;
+  //  - автомат замера должен прервать заезд как LinkLost, иначе он остался бы в
+  //    Running и CSV закрылся бы только при возврате на экран.
+  const bool linkWas = linkWasConnected;
+  linkWasConnected = connected;
+  if (linkWas && !connected) {
+    trip_feed(0, 0, 0, COOLANT_NO_DATA, 0.0f, false);
+    if (screen() == Screen::Drag) drag_feed(0, 0, 0, false);
+  }
+
   // Радио перешло к телефону: OBD молчит, и прошлые значения показывать нельзя —
   // иначе нулевой тахометр выглядит как потерянный адаптер.
   const bool phoneHolds = elm_is_paused() && !sim;
@@ -4043,8 +4052,7 @@ void ui_loop() {
     phoneHoldsRadio = phoneHolds;
     if (phoneHolds)
     {
-      cur = DashData();
-      cur.connected = false;
+      cur = VehicleSample();
       dirty = true;
       needFullFlush = true;
       storage_log("UI dash cleared: radio held by phone");
@@ -4092,7 +4100,9 @@ void ui_loop() {
       // Только новый снимок: повторная подача того же t_ms не двигает автомат
       // (время холостых не накапливается и пересечения отметок не считаются).
       const DragState before = drag_state();
-      drag_feed(cur.t_ms, cur.rpm, cur.speed_kmh, cur.connected);
+      // «Есть связь» для автомата замера — по фасаду ELM, а не по снимку:
+      // снимок с нулевыми значениями приходит и при живом линке, и наоборот.
+      drag_feed(cur.t_ms, cur.rpm, cur.speed_kmh, connected);
       // Все сэмплы от Armed до финиша идут в отдельный CSV заезда; в общий
       // ELM-журнал попадает только итог.
       if (before == DragState::Armed || before == DragState::Running) {
