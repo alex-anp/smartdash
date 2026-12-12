@@ -1,5 +1,5 @@
 /*
- * Отрисовка дашборда и обработка ввода.
+ * Оркестратор UI-задачи и экраны прибора.
  *
  * Компоновка рассчитана на круглую панель 360x360:
  *   - внешняя дуга : сплошной индикатор RPM, радиусы 160..176, 150°..390°;
@@ -9,17 +9,14 @@
  *   - центр        : семисегментная скорость 0..99 км/ч
  *   - низ          : температура, напряжение и статус ELM
  *
- * Если доступен полноэкранный 16-битный спрайт в PSRAM, весь вывод идёт в него.
- * За кадр перерисовываются только изменившиеся виджеты, затем спрайт один раз
- * выводится на панель — это убирает разрывы и мерцание. Статичная геометрия
- * шкалы рисуется только при инициализации или после выхода из экрана ELM Monitor.
+ * Здесь живут такт UI (снимок, накопители, ввод, карусель), сами экраны и их
+ * view. Спрайты и вывод кадра — в `ui_compositor.cpp`, контракт экрана — в
+ * `ui_screen.h`; архитектура описана в `docs/UI_DEV.md`.
  */
 #include "ui.h"
 
 #include <math.h>
 #include <string.h>
-#include <freertos/FreeRTOS.h>
-#include <esp_heap_caps.h>
 
 #include "battery_icon.h"
 #include "ancs.h"
@@ -36,6 +33,8 @@
 #include "storage.h"
 #include "temp_icon.h"
 #include "trip.h"
+#include "ui_compositor.h"
+#include "ui_screen.h"
 #include "web.h"
 
 namespace {
@@ -131,50 +130,12 @@ constexpr int STATUS_CLEAR_W = 140;
 constexpr int STATUS_CLEAR_H = 18;
 constexpr int STATUS_Y = 336;  // между нижним краем ЖК (315) и краем экрана (360)
 
-// Полноэкранные back-буферы. PSRAM разгружает внутреннюю ОЗУ от кадра ~252 КБ;
-// pushSprite() — единственная прямая запись в панель за кадр.
-//
-// Буферов два, потому что анимация карусели показывает сразу два экрана —
-// уезжающий и приезжающий. Кадры «пинг-понгуют»: frontSprite — то, что видно на
-// панели, backSprite — куда заранее рисуется следующий экран. Обмен —
-// указателями, а не объектами: у LGFX_Sprite внутри свои буферы.
-LGFX_Sprite canvasA(&display_get());
-LGFX_Sprite canvasB(&display_get());
-LGFX_Sprite* frontSprite = nullptr;
-LGFX_Sprite* backSprite = nullptr;
-bool canvas_ok = false;
-
-// Спрайт, в который рисует g(). Обычно frontSprite; пока готовится второй экран
-// карусели — backSprite.
-LGFX_Sprite* drawSprite = nullptr;
-
-// Кадр собирается в задний спрайт: flush()/flushDirty() не должны попадать на
-// панель раньше времени, иначе анимация начнётся с мигания.
-bool frameSilent = false;
-
-// Частичный вывод нельзя отдавать построчно из PSRAM: на этой QSPI-панели
-// такой путь даёт битые пиксели. Копируем полосу «грязного» прямоугольника в
-// небольшой бустер внутренней DMA-памяти и отдаём её одним блоком — тем же
-// путём, которым работает полный кадр.
-constexpr int PARTIAL_SLICE_H = 32;
-uint16_t* partialBuf = nullptr;
-
-// Отложенные области спрайта, которые нужно вывести на панель. Обычно их 1–3:
-// дуга RPM, блок скорости, нижняя строка. Полный кадр — только при смене экрана.
-// Худший кадр экрана Diag — 21 прямоугольник. При переполнении addDirtyRect()
-// включает полный кадр, поэтому запас должен покрывать все элементы разом.
-constexpr uint8_t DIRTY_RECT_MAX = 24;
-struct DirtyRect { int16_t x, y, w, h; };
-DirtyRect dirtyRects[DIRTY_RECT_MAX];
-uint8_t dirtyRectCount = 0;
-bool needFullFlush = false;
+// Спрайты, «грязные» прямоугольники и вывод на панель живут в ui_compositor.cpp:
+// там же вся механика QSPI и частичного вывода. Здесь остаются короткие обёртки
+// под имена, которые зовут draw_* (flush/addDirtyRect/flushDirty); решение
+// «полный кадр или кусками» принимает композитор по allowsPartial() экрана.
 
 VehicleSample cur;  // Последние значения (анимация или ELM), только UI-задача
-VehicleSample drawn;  // Что сейчас нарисовано в спрайте
-bool dirty = true;  // Хотя бы один виджет отличается от drawn
-// Что нарисовано в полосе статуса. Уровень линка приходит не из снимка, поэтому
-// не может быть полем VehicleSample: 0 — поиск, 1 — "ELM OK", 2 — "ELM OFF".
-int drawnLinkRank = -1;
 
 // Инерция стрелки тахометра: дуга рисуется по сглаженному значению, а не по
 // сырому cur.rpm. Падение медленнее роста. Сглаживание идёт каждый тик UI, а не
@@ -183,7 +144,6 @@ constexpr float RPM_TAU_UP_MS = 250.0f;
 constexpr float RPM_TAU_DOWN_MS = 600.0f;
 float shownRpm = 0.0f;
 uint32_t lastRpmSmoothMs = 0;
-bool static_drawn = false;
 
 // Уровень линка. Источник истины один — фасад ELM: снимок данных больше не
 // носит копию connected, поэтому Dash не может показать «ELM OK», когда
@@ -203,11 +163,6 @@ LinkIndicator linkIndicator() {
   return LinkIndicator::Busy;
 }
 
-// Ранг для кэша отрисовки полосы статуса. Отдельное число, потому что
-// LinkIndicator не может быть полем VehicleSample: состояние связи приходит не
-// из снимка, а из фасада ELM.
-int linkRank(LinkIndicator li) { return (int)li; }
-
 // Одноразовая стартовая анимация. Идёт только пока ELM не подключён;
 // 40 шагов × 100 мс ≈ 4 секунды, затем все значения остаются нулями.
 constexpr uint32_t SWEEP_INTERVAL_MS = 100;
@@ -216,28 +171,19 @@ uint32_t last_sweep_ms = 0;
 int sweep_step = 0;
 bool sweep_done = false;
 
-enum class Screen
-{
-  Dash,
-  Trip,
-  ElmConnect,
-  Drag,
-  Diag,
-  Nav,
-  About,
-  PhoneConnect
-};
+// Идентификаторы экранов и их контракт живут в include/ui_screen.h: тот же
+// список нужен таблице экранов и команде `view <name>`.
 // Текущий экран и точки возврата модальных окон. Менять только через
 // switchScreen(), читать — через screen(): случайное присваивание «на месте»
 // разъехалось бы с отрисовкой и сбросом кэшей.
 struct ScreenState {
-  Screen cur = Screen::Dash;
-  Screen elmReturn = Screen::Dash;  // куда вернуться при свайпе вниз с ELM
-  Screen phoneReturn = Screen::Nav; // то же для окна подключения к телефону
+  ui::Id cur = ui::Id::Dash;
+  ui::Id elmReturn = ui::Id::Dash;  // куда вернуться при свайпе вниз с ELM
+  ui::Id phoneReturn = ui::Id::Nav; // то же для окна подключения к телефону
 };
 ScreenState screenState;
 
-Screen screen() { return screenState.cur; }
+ui::Id screen() { return screenState.cur; }
 
 // Радио держит телефон: `elm_set_paused(true)` от ANCS, на дашборде это индикатор
 // «ELM OFF». Смотрим на паузу, а не на AncsStatus::Linked: пока телефон
@@ -257,79 +203,58 @@ bool radioHeldByPhone() { return elm_is_paused() && !sim_is_active(); }
 //   на Trip/Drag/Diag/Nav вертикальные свайпы игнорируются.
 // Пока радио у телефона (индикатор «ELM OFF»), карусель сжимается до Dash ↔ Nav:
 // Trip, Drag и Diag без OBD показывать нечего.
-Screen carouselMainScreen(Screen s, bool forward) {
+ui::Id carouselMainScreen(ui::Id s, bool forward) {
   if (radioHeldByPhone()) {
     // Из Dash в любую сторону — Nav, из Nav назад — Dash. Со «лишнего» экрана
     // (Trip/Drag/Diag) уводим на Dash: он не должен оставаться доступным.
-    if (s == Screen::Dash) return Screen::Nav;
-    return Screen::Dash;
+    if (s == ui::Id::Dash) return ui::Id::Nav;
+    return ui::Id::Dash;
   }
-  if (s == Screen::Dash)
-    return forward ? Screen::Trip : Screen::Nav;
-  if (s == Screen::Trip) return forward ? Screen::Drag : Screen::Dash;
-  if (s == Screen::Drag) return forward ? Screen::Diag : Screen::Trip;
-  if (s == Screen::Diag)
-    return forward ? Screen::Nav : Screen::Drag;
-  if (s == Screen::Nav)
-    return forward ? Screen::Dash : Screen::Diag;
-  return Screen::Dash;  // модальные экраны в карусели не участвуют
+  if (s == ui::Id::Dash)
+    return forward ? ui::Id::Trip : ui::Id::Nav;
+  if (s == ui::Id::Trip) return forward ? ui::Id::Drag : ui::Id::Dash;
+  if (s == ui::Id::Drag) return forward ? ui::Id::Diag : ui::Id::Trip;
+  if (s == ui::Id::Diag)
+    return forward ? ui::Id::Nav : ui::Id::Drag;
+  if (s == ui::Id::Nav)
+    return forward ? ui::Id::Dash : ui::Id::Diag;
+  return ui::Id::Dash;  // модальные экраны в карусели не участвуют
 }
 
 // Кнопка BOOT: один шаг вперёд по той же карусели.
-Screen otherMainScreen(Screen s) {
+ui::Id otherMainScreen(ui::Id s) {
   return carouselMainScreen(s, true);
 }
 
-void switchScreen(Screen next);  // определено ниже, после draw_* и saveDragResult
+void switchScreen(ui::Id next);  // определено ниже, после draw_* и saveDragResult
 
 // Анимация карусели: определена ниже вместе с draw_*, но нужна poll_touch()
 // и ui_loop(), которые стоят раньше.
-bool carouselBegin(Screen from, Screen to, int dir);
+bool carouselBegin(ui::Id from, ui::Id to, int dir);
 void carouselDraw();
-template <typename T> void carouselDrawTo(T& disp);
-void carouselPrepare(Screen to);
+void carouselPrepare(ui::Id to);
 bool carouselStep();
-void applyScreenState(Screen next, bool resetCaches);
-void drawScreenFrame(Screen s);
+void applyScreenState(ui::Id next, bool resetCaches);
+void drawScreenFrame(ui::Id s);
 void resetDrawCaches();
 
 // Состояние экрана замера разгона. Цель фиксированная: замер завершается по
 // сбросу оборотов, а результат пишется по реально достигнутой скорости.
 uint32_t lastDragDraw = 0;
-bool dragScreenDirty = true;
 DragState lastDragState = DragState::Disabled;
 bool dragSampleSeen = false;  // был ли хотя бы один сэмпл именно на экране Drag
 
-// Экран поездки: полный кадр стоит 252 КБ по QSPI, поэтому перерисовка идёт не
-// по таймеру, а по изменению видимого изображения (ключ — TripDrawKey ниже).
-bool tripScreenDirty = true;
-
-// Экран диагностики обновляется редко: DTC приходит раз в 5 с, остальные
-// значения — те же снимки OBD, что и на Dash. Полный кадр раз в 250 мс.
-uint32_t lastDiagDraw = 0;
-bool diagScreenDirty = true;
-
-uint32_t last_elm_draw = 0;
-bool elm_screen_dirty = true;
+// Адрес/имя цели подключения для строки статуса ELM Monitor. Часть состояния
+// экрана, поэтому differ видит его изменение (см. elm_view()).
 String connectTarget;
 
-// Экран навигации и окно подключения к телефону обновляются раз в 600 мс, как
-// ELM Monitor: полный кадр сюда идёт по данным из BLE-задачи, а не по каждому
-// тачу. radioCleared помнит, что Dash уже переведён в «нет данных» на время,
-// пока радио держит телефон.
-uint32_t last_nav_draw = 0;
-bool navScreenDirty = true;
-uint32_t last_phone_draw = 0;
-bool phoneScreenDirty = true;
+// phoneHoldsRadio помнит, что Dash уже переведён в «нет данных», пока радио
+// держит телефон: снимок обнуляется один раз на переходе, а не каждый такт.
 bool phoneHoldsRadio = false; // elm_is_paused() в прошлом такте
 // Состояние линка в прошлом такте: нужно, чтобы заметить именно переход
 // «был → пропал». Снимок данных этого перехода больше не несёт (connected из
 // него убран), а накопителю поездки нужно знать, что интервал разорван.
 bool linkWasConnected = false;
-AncsStatus lastAncsStatus = AncsStatus::Off;
-size_t lastNotes = 0;
-uint32_t lastNotesVersion = 0;
-size_t lastFound = 0;
 // Состояние экрана Nav: какое уведомление показано и следит ли экран за
 // свежим. Живёт только в UI-задаче, поэтому мьютекс не нужен. Связанные поля
 // меняются вместе, поэтому это структура с методами, а не набор глобальных
@@ -408,8 +333,8 @@ TouchInput touch;
 struct CarouselAnim {
   enum class Phase { Idle, Moving };
   Phase phase = Phase::Idle;
-  Screen from = Screen::Dash;   // экран в frontSprite
-  Screen to = Screen::Dash;     // экран в backSprite
+  ui::Id from = ui::Id::Dash;   // экран в frontSprite
+  ui::Id to = ui::Id::Dash;     // экран в backSprite
   // +1 — следующий экран приезжает справа (свайп влево), -1 — слева.
   int dir = 1;
   int32_t offset = 0;           // смещение переднего кадра, px
@@ -421,7 +346,7 @@ struct CarouselAnim {
   // это на старте анимации незачем.
   bool backValid = false;
   bool backDrawn = false;      // кэши описывают задний экран (см. carouselPrepare)
-  Screen backScreen = Screen::Dash;
+  ui::Id backScreen = ui::Id::Dash;
   uint32_t backAt = 0;          // когда задний кадр снят
 };
 CarouselAnim carousel;
@@ -437,15 +362,9 @@ constexpr uint32_t CAROUSEL_MOVE_MS = 220;
 constexpr uint32_t CAROUSEL_CACHE_MS = 1500;
 
 // Экран About показывает только данные устройства и кнопку WEB; настройки
-// правятся в веб-форме. web_loop() выставляет флаг, ui_loop() инвалидирует кэши
-// и перерисовывает экран.
+// правятся в веб-форме. web_loop() выставляет флаг, ui_loop() инвалидирует
+// экраны и перерисовывает кадр.
 bool settingsRedrawPending = false;
-// Радио WEB переключается в своей задаче; по этому флагу About перерисовывает
-// кнопку, когда состояние действительно изменилось.
-bool aboutRedrawPending = false;
-// Состояние карты, которое уже нарисовано на About: смена флага sdReady должна
-// перерисовать строку STORAGE, не дожидаясь действий пользователя.
-bool aboutSdShown = false;
 int appliedRotation = -1;  // уже применённый к панели поворот, градусы
 
 // Линейное преобразование RPM в угол с ограничением по текущей шкале.
@@ -454,12 +373,9 @@ float rpm_angle(int rpm) {
   return RPM_ARC_START + RPM_ARC_SWEEP * ((float)rpm / (float)gSettings.rpmMax);
 }
 
-// Цель отрисовки: спрайт, если он создан; иначе панель напрямую.
-lgfx::LGFX_Device& g() {
-  if (!canvas_ok) return display_get();
-  return drawSprite ? (lgfx::LGFX_Device&)*drawSprite
-                    : (lgfx::LGFX_Device&)*frontSprite;
-}
+// Цель отрисовки: спрайт текущего кадра; без кадра — передний спрайт. Панель
+// напрямую — только аварийный путь, когда PSRAM не хватило на спрайты.
+lgfx::LGFX_Device& g() { return ui::target(); }
 
 // Поворот меняет MADCTL панели и адресацию спрайта, поэтому применяется только
 // здесь — в UI-задаче — и всегда сопровождается полной перерисовкой кадра.
@@ -467,102 +383,25 @@ void apply_rotation() {
   if (appliedRotation == gSettings.rotation) return;
   appliedRotation = gSettings.rotation;
   display_set_rotation(appliedRotation);
-  dirtyRectCount = 0;
-  needFullFlush = true;
+  ui::request_full_frame();
 }
 
-// Полный вывод кадра: используется при смене экрана и после перерисовки статики.
-// Все отложенные «грязные» прямоугольники при этом уже не нужны.
+// Обёртки экранов над композитором. flush() — кадр целиком (экраны, которые
+// всегда рисуются с нуля), addDirtyRect() — накопить область, flushDirty() —
+// вывести накопленное. Решение «полный кадр или кусками» принимает композитор
+// по allowsPartial() экрана: экраны о выводе не думают.
 void flush() {
-  dirtyRectCount = 0;
-  needFullFlush = false;
-  if (!canvas_ok) return;
-  if (frameSilent) return;  // кадр собирается для анимации, на панель рано
-  display_get().clearClipRect();  // полный кадр не должен попасть под старый clip
-  frontSprite->pushSprite(0, 0);
+  ui::request_full_frame();
+  ui::end_frame();
 }
 
-// Частичный вывод. Прямоугольник задаётся в координатах спрайта; clipRect на
-// панели заставляет pushSprite() отдать только его, а не весь кадр 360×360.
-// За счёт этого одно изменение оборотов передаёт не 252 КБ, а обычно 1–5 КБ.
-void addDirtyRect(int x, int y, int w, int h) {
-  if (w <= 0 || h <= 0) return;
-  if (x < 0) { w += x; x = 0; }
-  if (y < 0) { h += y; y = 0; }
-  if (x + w > SCREEN_WIDTH) w = SCREEN_WIDTH - x;
-  if (y + h > SCREEN_HEIGHT) h = SCREEN_HEIGHT - y;
-  if (w <= 0 || h <= 0) return;
-
-  // Слипаем пересекающиеся области: их всё равно нельзя вывести независимо
-  // без риска затереть соседний виджет.
-  for (uint8_t i = 0; i < dirtyRectCount; i++) {
-    DirtyRect& r = dirtyRects[i];
-    const int rx = r.x, ry = r.y, rw = r.w, rh = r.h;
-    const int x1 = max(rx, x);
-    const int y1 = max(ry, y);
-    const int x2 = min(rx + rw, x + w);
-    const int y2 = min(ry + rh, y + h);
-    if (x1 < x2 && y1 < y2) {
-      const int nx = min(rx, x);
-      const int ny = min(ry, y);
-      r.w = max(rx + rw, x + w) - nx;
-      r.h = max(ry + rh, y + h) - ny;
-      r.x = nx;
-      r.y = ny;
-      return;
-    }
-  }
-  if (dirtyRectCount < DIRTY_RECT_MAX) {
-    dirtyRects[dirtyRectCount++] = {(int16_t)x, (int16_t)y, (int16_t)w, (int16_t)h};
-  } else {
-    // Хуже всего — вывести один кадр целиком, но никогда не теряем обновление.
-    needFullFlush = true;
-  }
-}
-
-// Вывести один «грязный» прямоугольник одним DMA-блоком. Источник — внутренняя
-// память, поэтому LovyanGFX не идёт построчным CPU-путем из PSRAM (он давал
-// битые сектора на дуге). Ширина буфера равна ширине передаваемой полосы,
-// как и у полного кадра, — это проверенный путь.
-void partialFlushRect(const DirtyRect& r) {
-  if (!partialBuf) { needFullFlush = true; return; }
-  auto& disp = display_get();
-  const uint16_t* src = static_cast<const uint16_t*>(frontSprite->getBuffer());
-  for (int y = r.y; y < r.y + r.h; y += PARTIAL_SLICE_H) {
-    const int rows = min(PARTIAL_SLICE_H, r.y + r.h - y);
-    for (int row = 0; row < rows; ++row) {
-      memcpy(partialBuf + row * r.w, src + (y + row) * SCREEN_WIDTH + r.x,
-             (size_t)r.w * sizeof(uint16_t));
-    }
-    disp.pushImageDMA(r.x, y, r.w, rows, partialBuf);
-  }
-}
+void addDirtyRect(int x, int y, int w, int h) { ui::dirty(x, y, w, h); }
 
 void flushDirty() {
-  if (!canvas_ok) { dirtyRectCount = 0; needFullFlush = false; return; }
-  // Кадр собирается в задний спрайт для анимации: на панель его выведет
-  // carouselDraw(), когда оба экрана будут готовы.
-  if (frameSilent) { dirtyRectCount = 0; needFullFlush = false; return; }
-  // Стартовая анимация меняет за 100 мс сразу дугу, скорость и низ — за 4 с
-  // это десятки передач. Выводим её целым кадром: анимация не влияет на опрос.
-  //
-  // Поворот панели частичному выводу не мешает. pushImageDMA() и pushSprite()
-  // попадают в один и тот же Panel_LCD::writeImage(): он не транспонирует
-  // данные, а отдаёт координаты логического окна в setWindow(), и физическую
-  // раскладку (MADCTL панели) применяет уже контроллер дисплея. Спрайт лежит в
-  // раскладке rotation 0, и полоса из него всегда читается построчно слева
-  // направо в логических координатах — для поворота это ровно то, что ждёт
-  // контроллер. Отличие от полного кадра — только размер окна, поэтому при
-  // 0/90/180/270 работает один и тот же путь.
-  // Экран диагностики тоже отдаётся кусками: у него своя статика и он никогда
-  // не рисует стартовую анимацию, а полный кадр на каждый снимок OBD — это
-  // 252 КБ по QSPI вместо нескольких КБ изменившихся секторов.
-  const bool partialOk = sweep_done || screen() == Screen::Diag;
-  if (needFullFlush || !partialOk || !partialBuf) { flush(); return; }
-  if (dirtyRectCount == 0) return;
-
-  for (uint8_t i = 0; i < dirtyRectCount; i++) partialFlushRect(dirtyRects[i]);
-  dirtyRectCount = 0;
+  // Полный кадр или кусками — свойство экрана, а не номер: пока идёт стартовая
+  // анимация Dash, кадр выводится целиком, а физически это тот же частичный путь.
+  ui::set_partial_allowed(ui::screen_for(screen()).allowsPartial());
+  ui::end_frame();
 }
 
 // Индикатор «идёт попытка»: строка статуса и три точки справа от неё. Активная
@@ -578,19 +417,24 @@ constexpr int DOT_GAP = 10;    // от правого края текста до
 constexpr int DOTS_W = DOT_STEP * 2 + DOT_R * 2;
 constexpr int DOTS_H = DOT_R * 2 + 2;
 
-int dotPhase() { return (int)((millis() / DOT_PERIOD_MS) % 3); }
+// Фаза точек — часть view, а не скрытое состояние: экран считает её из времени
+// такта (Frame::now), поэтому differ видит смену фазы как обычное поле картинки.
+// -1 — точек нет.
+int8_t busyDotPhase(uint32_t now) {
+  return (int8_t)((now / DOT_PERIOD_MS) % 3);
+}
 
-// Что уже выведено на панель: по этой записи ui_loop() перерисовывает только
-// полосу с точками при смене фазы, не собирая экран целиком (полный кадр ELM
-// Monitor стоит ~50 мс). Геометрия запоминается, а не пересчитывается: экраны
-// рисуются целиком редко, и текст к этому моменту может быть уже другим.
+// Что уже выведено на панель: по этой записи экран перерисовывает только полосу
+// с точками при смене фазы, не собирая кадр целиком (полный кадр ELM Monitor
+// стоит ~50 мс). Геометрия запоминается, а не пересчитывается: текст к этому
+// моменту может быть уже другим. Экрана здесь нет намеренно: точки трогает
+// только тот экран, который их нарисовал, а чужие экраны зовут hideBusyLine().
 struct BusyLine {
   bool shown = false;
-  Screen screen = Screen::Dash;  // на каком экране нарисована
   int y = 0;
   uint16_t color = 0;
   int cx = 0;      // центр средней точки
-  int phase = -1;  // фаза, выведенная на панель
+  int8_t phase = -1;  // фаза, выведенная на панель
 };
 BusyLine busyLine;
 
@@ -600,10 +444,9 @@ int busyDotsCenter(int textW) {
   return SCREEN_CENTER_X + textW / 2 + DOT_GAP + DOT_R + DOT_STEP;
 }
 
-// Три точки вокруг центра cx: активна одна, по фазе от millis().
+// Три точки вокруг центра cx: активна одна, по фазе.
 // Один примитив на все экраны, поэтому мигание везде одинаковое.
-void drawBusyDots(lgfx::LGFX_Device& d, int cx, int y, uint16_t color) {
-  const int phase = dotPhase();
+void drawBusyDots(lgfx::LGFX_Device& d, int cx, int y, uint16_t color, int phase) {
   for (int i = 0; i < 3; i++) {
     const bool lit = i == phase;
     d.fillCircle(cx + (i - 1) * DOT_STEP, y, lit ? DOT_R : DOT_R - 1,
@@ -612,51 +455,44 @@ void drawBusyDots(lgfx::LGFX_Device& d, int cx, int y, uint16_t color) {
 }
 
 // Единственная функция индикатора «идёт попытка»: текст по центру экрана и три
-// точки сразу за его правым краем. Фаза берётся от millis(), поэтому все экраны
-// мигают одинаково и не зависят от частоты своей перерисовки.
+// точки сразу за его правым краем. Фаза приходит полем view, поэтому экран сам
+// решает, когда её менять, и перерисовка полосы тоже принадлежит ему.
 //
 // Геометрия запоминается для частичной перерисовки: смену фазы делает
-// refreshBusyLine(), и рисовать ради неё весь экран не нужно.
-void drawBusyLine(lgfx::LGFX_Device& d, const char* text, int y, uint16_t color) {
+// drawBusyDotsOnly(), и рисовать ради неё весь экран не нужно.
+void drawBusyLine(lgfx::LGFX_Device& d, const char* text, int y, uint16_t color,
+                  int phase) {
   const int textW = d.textWidth(text, &fonts::Font2);
   const int cx = busyDotsCenter(textW);
   d.setTextDatum(lgfx::middle_center);
   d.setTextColor(color, TFT_BLACK);
   d.drawString(text, SCREEN_CENTER_X, y, 2);
-  drawBusyDots(d, cx, y, color);
-  // Кадр для карусели рисуется в задний спрайт, но applyScreenState() уже
-  // перевёл screen() на приезжающий экран — запись описывает именно его. Пока
-  // кадр едет, refreshBusyLine() молчит; если задний кадр взяли из кэша, кэши
-  // сбрасываются на обмене спрайтов и строка рисуется заново.
+  drawBusyDots(d, cx, y, color, phase);
+  // Кадр для карусели рисуется в задний спрайт, но запись описывает экран,
+  // который в него нарисован. Пока кадр едет, точки не трогаются; после обмена
+  // спрайтов кэши сбрасываются и строка рисуется заново.
   busyLine.shown = true;
-  busyLine.screen = screen();
   busyLine.y = y;
   busyLine.color = color;
   busyLine.cx = cx;
-  busyLine.phase = dotPhase();
+  busyLine.phase = (int8_t)phase;
 }
 
 // Экран перерисован целиком или перешёл в состояние без точек: запись о
 // нарисованной строке больше не описывает панель.
-void forgetBusyLine() { busyLine.shown = false; }
+void hideBusyLine() { busyLine.shown = false; }
 
 // Смена фазы: перерисовываем только полосу точек, текст не трогаем — иначе он
-// мигал бы на каждой смене. Пока едет карусель, передний кадр не трогаем: там
-// два спрайта и своя последовательность вывода.
-void refreshBusyLine() {
-  if (!busyLine.shown || busyLine.screen != screen()) return;
-  if (carousel.phase != CarouselAnim::Phase::Idle) return;
-  const int phase = dotPhase();
-  if (phase == busyLine.phase) return;
-
+// мигал бы на каждой смене. Вызывается экраном, который владеет строкой.
+void drawBusyDotsOnly(int phase) {
+  if (!busyLine.shown || busyLine.phase == phase) return;
   auto& d = g();
   const int x0 = busyLine.cx - DOT_STEP - DOT_R;
   const int y0 = busyLine.y - DOT_R - 1;
   d.fillRect(x0, y0, DOTS_W, DOTS_H, TFT_BLACK);
-  drawBusyDots(d, busyLine.cx, busyLine.y, busyLine.color);
-  busyLine.phase = phase;
+  drawBusyDots(d, busyLine.cx, busyLine.y, busyLine.color, phase);
+  busyLine.phase = (int8_t)phase;
   addDirtyRect(x0, y0, DOTS_W, DOTS_H);
-  flushDirty();
 }
 
 // Прямоугольник в координатах экрана: x/y — левый верхний угол, w/h — размер.
@@ -1176,10 +1012,10 @@ void draw_bottom_content(lgfx::LGFX_Device& d, int coolant_c, float volt,
 // Состояние линка приходит из фасада ELM (linkIndicator()), а не из снимка
 // данных: связь с OBD и значения PID — разные вещи, и склеивать их в одно поле
 // снимка нельзя, иначе копия живёт своей жизнью.
-void draw_elm_status(LinkIndicator link) {
+void draw_elm_status(LinkIndicator link, int dotPhaseValue) {
   auto& d = g();
   if (link == LinkIndicator::Ok) {
-    forgetBusyLine();
+    hideBusyLine();
     d.setTextDatum(middle_center);
     d.setTextColor(TFT_GREEN, TFT_BLACK);
     d.drawString("ELM OK", SCREEN_CENTER_X, STATUS_Y, 2);
@@ -1187,14 +1023,14 @@ void draw_elm_status(LinkIndicator link) {
   else if (link == LinkIndicator::Off)
   {
     // Радио у телефона: адаптер не «потерян», а отдан сознательно.
-    forgetBusyLine();
+    hideBusyLine();
     d.setTextDatum(middle_center);
     d.setTextColor(TFT_ORANGE, TFT_BLACK);
     d.drawString("ELM OFF", SCREEN_CENTER_X, STATUS_Y, 2);
   }
   else
   {
-    drawBusyLine(d, "ELM", STATUS_Y, TFT_ORANGE);
+    drawBusyLine(d, "ELM", STATUS_Y, TFT_ORANGE, dotPhaseValue);
   }
 }
 
@@ -1232,8 +1068,9 @@ uint16_t intake_status_color(int intake_c) {
 // Нижний блок: рамка/фон по варианту сборки и содержимое с цветами своего
 // варианта. Вариант 0 — LCD: чёрные сегменты на оранжевой подсветке; вариант 1 —
 // LED: оранжевые активные сегменты на чёрном фоне, иконки красятся по порогам.
-// Состояние линка не параметр: его берёт draw_elm_status() из фасада ELM.
-void draw_bottom(int coolant_c, float volt) {
+// Линк и фаза точек приходят параметрами: они часть view, а не читаются заново
+// в середине отрисовки.
+void draw_bottom(int coolant_c, float volt, LinkIndicator link, int dotPhaseValue) {
   auto& d = g();
 #if SMARTDASH_BOTTOM_STYLE == 1
   d.fillRect(BOTTOM_X, BOTTOM_Y, BOTTOM_W, BOTTOM_H, TFT_BLACK);
@@ -1253,22 +1090,12 @@ void draw_bottom(int coolant_c, float volt) {
   draw_bottom_content(d, coolant_c, volt, TFT_BLACK, LCD_SEG_OFF_COLOR,
                       TFT_BLACK, TFT_BLACK, TFT_BLACK);
 #endif
-  draw_elm_status(linkIndicator());
-}
-
-// Сбросить кэш виджетов дашборда: следующая отрисовка нарисует их заново.
-void invalidateWidgetCache() {
-  drawn.rpm = -999;
-  drawn.speed_kmh = -999;
-  drawn.coolant_c = COOLANT_NO_DATA;
-  drawn.volt = -999;
-  drawnLinkRank = -1;
-  dirty = true;
+  draw_elm_status(link, dotPhaseValue);
 }
 
 // Однократный фон: чёрная заливка, тонкая внешняя окружность, не закрашенная дуга
 // RPM, внутренняя шкала и подпись скорости. Динамические виджеты накладывает
-// ui_show_dash(). Статику нужно вывести целиком — partial flush здесь не годится.
+// draw_dash_screen(). Полный кадр: статика обязана попасть на панель целиком.
 void draw_static() {
   auto& d = g();
   d.fillScreen(TFT_BLACK);
@@ -1283,9 +1110,90 @@ void draw_static() {
   d.drawString("km/h", speedRight, SPEED_Y0 + SPEED_DIGIT_H + 18, 2);
   d.setTextDatum(middle_center);
 
-  invalidateWidgetCache();
-  static_drawn = true;
-  needFullFlush = true;
+  ui::request_full_frame();
+}
+
+// --- Главный экран (Dash) ---------------------------------------------------
+// Что видно на дашборде. Дуга, скорость, нижний блок и полоса статуса — это и
+// есть ключ перерисовки; сравниваются те же поля, которые попадут на панель.
+// Поля rpm/speed уже приведены к тому, что рисуется (сглаженные обороты и
+// ограниченная скорость), — иначе differ реагировал бы на невидимые изменения.
+struct DashView {
+  int rpm = 0;            // сглаженное значение для дуги
+  int speed = 0;          // 0…99, как на табло
+  int coolant_c = COOLANT_NO_DATA;
+  uint16_t volt_dv = 0;   // десятые вольта: цифра показывает именно их
+  uint8_t link = 0;       // LinkIndicator числом
+  int8_t dotPhase = -1;   // фаза точек статуса, -1 — точек нет
+  bool sweep = false;     // идёт стартовая анимация: кадр выводится целиком
+};
+
+bool sameDashView(const DashView& a, const DashView& b) {
+  return a.rpm == b.rpm && a.speed == b.speed && a.coolant_c == b.coolant_c &&
+         a.volt_dv == b.volt_dv && a.link == b.link &&
+         a.dotPhase == b.dotPhase && a.sweep == b.sweep;
+}
+
+// Сглаживание оборотов живёт здесь, а не в рисовании: стрелка должна двигаться
+// каждый тик UI (~2 мс), даже когда кадр не выводится. Иначе на первом же
+// «пропущенном» такте значение скакнуло бы.
+int smoothRpm(uint32_t now, bool freshStatic) {
+  const float target = constrain(cur.rpm, 0, gSettings.rpmMax);
+  if (freshStatic || lastRpmSmoothMs == 0 || now - lastRpmSmoothMs > 1000) {
+    shownRpm = target;
+  } else {
+    const uint32_t dt = now - lastRpmSmoothMs;
+    const float tau = target >= shownRpm ? RPM_TAU_UP_MS : RPM_TAU_DOWN_MS;
+    shownRpm += (target - shownRpm) * (1.0f - expf(-(float)dt / tau));
+  }
+  lastRpmSmoothMs = now;
+  return (int)lroundf(shownRpm);
+}
+
+DashView dash_view(uint32_t now, bool freshStatic) {
+  DashView v;
+  v.rpm = smoothRpm(now, freshStatic);
+  v.speed = constrain(cur.speed_kmh, 0, 99);
+  v.coolant_c = cur.coolant_c;
+  v.volt_dv = (uint16_t)constrain((int)lroundf(cur.volt * 10.0f), 0, 199);
+  v.link = (uint8_t)linkIndicator();
+  // Точки мигают только пока идёт попытка поднять линк, поэтому фаза — часть
+  // view: differ перерисует полосу, а не весь нижний блок.
+  v.dotPhase = linkIndicator() == LinkIndicator::Busy
+                   ? busyDotPhase(now)
+                   : -1;
+  v.sweep = !sweep_done;
+  return v;
+}
+
+// Нарисовать разницу. prev == nullptr — свежая статика: дугу и все виджеты
+// рисуем целиком. Иначе каждый виджет перерисовывается только при изменении
+// своего поля, а дуга — инкрементально (update_rpm).
+void draw_dash_screen(const DashView* prev, const DashView& v) {
+  if (!prev) draw_static();
+
+  if (!prev || prev->rpm != v.rpm) {
+    // prev->rpm < 0 не бывает: сглаживание не уходит ниже нуля, поэтому
+    // «свежая статика» — это только отсутствие prev.
+    if (!prev) draw_rpm(v.rpm);
+    else update_rpm(prev->rpm, v.rpm);
+  }
+
+  if (!prev || prev->speed != v.speed) draw_speed(v.speed);
+
+  const bool bottomChanged =
+      !prev || prev->coolant_c != v.coolant_c || prev->volt_dv != v.volt_dv ||
+      prev->link != v.link;
+  if (bottomChanged)
+    draw_bottom(v.coolant_c, (float)v.volt_dv / 10.0f, (LinkIndicator)v.link,
+                v.dotPhase < 0 ? 0 : v.dotPhase);
+  // Смена фазы точек — только полоса точек: текст «ELM» не перерисовывается,
+  // иначе он мигал бы на каждой смене.
+  else if (prev && prev->dotPhase >= 0 && v.dotPhase >= 0 &&
+           prev->dotPhase != v.dotPhase)
+    drawBusyDotsOnly(v.dotPhase);
+
+  flushDirty();
 }
 
 // Человекочитаемая строка статуса для ELM Monitor. Если задан конкретный адрес,
@@ -1320,7 +1228,7 @@ String elm_status_text(ElmStatus s) {
 // стирает и полосу точек, поэтому запись о ней больше не описывает панель.
 void screenHeader(lgfx::LGFX_Device& d, const char* title, int y, int scale) {
   d.fillScreen(TFT_BLACK);
-  forgetBusyLine();
+  hideBusyLine();
   d.setTextDatum(middle_center);
   d.setTextColor(TFT_WHITE, TFT_BLACK);
   d.drawString(title, SCREEN_CENTER_X, y, scale);
@@ -1354,14 +1262,14 @@ const char* addrTypeText(bool typeKnown, uint8_t addrType) {
 }
 
 // Время соединения в формате «м:сс».
-void formatUptime(uint32_t sinceMs, char* buf, size_t len) {
-  const uint32_t s = (millis() - sinceMs) / 1000;
-  snprintf(buf, len, "UP %u:%02u", (unsigned)(s / 60), (unsigned)(s % 60));
+void formatUptimeSec(uint32_t sec, char* buf, size_t len) {
+  snprintf(buf, len, "UP %u:%02u", (unsigned)(sec / 60), (unsigned)(sec % 60));
 }
 
 // Сведения об уже подключённом адаптере. Вместо списка сканирования показываем
 // имя, адрес, тип адреса, протокол и время соединения.
-void draw_connected_info(lgfx::LGFX_Device& d, const ElmConnectedInfo& info) {
+void draw_connected_info(lgfx::LGFX_Device& d, const ElmConnectedInfo& info,
+                         uint32_t upSec) {
   char buf[64];
   d.setTextDatum(middle_center);
 
@@ -1371,7 +1279,7 @@ void draw_connected_info(lgfx::LGFX_Device& d, const ElmConnectedInfo& info) {
   drawField(d, "PROTOCOL", info.proto, 184, 202, TFT_GREEN);
 
   char up[16];
-  formatUptime(info.sinceMs, up, sizeof(up));
+  formatUptimeSec(upSec, up, sizeof(up));
   if (info.rssi > -127) {
     snprintf(buf, sizeof(buf), "%s  %d dBm  %s", addrTypeText(info.typeKnown, info.addrType),
              info.rssi, up);
@@ -1414,41 +1322,108 @@ void fit_text(lgfx::LGFX_Device& d, const char* src, char* dst, size_t cap,
   }
 }
 
+// Что видно на экране ELM Monitor: состояние попытки, данные активного
+// адаптера или список найденных устройств. Всё, что рисуется, лежит здесь —
+// differ и paint смотрят на один объект, а не читают elm_*() по второму разу.
+struct ElmView {
+  uint8_t status = 0;       // ElmStatus числом
+  bool linked = false;
+  bool phoneHolds = false;  // радио у ANCS
+  bool busy = false;        // идёт попытка: вместо текста мигают точки
+  int8_t dotPhase = -1;
+  uint32_t upSec = 0;       // время линка: меняется раз в секунду
+  char statusText[48] = {};
+  ElmConnectedInfo info{};
+  uint8_t count = 0;        // строк списка найденных устройств
+  ElmScanEntry entries[ELM_LIST_COUNT] = {};
+};
+
+// Сравнение без фазы точек: по нему видно, что кадр отличается только
+// миганием, и тогда перерисовывается одна полоса, а не весь экран (~50 мс).
+bool sameElmViewExceptDots(const ElmView& a, const ElmView& b) {
+  if (a.status != b.status || a.linked != b.linked ||
+      a.phoneHolds != b.phoneHolds || a.busy != b.busy || a.upSec != b.upSec ||
+      strcmp(a.statusText, b.statusText) != 0 || a.count != b.count)
+    return false;
+  if (a.linked)
+    return strcmp(a.info.name, b.info.name) == 0 &&
+           strcmp(a.info.address, b.info.address) == 0 &&
+           strcmp(a.info.proto, b.info.proto) == 0 &&
+           a.info.rssi == b.info.rssi && a.info.addrType == b.info.addrType &&
+           a.info.typeKnown == b.info.typeKnown;
+  for (uint8_t i = 0; i < a.count; i++) {
+    if (a.entries[i].rssi != b.entries[i].rssi ||
+        a.entries[i].compatible != b.entries[i].compatible ||
+        strcmp(a.entries[i].name, b.entries[i].name) != 0 ||
+        strcmp(a.entries[i].address, b.entries[i].address) != 0)
+      return false;
+  }
+  return true;
+}
+
+bool sameElmView(const ElmView& a, const ElmView& b) {
+  return a.dotPhase == b.dotPhase && sameElmViewExceptDots(a, b);
+}
+
+// Собрать view. Статусный текст склеивается здесь, а не в рисовании: address
+// подключения (connectTarget) — часть состояния экрана, и differ обязан видеть
+// его изменение.
+ElmView elm_view(uint32_t now) {
+  ElmView v;
+  const ElmStatus st = elm_status();
+  v.status = (uint8_t)st;
+  v.linked = elm_get_connected(v.info);
+  v.phoneHolds = elm_is_paused();
+  const String text = v.linked ? String("CONNECTED")
+                               : (v.phoneHolds ? String("PHONE HOLDS RADIO")
+                                               : elm_status_text(st));
+  snprintf(v.statusText, sizeof(v.statusText), "%s", text.c_str());
+  v.busy = !v.linked && !v.phoneHolds && elm_busy(st);
+  v.dotPhase = v.busy ? busyDotPhase(now) : -1;
+  if (v.linked)
+    v.upSec = (now - v.info.sinceMs) / 1000;
+  else
+    v.count = (uint8_t)elm_get_found(v.entries, ELM_LIST_COUNT);
+  return v;
+}
+
 // Полноэкранный экран подключения. Весь контент держится внутри вписанной
 // окружности. До подключения — статус и список найденных BLE-устройств с цветом
 // по уровню RSSI. После подключения — данные активного ELM; новый поиск только
 // по тапу Scan.
-void draw_elm_screen() {
+void draw_elm_screen(const ElmView* prev, const ElmView& v) {
   auto& d = g();
-  ElmStatus st = elm_status();
+
+  // Изменилась только фаза точек — перерисовываем полосу, текст не трогаем.
+  if (prev && prev->dotPhase >= 0 && v.dotPhase >= 0 &&
+      prev->dotPhase != v.dotPhase && sameElmViewExceptDots(*prev, v)) {
+    drawBusyDotsOnly(v.dotPhase);
+    flushDirty();
+    return;
+  }
 
   // Круглый экран: у верхнего и нижнего краёв доступная ширина меньше.
   // Держим всё внутри вписанной окружности (радиус ~175 от центра 180,180).
   screenHeader(d, "ELM", 34, 2);
 
-  ElmConnectedInfo info;
-  const bool linked = elm_get_connected(info);
-  // Пока ANCS держит радио, «поиска нет» — это не потеря адаптера, а отданный
-  // канал. Без этой строки пустой тахометр выглядит как сдохший ELM327.
-  const bool phoneHolds = elm_is_paused();
+  const ElmStatus st = (ElmStatus)v.status;
+  const ElmConnectedInfo& info = v.info;
+  const bool linked = v.linked;
+  const bool phoneHolds = v.phoneHolds;
   const uint16_t statusColor = elm_link_color(linked, st);
-  // Заголовок экрана уже называется ELM, поэтому в строке статуса слово не
-  // повторяется.
-  const String statusText = linked ? String("CONNECTED")
-                                   : (phoneHolds ? String("PHONE HOLDS RADIO") : elm_status_text(st));
-  if (!linked && !phoneHolds && elm_busy(st)) {
-    drawBusyLine(d, statusText.c_str(), 62, statusColor);
+  if (v.busy) {
+    drawBusyLine(d, v.statusText, 62, statusColor, v.dotPhase);
   } else {
-    forgetBusyLine();
+    hideBusyLine();
     d.setTextDatum(lgfx::middle_center);
     d.setTextColor(phoneHolds ? TFT_ORANGE : statusColor, TFT_BLACK);
-    d.drawString(statusText, SCREEN_CENTER_X, 62, 2);
+    d.drawString(v.statusText, SCREEN_CENTER_X, 62, 2);
   }
 
   drawRule(d, 84);
 
   if (linked) {
-    draw_connected_info(d, info);
+    draw_connected_info(d, info, v.upSec);
   }
   else if (phoneHolds)
   {
@@ -1461,15 +1436,14 @@ void draw_elm_screen() {
   }
   else
   {
-    ElmScanEntry entries[ELM_LIST_COUNT];
-    size_t n = elm_get_found(entries, ELM_LIST_COUNT);
+    const size_t n = v.count;
     if (n == 0) {
       d.setTextColor(UI_LABEL, TFT_BLACK);
       d.drawString("No BLE devices yet", SCREEN_CENTER_X, 164, 2);
       d.drawString("Keep ELM nearby", SCREEN_CENTER_X, 192, 2);
     } else {
       for (size_t i = 0; i < n; i++) {
-        const ElmScanEntry& e = entries[i];
+        const ElmScanEntry& e = v.entries[i];
         const int y0 = ELM_LIST_Y + (int)i * ELM_LIST_PITCH;
         uint16_t bg = e.compatible ? UI_OK_BG : UI_FRAME;
         d.fillRoundRect(ELM_LIST_X, y0, ELM_LIST_W, ELM_LIST_ROW_H, 5, bg);
@@ -1974,16 +1948,44 @@ size_t wrapLine(lgfx::LGFX_Device& d, const char* s, size_t from, size_t total,
   return next - from;
 }
 
-// Экран навигации пассивен: ни подключение, ни отключение телефона отсюда не
-// делаются — только показ активных уведомлений и статус радио внизу. Управление
-// радио — в окне Phone Monitor.
-void draw_nav_screen()
-{
-  auto &d = g();
+// Что видно на экране навигации. Текст уже транслитерирован (latinSafe), потому
+// что шрифт без кириллицы: это часть изображения, а не данных. Позиция и признак
+// «есть сообщение» тоже здесь — рисование больше ничего не решает.
+struct NavView {
+  uint8_t status = 0;   // AncsStatus числом
+  bool linked = false;
+  int8_t dotPhase = -1; // фаза точек внизу, -1 — без точек
+  size_t count = 0;     // сколько уведомлений активно
+  size_t sel = 0;       // позиция от конца: 0 — самое свежее
+  bool haveNote = false;
+  bool complete = true; // пришли все атрибуты
+  char app[128] = {};
+  char title[256] = {};
+  char body[512] = {};
+};
+
+bool sameNavViewExceptDots(const NavView& a, const NavView& b) {
+  return a.status == b.status && a.linked == b.linked && a.count == b.count &&
+         a.sel == b.sel && a.haveNote == b.haveNote &&
+         a.complete == b.complete && strcmp(a.app, b.app) == 0 &&
+         strcmp(a.title, b.title) == 0 && strcmp(a.body, b.body) == 0;
+}
+
+bool sameNavView(const NavView& a, const NavView& b) {
+  return a.dotPhase == b.dotPhase && sameNavViewExceptDots(a, b);
+}
+
+// Собрать view экрана навигации. Восстановление позиции по UID живёт здесь, а не
+// в рисовании: иначе «что видно» менялось бы только во время кадра, и differ
+// сравнивал бы разные вещи.
+NavView nav_view(uint32_t now) {
+  NavView v;
   const AncsStatus st = ancs_status();
+  v.status = (uint8_t)st;
   AncsPhoneInfo info;
-  const bool linked = ancs_get_connected(info);
-  (void)info; // имя телефона в статусе не нужно: там PHONE ON
+  v.linked = ancs_get_connected(info);
+  (void)info;  // имя телефона в статусе не нужно: там PHONE ON
+
   const size_t n = ancs_note_count();
   // Позиция просмотра восстанавливается по UID: в активном списке записи
   // сдвигаются, когда срабатывает Removed или приходит новое уведомление.
@@ -2000,13 +2002,64 @@ void draw_nav_screen()
   }
   if (nav.sel >= n)
     nav.sel = n ? n - 1 : 0;
+  v.count = n;
+  v.sel = nav.sel;
+  // Индикатор PHONE внизу мигает, пока линк не поднялся и ANCS не выключен:
+  // точки рисуются во всех промежуточных состояниях, включая рекламу, поэтому
+  // фаза определена там же, где рисуется полоса.
+  v.dotPhase = (!v.linked && st != AncsStatus::Off) ? busyDotPhase(now) : -1;
+  if (n == 0)
+    return v;
+
+  // nav.sel отсчитывается от конца: 0 — самое свежее. Читаем ровно одно
+  // сообщение, а не копию всего кольца.
+  AncsNote note;
+  if (!ancs_get_note(note, nav.sel))
+    return v;
+  // UID запоминаем только для закреплённого просмотра: в режиме слежения экран
+  // и так показывает позицию 0, а записанный UID заставил бы его «прилипнуть» к
+  // записи, которая была свежей в момент отрисовки.
+  if (!nav.follow)
+  {
+    nav.uid = note.uid;
+    nav.uidValid = true;
+  }
+  v.haveNote = true;
+  v.complete = note.complete;
+  // Буфер должен вмещать самый длинный атрибут целиком: title/message приходят
+  // по 255 байт, а транслитерация может удлинить строку (щ → shch), поэтому
+  // запас двойной.
+  latinSafe(v.app, sizeof(v.app), note.app);
+  latinSafe(v.title, sizeof(v.title), note.title);
+  latinSafe(v.body, sizeof(v.body), note.message);
+  return v;
+}
+
+// Экран навигации пассивен: ни подключение, ни отключение телефона отсюда не
+// делаются — только показ активных уведомлений и статус радио внизу. Управление
+// радио — в окне Phone Monitor.
+void draw_nav_screen(const NavView* prev, const NavView& v)
+{
+  auto &d = g();
+
+  // Изменилась только фаза точек внизу — перерисовываем полосу, а не кадр.
+  if (prev && prev->dotPhase >= 0 && v.dotPhase >= 0 &&
+      prev->dotPhase != v.dotPhase && sameNavViewExceptDots(*prev, v)) {
+    drawBusyDotsOnly(v.dotPhase);
+    flushDirty();
+    return;
+  }
+
+  const AncsStatus st = (AncsStatus)v.status;
+  const bool linked = v.linked;
+  const size_t n = v.count;
 
   screenHeader(d, "NAV", 38, 4);
 
   // Вторая строка — счётчик сообщений: первое число — позиция показанного
   // (1 — самое свежее), второе — сколько уведомлений сейчас активно.
   char buf[48];
-  snprintf(buf, sizeof(buf), "MESSAGE %u/%u", (unsigned)(n ? nav.sel + 1 : 0),
+  snprintf(buf, sizeof(buf), "MESSAGE %u/%u", (unsigned)(n ? v.sel + 1 : 0),
            (unsigned)n);
   d.setTextColor(UI_SUBTLE, TFT_BLACK);
   d.drawString(buf, SCREEN_CENTER_X, 74, 2);
@@ -2020,54 +2073,34 @@ void draw_nav_screen()
   }
   else
   {
-    // nav.sel отсчитывается от конца: 0 — самое свежее. Читаем ровно одно
-    // сообщение, а не копию всего кольца.
-    AncsNote note;
-    const size_t sel = nav.sel;
-    if (!ancs_get_note(note, sel))
+    if (!v.haveNote)
       return;
-    // UID запоминаем только для закреплённого просмотра: в режиме слежения
-    // экран и так показывает позицию 0, а записанный UID заставил бы его
-    // «прилипнуть» к записи, которая была свежей в момент отрисовки.
-    if (!nav.follow)
-    {
-      nav.uid = note.uid;
-      nav.uidValid = true;
-    }
 
     // Строка 1 — приложение (крупно, оранжевым), строка 2 — тема (крупно,
     // белым), дальше — блок текста сообщения с переносом по словам.
-    //
-    // Буфер должен вмещать самый длинный атрибут целиком: title/message приходят
-    // по 255 байт, а транслитерация может удлинить строку (щ → shch), поэтому
-    // запас двойной.
-    char safe[512];
-    latinSafe(safe, sizeof(safe), note.app);
     d.setTextColor(UI_SUBTLE, TFT_BLACK);
-    snprintf(buf, sizeof(buf), "%.20s", safe);
+    snprintf(buf, sizeof(buf), "%.20s", v.app);
     d.drawString(buf, SCREEN_CENTER_X, 112, 2);
 
     // Тема: до двух строк по 26 символов (Font2 size 2 — 12 px на символ, поля по
     // 24 px). Если тема уложилась в одну строку, вторая остаётся под текст.
-    latinSafe(safe, sizeof(safe), note.title);
     d.setTextColor(TFT_WHITE, TFT_BLACK);
     int titleRows = 0;
     {
       size_t from = 0;
-      const size_t total = strlen(safe);
+      const size_t total = strlen(v.title);
       while (titleRows < 2 && from < total)
       {
-        from += wrapLine(d, safe, from, total, 26, 134 + titleRows * 18, 2);
+        from += wrapLine(d, v.title, from, total, 26, 134 + titleRows * 18, 2);
         ++titleRows;
       }
     }
     const int textTop = 134 + titleRows * 18 + 12;
     drawRule(d, textTop - 12);
     // Текст сообщения: сколько строк осталось до линии статуса, шаг 16 px.
-    if (note.message[0])
+    if (v.body[0])
     {
-      latinSafe(safe, sizeof(safe), note.message);
-      const size_t total = strlen(safe);
+      const size_t total = strlen(v.body);
       size_t from = 0;
       int row = 0;
       // Сколько строк осталось до линии статуса (y=268): при одной строке темы
@@ -2075,13 +2108,13 @@ void draw_nav_screen()
       const int maxRows = (256 - textTop) / 16;
       while (from < total && row < maxRows)
       {
-        from += wrapLine(d, safe, from, total, 26, textTop + row * 16, 2);
+        from += wrapLine(d, v.body, from, total, 26, textTop + row * 16, 2);
         ++row;
       }
-      if (from < total || !note.complete)
+      if (from < total || !v.complete)
       {
         snprintf(buf, sizeof(buf), "%s%s", from < total ? "..." : "",
-                 !note.complete ? " partial" : "");
+                 !v.complete ? " partial" : "");
         d.setTextColor(UI_LABEL, TFT_BLACK);
         d.drawString(buf, SCREEN_CENTER_X, 258, 1);
       }
@@ -2092,7 +2125,7 @@ void draw_nav_screen()
       d.drawString("no text", SCREEN_CENTER_X, 180, 2);
       // Неполнота видна и без текста: «нет атрибутов» и «атрибуты пришли
       // пустыми» — разные состояния.
-      if (!note.complete)
+      if (!v.complete)
         d.drawString("partial", SCREEN_CENTER_X, 200, 1);
     }
   }
@@ -2105,17 +2138,17 @@ void draw_nav_screen()
   d.setTextColor(statusColor, TFT_BLACK);
   if (linked)
   {
-    forgetBusyLine();
+    hideBusyLine();
     d.drawString("PHONE ON", SCREEN_CENTER_X, 290, 2);
   }
   else if (st == AncsStatus::Off)
   {
-    forgetBusyLine();
+    hideBusyLine();
     d.drawString("PHONE OFF", SCREEN_CENTER_X, 290, 2);
   }
   else
   {
-    drawBusyLine(d, "PHONE", 290, TFT_ORANGE);
+    drawBusyLine(d, "PHONE", 290, TFT_ORANGE, v.dotPhase < 0 ? 0 : v.dotPhase);
   }
 
   drawSwipeHint(d, "TAP LEFT/RIGHT - MESSAGES", 320);
@@ -2124,34 +2157,86 @@ void draw_nav_screen()
   flush();
 }
 
+// Что видно в окне подключения к телефону: режим ANCS, состояние линка и данные
+// телефона. Точки мигают только пока идёт попытка — их фаза тоже часть view.
+struct PhoneView {
+  bool on = false;        // режим ANCS включён
+  uint8_t status = 0;     // AncsStatus числом
+  bool linked = false;
+  bool busy = false;
+  int8_t dotPhase = -1;
+  uint32_t upSec = 0;     // время линка
+  size_t notes = 0;
+  AncsPhoneInfo info{};
+  char name[48] = {};     // транслитерация имени: iPhone присылает кириллицу
+};
+
+bool samePhoneViewExceptDots(const PhoneView& a, const PhoneView& b) {
+  return a.on == b.on && a.status == b.status && a.linked == b.linked &&
+         a.busy == b.busy && a.upSec == b.upSec && a.notes == b.notes &&
+         strcmp(a.name, b.name) == 0 &&
+         strcmp(a.info.address, b.info.address) == 0 &&
+         a.info.mtu == b.info.mtu && a.info.addrType == b.info.addrType &&
+         a.info.typeKnown == b.info.typeKnown;
+}
+
+bool samePhoneView(const PhoneView& a, const PhoneView& b) {
+  return a.dotPhase == b.dotPhase && samePhoneViewExceptDots(a, b);
+}
+
+PhoneView phone_view(uint32_t now) {
+  PhoneView v;
+  const AncsStatus st = ancs_status();
+  v.on = ancs_is_enabled();
+  v.status = (uint8_t)st;
+  v.linked = ancs_get_connected(v.info);
+  v.busy = v.on && !v.linked && ancs_busy(st);
+  v.dotPhase = v.busy ? busyDotPhase(now) : -1;
+  if (v.linked) {
+    v.upSec = (now - v.info.sinceMs) / 1000;
+    v.notes = ancs_note_count();
+    latinSafe(v.name, sizeof(v.name), v.info.name);
+  }
+  return v;
+}
+
 // Окно подключения к телефону — модальный экран: кнопка Connect/Disconnect и
 // состояние линка. Только здесь ANCS просит радио у ELM.
-void draw_phone_screen()
+void draw_phone_screen(const PhoneView* prev, const PhoneView& v)
 {
   auto &d = g();
-  const AncsStatus st = ancs_status();
-  const bool on = ancs_is_enabled();
-  AncsPhoneInfo info;
-  const bool linked = ancs_get_connected(info);
+
+  // Изменились только мигающие точки — перерисовываем их полосу, а не весь
+  // экран: полный кадр здесь стоит ~50 мс, а фаза меняется каждые 260 мс.
+  if (prev && prev->dotPhase >= 0 && v.dotPhase >= 0 &&
+      prev->dotPhase != v.dotPhase && samePhoneViewExceptDots(*prev, v)) {
+    drawBusyDotsOnly(v.dotPhase);
+    flushDirty();
+    return;
+  }
+
+  const AncsStatus st = (AncsStatus)v.status;
+  const bool on = v.on;
+  const AncsPhoneInfo& info = v.info;
+  const bool linked = v.linked;
 
   screenHeader(d, "PHONE", 38, 4);
 
   const uint16_t statusColor = ancs_link_color(linked, st);
-  if (on && !linked && ancs_busy(st))
+  if (v.busy)
   {
     // Единственный признак «процесс жив» на этом экране: текст меняется редко,
-    // а точки идут по общему индикатору из millis().
-    drawBusyLine(d, ancs_status_text(st), 74, statusColor);
+    // а точки идут по общему индикатору.
+    drawBusyLine(d, ancs_status_text(st), 74, statusColor, v.dotPhase);
   }
   else
   {
-    forgetBusyLine();
+    hideBusyLine();
     d.setTextColor(statusColor, TFT_BLACK);
     d.drawString(on ? ancs_status_text(st) : "ANCS DISABLED", SCREEN_CENTER_X, 74, 2);
   }
 
   char buf[48];
-  char safe[48];
   if (!on)
   {
     // Выключено: одна кнопка Connect — включает режим, включает рекламу и
@@ -2175,21 +2260,19 @@ void draw_phone_screen()
 
   if (linked)
   {
-    latinSafe(safe, sizeof(safe), info.name);
-    drawField(d, "NAME", safe, 148, 166, TFT_WHITE);
+    drawField(d, "NAME", v.name, 148, 166, TFT_WHITE);
     drawField(d, "ADDRESS", info.address, 190, 208, TFT_WHITE);
 
     char up[16];
-    formatUptime(info.sinceMs, up, sizeof(up));
+    formatUptimeSec(v.upSec, up, sizeof(up));
     d.setTextColor(UI_SUBTLE, TFT_BLACK);
     snprintf(buf, sizeof(buf), "%s  MTU %u  %s",
              addrTypeText(info.typeKnown, info.addrType), (unsigned)info.mtu, up);
     d.drawString(buf, SCREEN_CENTER_X, 232, 1);
 
-    const size_t total = ancs_note_count();
     d.setTextColor(UI_LABEL, TFT_BLACK);
-    snprintf(buf, sizeof(buf), "%u notification%s captured", (unsigned)total,
-             total == 1 ? "" : "s");
+    snprintf(buf, sizeof(buf), "%u notification%s captured", (unsigned)v.notes,
+             v.notes == 1 ? "" : "s");
     d.drawString(buf, SCREEN_CENTER_X, 254, 1);
   }
   else if (on)
@@ -2248,12 +2331,37 @@ void saveDragResult() {
 }
 
 // Экран замера: состояние, живой таймер и таблица отметок 10..100 км/ч.
-// Полная перерисовка раз в 100 мс дешевле отслеживания отдельных зон; весь вывод
-// идёт в спрайт на UI-ядре.
-void draw_drag_screen() {
+// Полная перерисовка идёт не чаще 100 мс (`DragScreen::frame`): таблица и
+// сегментная строка стоят дороже, чем differ по отдельным полям, поэтому
+// разбивать кадр на прямоугольники здесь не нужно.
+// Что видно на экране замера: состояние автомата, текущая (или максимальная)
+// скорость, время, отметки и признак «данных ещё не было». Единственный вход в
+// рисование: differ сравнивает те же поля, которые попадут на панель.
+struct DragView {
+  uint8_t state = 0;    // DragState числом
+  uint8_t abort = 0;    // DragAbort: по нему текст и цвет прерванного заезда
+  uint32_t cs = 0;      // время на табло: текущее или пиковое после финиша
+  int speed = 0;        // км/ч на табло
+  bool haveData = false;  // false — строка скорости вся серая
+  bool has[DRAG_MAX_SPLITS] = {};
+  uint16_t split_cs[DRAG_MAX_SPLITS] = {};
+  uint16_t delta_cs[DRAG_MAX_SPLITS] = {};
+};
+
+bool sameDragView(const DragView& a, const DragView& b) {
+  if (a.state != b.state || a.abort != b.abort || a.cs != b.cs ||
+      a.speed != b.speed || a.haveData != b.haveData)
+    return false;
+  for (int i = 0; i < DRAG_MAX_SPLITS; i++)
+    if (a.has[i] != b.has[i] || a.split_cs[i] != b.split_cs[i] ||
+        a.delta_cs[i] != b.delta_cs[i])
+      return false;
+  return true;
+}
+
+void draw_drag_screen(const DragView& v) {
   auto& d = g();
-  DragState st = drag_state();
-  DragResult r = drag_result();
+  const DragState st = (DragState)v.state;
 
   // Заголовок экрана фиксированный: цель заранее не выбирается, а достигнутая
   // скорость выводится вместе со временем в основной строке ниже.
@@ -2266,33 +2374,25 @@ void draw_drag_screen() {
     case DragState::Armed:    stateText = "ARMED - GO!";   stateColor = TFT_GREEN;  break;
     case DragState::Running:  stateText = "RUNNING";       stateColor = TFT_GREEN;  break;
     case DragState::Finished: stateText = "DONE";          stateColor = TFT_CYAN;   break;
-    case DragState::Aborted:  stateText = drag_abort_text(r.abort); stateColor = TFT_RED; break;
+    case DragState::Aborted:
+      stateText = drag_abort_text((DragAbort)v.abort);
+      stateColor = TFT_RED;
+      break;
     default: break;
   }
   d.setTextColor(stateColor, TFT_BLACK);
   d.drawString(stateText, SCREEN_CENTER_X, 48, 2);
 
-  uint32_t shown_cs = 0;
-  if (st == DragState::Running) shown_cs = drag_elapsed_cs();
-  // После финиша оставляем максимум скорости и момент его достижения.
-  else if (st == DragState::Finished || st == DragState::Aborted) shown_cs = r.peak_cs;
   // В одной строке и текущая (или максимальная) скорость, и время: "055 - 05.35".
   // Слева всегда три разряда, справа четыре (для замеров >99 с — минуты через ':').
-  // До первого сэмпла на Drag не показываем последнее значение с Dash как живое.
-  int shown_speed = dragSampleSeen ? cur.speed_kmh : 0;
-  if (st == DragState::Finished || st == DragState::Aborted) shown_speed = r.peak_speed;
   char tbuf[16];
-  format_cs(shown_cs, tbuf, sizeof(tbuf), true);
+  format_cs(v.cs, tbuf, sizeof(tbuf), true);
   char lineBuf[32];
-  snprintf(lineBuf, sizeof(lineBuf), "%03d - %s", shown_speed, tbuf);
-  // Готовый заезд сохраняется на экране даже после sim off/потери ELM.
-  const bool haveResult =
-      (st == DragState::Finished || st == DragState::Aborted) && r.peak_speed > 0;
-  const bool haveData = dragSampleSeen || haveResult;
+  snprintf(lineBuf, sizeof(lineBuf), "%03d - %s", v.speed, tbuf);
   const uint16_t off = UI_DIM;
   const uint16_t on = st == DragState::Aborted ? TFT_RED : TFT_WHITE;
   const bool idle = st == DragState::Waiting || st == DragState::Armed;
-  draw_seg_line(d, lineBuf, SCREEN_CENTER_X, 90, on, off, !haveData, idle);
+  draw_seg_line(d, lineBuf, SCREEN_CENTER_X, 90, on, off, !v.haveData, idle);
 
   // Три равные колонки по 72 px, текст выровнен по центру каждой.
   // Таблица 216 px с полями по 72 px слева и справа — симметрия по центру экрана.
@@ -2317,18 +2417,18 @@ void draw_drag_screen() {
     int y = TABLE_FIRST_ROW_Y + i * 17;
 
     // Следующая недостигнутая отметка подсвечивается, чтобы было видно цель.
-    bool next = st == DragState::Running && !r.has[i] && (i == 0 || r.has[i - 1]);
-    uint16_t color = r.has[i] ? (next ? TFT_GREEN : TFT_WHITE) : (next ? TFT_ORANGE : UI_DIM);
+    bool next = st == DragState::Running && !v.has[i] && (i == 0 || v.has[i - 1]);
+    uint16_t color = v.has[i] ? (next ? TFT_GREEN : TFT_WHITE) : (next ? TFT_ORANGE : UI_DIM);
 
     char buf[12];
     snprintf(buf, sizeof(buf), "%d", k);
     d.setTextColor(color, TFT_BLACK);
     d.drawString(buf, COL_SPEED_X, y, 2);
 
-    if (r.has[i]) {
-      format_cs(r.split_cs[i], buf, sizeof(buf));
+    if (v.has[i]) {
+      format_cs(v.split_cs[i], buf, sizeof(buf));
       d.drawString(buf, COL_TIME_X, y, 2);
-      format_cs(r.delta_cs[i], buf, sizeof(buf));
+      format_cs(v.delta_cs[i], buf, sizeof(buf));
       d.drawString(buf, COL_SPLIT_X, y, 2);
     } else {
       d.drawString("--.--", COL_TIME_X, y, 2);
@@ -2340,6 +2440,36 @@ void draw_drag_screen() {
   drawSwipeHint(d, "DOUBLE TAP - RESET", 328);
   drawSwipeHint(d, "SWIPE L/R - DASH", 348);
   flush();
+}
+
+// Собрать view экрана замера. Источник — автомат и последний снимок: рисование
+// ничего не решает, поэтому «что видно» и «что сравниваем» — один объект.
+DragView drag_view() {
+  DragView v;
+  const DragState st = drag_state();
+  const DragResult r = drag_result();
+  v.state = (uint8_t)st;
+  v.abort = (uint8_t)r.abort;
+
+  if (st == DragState::Running) v.cs = drag_elapsed_cs();
+  // После финиша оставляем максимум скорости и момент его достижения.
+  else if (st == DragState::Finished || st == DragState::Aborted) v.cs = r.peak_cs;
+
+  // До первого сэмпла на Drag не показываем последнее значение с Dash как живое.
+  v.speed = dragSampleSeen ? cur.speed_kmh : 0;
+  if (st == DragState::Finished || st == DragState::Aborted) v.speed = r.peak_speed;
+
+  // Готовый заезд сохраняется на экране даже после sim off/потери ELM.
+  const bool haveResult =
+      (st == DragState::Finished || st == DragState::Aborted) && r.peak_speed > 0;
+  v.haveData = dragSampleSeen || haveResult;
+
+  for (int i = 0; i < DRAG_MAX_SPLITS; i++) {
+    v.has[i] = r.has[i];
+    v.split_cs[i] = r.split_cs[i];
+    v.delta_cs[i] = r.delta_cs[i];
+  }
+  return v;
 }
 
 // --- Экран поездки (Trip) --------------------------------------------------
@@ -2422,18 +2552,21 @@ constexpr int TRIP_SEG_Y = 75;     // центр цифр по вертикал�
 // Разряды и режим поля. Ведущие нули не выбрасываются: под ними остаются серые
 // нули, поэтому поле одной ширины и не читается как пустое. Золотом горит первая
 // ненулевая цифра и всё правее неё; при нулевом счётчике горит разряд десятых.
-void drawTripDistance(lgfx::LGFX_Device& d, uint32_t meters, int centerX) {
+// Пробег — процедурный seven-segment: сотни метров, то есть ровно то, что
+// видно. Десятые километра — младший разряд, поэтому метры в рисование не
+// попадают и кадр не перерисовывается от невидимых изменений.
+void drawTripDistance(lgfx::LGFX_Device& d, uint32_t dist100, int centerX) {
   uint8_t digit[4];
   bool tenths;
-  if (meters < 100000u) {
-    const uint32_t kms = meters / 1000u;   // 0…99
-    digit[0] = 0;                          // сотни всегда нуль: поле не уже
+  if (dist100 < 1000u) {
+    const uint32_t kms = dist100 / 10u;   // 0…99
+    digit[0] = 0;                         // сотни всегда нуль: поле не уже
     digit[1] = (uint8_t)((kms / 10u) % 10u);
     digit[2] = (uint8_t)(kms % 10u);
-    digit[3] = (uint8_t)((meters % 1000u) / 100u);
+    digit[3] = (uint8_t)(dist100 % 10u);
     tenths = true;
   } else {
-    uint32_t kms = meters / 1000u;
+    uint32_t kms = dist100 / 10u;
     if (kms > 9999u) kms = 9999u;   // переполнение снимает уже накопитель
     digit[0] = (uint8_t)((kms / 1000u) % 10u);
     digit[1] = (uint8_t)((kms / 100u) % 10u);
@@ -2501,99 +2634,96 @@ void formatTripTime(uint32_t ms, char* out, size_t len) {
   }
 }
 
-// Значения сетки. Номера kind общие с tripValueMissing() и таблицей TRIP_CELLS:
-// 0 — время, 1 — средняя скорость, 2 — максимальная, 3 — максимальные обороты,
-// 4 — температура, 5 — напряжение, 6 — средний расход.
-// Скорости целые км/ч без единиц, они в подписи; вольты и расход — с одной
-// десятой, как на Dash.
-void formatTripValue(int kind, const TripStats& st, char* out, size_t len) {
-  switch (kind) {
-    case 0: formatTripTime(st.engine_ms, out, len); break;
-    case 1: snprintf(out, len, "%u", (unsigned)st.avg_speed); break;
-    case 2: snprintf(out, len, "%u", (unsigned)st.max_speed); break;
-    // Обороты — просто числом, без разделителя тысяч: в плотной сетке запятая
-    // читалась бы как десятичный разделитель.
-    case 3: snprintf(out, len, "%u", (unsigned)st.max_rpm); break;
-    case 4: snprintf(out, len, "%d", (int)st.max_coolant); break;
-    case 6:
-      snprintf(out, len, "%u.%u", (unsigned)(st.avg_l100_x10 / 10u),
-               (unsigned)(st.avg_l100_x10 % 10u));
-      break;
-    default:  // 5 — MIN VOLTS
-      snprintf(out, len, "%u.%u", (unsigned)(st.min_volt_dv / 10),
-               (unsigned)(st.min_volt_dv % 10));
-      break;
-  }
-}
-
-// Значение ещё не накоплено: прочерк вместо нуля. Ноль как «максимум» выглядит
-// как показание, а не как отсутствие данных.
-bool tripValueMissing(int kind, const TripStats& st) {
-  switch (kind) {
-    case 4: return st.max_coolant <= COOLANT_NO_DATA;
-    case 5: return st.min_volt_dv == 0;
-    case 0: return st.engine_ms == 0;
-    // Расход неизвестен, пока не набралось 100 м с известным расходом или пока
-    // ЭБУ вообще не отдаёт 015E/0110. Ноль при известном расходе — честное
-    // «0.0»: двигатель работал, машина не ехала.
-    case 6: return st.fuel_dist_m < 100u || !st.hasFuel;
-    default:
-      return st.engine_ms == 0 && st.max_rpm == 0 && st.distance_m == 0;
-  }
-}
-
-// Ключ «что сейчас видно на экране». Счётчики меняются на каждом сэмпле
-// (пробег — по метрам), поэтому перерисовка идёт по видимому изображению:
-// десятая километра, секунда времени или любой из максимумов.
-struct TripDrawKey {
+// Что сейчас видно на экране поездки. Счётчики меняются на каждом сэмпле
+// (пробег — по метрам), поэтому сравнивается именно видимое изображение:
+// десятая километра, секунда времени, любой из максимумов и состояние
+// подсказки сброса. Это и ключ перерисовки, и единственный вход в рисование —
+// отдельного набора условий больше нет (docs/UI_DEV.md).
+struct TripView {
   uint32_t dist100;  // пробег в сотнях метров — то, что видно на экране
   uint32_t seconds;  // время двигателя
   uint16_t max_speed;
   uint16_t max_rpm;
   int16_t max_coolant;
   uint16_t min_volt_dv;
-  uint16_t fuel_x10;
-  bool hasFuel;      // прочерк меняется на число и при нулевом avg_l100_x10
+  uint16_t fuel_x10;    // видимый расход; 0, пока он не показывается
+  bool fuelMissing;     // «--» вместо числа: нет данных или мало расстояния
   uint8_t avg_speed;
+  uint8_t hold;         // TripHold как число: 0/1/2
 };
 
-// Источник данных (ELM/симуляция/нет связи) в ключ не входит: на экране его не
+// Источник данных (ELM/симуляция/нет связи) в view не входит: на экране его не
 // видно, а «нет данных» выражается прочерками; иначе кадр перерисовывался бы при
 // каждом переподключении адаптера.
-TripDrawKey trip_draw_key(const TripStats& st) {
-  TripDrawKey k;
-  k.dist100 = st.distance_m / 100u;
-  k.seconds = st.engine_ms / 1000u;
-  k.max_speed = st.max_speed;
-  k.max_rpm = st.max_rpm;
-  k.max_coolant = st.max_coolant;
-  k.min_volt_dv = st.min_volt_dv;
+TripView trip_view(const TripStats& st, TripHold hold) {
+  TripView v;
+  v.dist100 = st.distance_m / 100u;
+  v.seconds = st.engine_ms / 1000u;
+  v.max_speed = st.max_speed;
+  v.max_rpm = st.max_rpm;
+  v.max_coolant = st.max_coolant;
+  v.min_volt_dv = st.min_volt_dv;
   // Меньше 100 м с известным расходом на экране выглядит как «--», поэтому всё
-  // это в ключе одно состояние: иначе кадр перерисовывался бы от каждой десятой
+  // это в view одно состояние: иначе кадр перерисовывался бы от каждой десятой
   // литра, пока значение ещё не показывается.
-  k.fuel_x10 = st.fuel_dist_m < 100u ? 0 : st.avg_l100_x10;
-  k.hasFuel = st.hasFuel;
-  k.avg_speed = st.avg_speed;
-  return k;
+  v.fuelMissing = st.fuel_dist_m < 100u || !st.hasFuel;
+  v.fuel_x10 = v.fuelMissing ? 0 : st.avg_l100_x10;
+  v.avg_speed = st.avg_speed;
+  v.hold = (uint8_t)hold;
+  return v;
 }
 
-bool sameTripKey(const TripDrawKey& a, const TripDrawKey& b) {
+bool sameTripView(const TripView& a, const TripView& b) {
   return a.dist100 == b.dist100 && a.seconds == b.seconds &&
          a.max_speed == b.max_speed && a.max_rpm == b.max_rpm &&
          a.max_coolant == b.max_coolant && a.min_volt_dv == b.min_volt_dv &&
-         a.fuel_x10 == b.fuel_x10 && a.hasFuel == b.hasFuel &&
-         a.avg_speed == b.avg_speed;
+         a.fuel_x10 == b.fuel_x10 && a.fuelMissing == b.fuelMissing &&
+         a.avg_speed == b.avg_speed && a.hold == b.hold;
 }
 
-// Что нарисовано сейчас. Полный кадр — 252 КБ из PSRAM по QSPI, поэтому экран
-// перерисовывается не по таймеру, а когда меняется видимое изображение; один
-// лишний кадр нужен при входе, сбросе и смене состояния «держим для сброса».
-TripDrawKey drawnTripKey;
-bool drawnTripKeyValid = false;
-TripHold drawnTripHold = TripHold::Idle;
+// Значения сетки. Номера kind общие с tripValueMissing() и таблицей TRIP_CELLS:
+// 0 — время, 1 — средняя скорость, 2 — максимальная, 3 — максимальные обороты,
+// 4 — температура, 5 — напряжение, 6 — средний расход.
+// Скорости целые км/ч без единиц, они в подписи; вольты и расход — с одной
+// десятой, как на Dash.
+void formatTripValue(int kind, const TripView& v, char* out, size_t len) {
+  switch (kind) {
+    case 0: formatTripTime(v.seconds * 1000u, out, len); break;
+    case 1: snprintf(out, len, "%u", (unsigned)v.avg_speed); break;
+    case 2: snprintf(out, len, "%u", (unsigned)v.max_speed); break;
+    // Обороты — просто числом, без разделителя тысяч: в плотной сетке запятая
+    // читалась бы как десятичный разделитель.
+    case 3: snprintf(out, len, "%u", (unsigned)v.max_rpm); break;
+    case 4: snprintf(out, len, "%d", (int)v.max_coolant); break;
+    case 6:
+      snprintf(out, len, "%u.%u", (unsigned)(v.fuel_x10 / 10u),
+               (unsigned)(v.fuel_x10 % 10u));
+      break;
+    default:  // 5 — MIN VOLTS
+      snprintf(out, len, "%u.%u", (unsigned)(v.min_volt_dv / 10),
+               (unsigned)(v.min_volt_dv % 10));
+      break;
+  }
+}
+
+// Значение ещё не накоплено: прочерк вместо нуля. Ноль как «максимум» выглядит
+// как показание, а не как отсутствие данных.
+bool tripValueMissing(int kind, const TripView& v) {
+  switch (kind) {
+    case 4: return v.max_coolant <= COOLANT_NO_DATA;
+    case 5: return v.min_volt_dv == 0;
+    case 0: return v.seconds == 0;
+    // Расход неизвестен, пока не набралось 100 м с известным расходом или пока
+    // ЭБУ вообще не отдаёт 015E/0110. Ноль при известном расходе — честное
+    // «0.0»: двигатель работал, машина не ехала.
+    case 6: return v.fuelMissing;
+    default:
+      return v.seconds == 0 && v.max_rpm == 0 && v.dist100 == 0;
+  }
+}
 
 TripHold tripHoldState() {
-  if (screen() != Screen::Trip || !touch.pressed) return TripHold::Idle;
+  if (screen() != ui::Id::Trip || !touch.pressed) return TripHold::Idle;
   const int32_t dx = touch.x - touch.startX;
   const int32_t dy = touch.y - touch.startY;
   const int32_t adx = dx < 0 ? -dx : dx;
@@ -2627,10 +2757,9 @@ constexpr TripCell TRIP_CELLS[] = {
     {5, TRIP_COL_R, TRIP_ROW3_Y, TRIP_ROW3_LABEL_Y, "MIN VOLTS"},
 };
 
-void draw_trip_screen() {
+void draw_trip_screen(const TripView& v) {
   auto& d = g();
-  const TripStats st = trip_stats();
-  const TripHold hold = tripHoldState();
+  const TripHold hold = (TripHold)v.hold;
 
   // Заголовок постоянный, как «DRAG MOD» на экране замера: MOD — от «mode».
   screenHeader(d, "TRIP MOD", 24, 2);
@@ -2639,23 +2768,23 @@ void draw_trip_screen() {
   // замера (см. drawTripDistance()). Центр 75: цифры идут 57…93, то есть по
   // 17 px до заголовка (он доходит до 40) и до разделителя на 110 — число стоит
   // ровно посередине оставшейся полосы.
-  drawTripDistance(d, st.distance_m, SCREEN_CENTER_X);
+  drawTripDistance(d, v.dist100, SCREEN_CENTER_X);
 
   drawRule(d, 110, 70, 220);
 
   for (const TripCell& cell : TRIP_CELLS) {
     char val[16];
     uint16_t color = TFT_WHITE;
-    if (tripValueMissing(cell.kind, st)) {
+    if (tripValueMissing(cell.kind, v)) {
       snprintf(val, sizeof(val), "--");
       color = UI_LABEL;
     } else {
-      formatTripValue(cell.kind, st, val, sizeof(val));
+      formatTripValue(cell.kind, v, val, sizeof(val));
       // Красный только там, где он значит проблему: перегрев и просадка
       // питания по тем же порогам, что иконки на главном экране.
-      if (cell.kind == 4 && st.max_coolant > gSettings.coolantHigh) color = TRIP_RED;
+      if (cell.kind == 4 && v.max_coolant > gSettings.coolantHigh) color = TRIP_RED;
       if (cell.kind == 5 &&
-          st.min_volt_dv < (uint16_t)lroundf(gSettings.voltLow * 10.0f))
+          v.min_volt_dv < (uint16_t)lroundf(gSettings.voltLow * 10.0f))
         color = TRIP_RED;
     }
     d.setTextColor(color, TFT_BLACK);
@@ -2663,7 +2792,7 @@ void draw_trip_screen() {
     // Знак «°» у температуры — цветом значения, как на Dash: он часть числа, а
     // не подписи. Font4 рисует отдельный символ градуса как «?», поэтому кружок
     // дорисовывается вручную справа от цифр.
-    if (cell.kind == 4 && !tripValueMissing(4, st)) {
+    if (cell.kind == 4 && !tripValueMissing(4, v)) {
       const int w = d.textWidth(val, &fonts::Font4);
       d.drawCircle(cell.x + w / 2 + 5, cell.y - 9, 4, color);
       d.drawCircle(cell.x + w / 2 + 5, cell.y - 9, 3, color);
@@ -2683,11 +2812,6 @@ void draw_trip_screen() {
   d.drawString(holdText[(int)hold], SCREEN_CENTER_X, TRIP_HOLD_Y, 1);
   drawSwipeHint(d, "SWIPE L/R - DASH", TRIP_SWIPE_Y, UI_DIM);
 
-  // Запоминаем, что попало в кадр: следующий такт сравнит с этим ключом и не
-  // станет перерисовывать экран, пока значения не изменились.
-  drawnTripKey = trip_draw_key(st);
-  drawnTripKeyValid = true;
-  drawnTripHold = hold;
   flush();
 }
 
@@ -2788,29 +2912,32 @@ const char* diagSectorLabel(int i) {
   return labels[i];
 }
 
-// Что уже нарисовано в секторах и в центре. Сравнение идёт по готовой строке,
-// проценту дуги и цвету: перерисовка нужна только когда картинка действительно
-// меняется, а не на каждый снимок OBD.
-struct DiagCache {
-  bool valid = false;   // false — нарисовать всё заново
+// Что сейчас видно на экране диагностики: по сектору — готовая строка, цвет и
+// процент дуги, плюс состояние связи и картинка центра. Это одновременно ключ
+// перерисовки и вход в рисование: differ сравнивает view, а не отдельный кэш,
+// который надо не забыть обновить (docs/UI_DEV.md). Готовые строки здесь не
+// случайно: экран диагностики перерисовывается посекторно, и сравнивать надо
+// именно то, что попадёт на панель.
+struct DiagView {
   char text[DIAG_SECTOR_COUNT][12] = {};
-  uint16_t color[DIAG_SECTOR_COUNT] = {};   // цвет значения (у температуры/вольт — по порогам)
+  uint16_t color[DIAG_SECTOR_COUNT] = {};  // цвет значения (у температуры/вольт — по порогам)
   uint8_t pct[DIAG_SECTOR_COUNT] = {};
-  bool centerValid = false;
-  bool hintValid = false;
-  uint8_t hintLink = 0;   // состояние связи, для которого нарисованы подсказки
-  uint8_t dtcKey = 0;   // 0 — не рисовалось, дальше diagDtcKind
-  uint8_t dtcCount = 0;
+  uint8_t link = 0;     // 0 — нет связи, 1 — ELM, 2 — симуляция
+  uint8_t dtcKind = 0;  // как в diagDtcKind(): 1…5
+  uint8_t dtcCount = 0; // сколько кодов показано/есть
   uint16_t dtcCodes[4] = {};
 };
-DiagCache diagCache;
-bool diagStaticDrawn = false;
 
-// Сброс кэша: экран перерисовать целиком. Нужен при входе на экран (в спрайте
-// ещё лежит предыдущий экран) и после правки настроек — от них зависят цвета.
-void diagInvalidate() {
-  diagStaticDrawn = false;
-  diagCache = DiagCache();
+bool sameDiagView(const DiagView& a, const DiagView& b) {
+  if (a.link != b.link || a.dtcKind != b.dtcKind || a.dtcCount != b.dtcCount)
+    return false;
+  for (int i = 0; i < DIAG_SECTOR_COUNT; i++)
+    if (a.color[i] != b.color[i] || a.pct[i] != b.pct[i] ||
+        strcmp(a.text[i], b.text[i]) != 0)
+      return false;
+  for (int i = 0; i < 4; i++)
+    if (a.dtcCodes[i] != b.dtcCodes[i]) return false;
+  return true;
 }
 
 // Дуга сектора со скруглёнными концами: fillArc концы не скругляет, кружки по
@@ -2861,7 +2988,7 @@ void draw_diag_static() {
   d.fillScreen(TFT_BLACK);
   d.drawCircle(SCREEN_CENTER_X, SCREEN_CENTER_Y, DIAG_CENTER_R, UI_RULE);
   for (int i = 0; i < DIAG_SECTOR_COUNT; i++) diagArcBase(i);
-  needFullFlush = true;
+  ui::request_full_frame();
 }
 
 // Значение одного сектора: строка, доля для дуги и цвет. Диапазоны подобраны
@@ -2967,11 +3094,9 @@ bool diagTakeDtc(ElmDtcInfo& out) {
   return elm_get_dtc(out);
 }
 
-void draw_diag_center(bool dtcLive) {
+void draw_diag_center(const DiagView& v) {
   auto& d = g();
-  ElmDtcInfo dtc;
-  const bool haveDtc = diagTakeDtc(dtc);
-  const uint8_t kind = diagDtcKind(dtcLive, haveDtc, dtc);
+  const uint8_t kind = v.dtcKind;
 
   d.fillCircle(SCREEN_CENTER_X, SCREEN_CENTER_Y, DIAG_CENTER_R - 1, TFT_BLACK);
   d.drawCircle(SCREEN_CENTER_X, SCREEN_CENTER_Y, DIAG_CENTER_R, UI_RULE);
@@ -2998,10 +3123,10 @@ void draw_diag_center(bool dtcLive) {
 
   // Коды — сеткой 2×2 под статусом, тем же шрифтом Font2. Что не влезло,
   // показывает счётчик. Непарный последний код центрируется.
-  const uint8_t shown = (kind == 4) ? (dtc.count > 4 ? 4 : dtc.count) : 0;
+  const uint8_t shown = (kind == 4) ? (v.dtcCount > 4 ? 4 : v.dtcCount) : 0;
   for (uint8_t i = 0; i < shown; i++) {
     char code[8];
-    formatDtcCode(dtc.codes[i], code, sizeof(code));
+    formatDtcCode(v.dtcCodes[i], code, sizeof(code));
     const bool rowEnds = (i + 1 >= shown);           // последний код в наборе
     const bool oddRow = ((i / 2) * 2 + 2 > shown);   // в его ряду только один
     int x;
@@ -3011,9 +3136,9 @@ void draw_diag_center(bool dtcLive) {
     d.setTextColor(TFT_WHITE, TFT_BLACK);
     d.drawString(code, x, y, 2);
   }
-  if (shown && dtc.count > shown) {
+  if (shown && v.dtcCount > shown) {
     char buf[16];
-    snprintf(buf, sizeof(buf), "+%u MORE", (unsigned)(dtc.count - shown));
+    snprintf(buf, sizeof(buf), "+%u MORE", (unsigned)(v.dtcCount - shown));
     d.setTextColor(UI_LABEL, TFT_BLACK);
     // Отступ от нижнего ряда кодов: нижняя точка строки (+66) остаётся внутри
     // круга r=90.
@@ -3078,84 +3203,77 @@ void draw_diag_hints(uint8_t link) {
   d.drawString(swipeText, SCREEN_CENTER_X, y2, &fonts::Font0);
 }
 
-void draw_diag_screen() {
-  if (!diagStaticDrawn) {
-    draw_diag_static();
-    diagStaticDrawn = true;
-    diagCache = DiagCache();
-  }
-
+// Собрать view экрана диагностики: ровно то, что видно. Источник данных
+// (адаптер, симуляция, DTC) спрашивается здесь один раз, чтобы ключ и рисование
+// не разошлись.
+DiagView diag_view() {
+  DiagView v;
   const bool simMode = sim_is_active();
   const bool linked = elm_is_connected();
   const bool live = simMode || linked;
-  const uint8_t link = simMode ? 2 : (linked ? 1 : 0);
+  v.link = simMode ? 2 : (linked ? 1 : 0);
   // DTC приходит только от реального адаптера (Mode 03). В симуляции ответа
   // нет, поэтому центр показывает "DTC N/A" — если только состояние не задано
   // вручную командой "sim dtc ...", тогда оно считается живым.
   const bool dtcLive = linked || sim_is_dtc_overridden();
 
   for (int i = 0; i < DIAG_SECTOR_COUNT; i++) {
-    char text[12];
-    uint16_t color;
     float frac;
-    diagSectorValue(i, live, text, sizeof(text), frac, color);
-    const uint8_t pct = (uint8_t)lroundf(frac * 100.0f);
-    const float a0 = diagSectorFrom(i);
-    const float a1 = diagSectorTo(i);
+    diagSectorValue(i, live, v.text[i], sizeof(v.text[i]), frac, v.color[i]);
+    v.pct[i] = (uint8_t)lroundf(frac * 100.0f);
+  }
 
-    if (!diagCache.valid || strcmp(text, diagCache.text[i]) != 0 ||
-        color != diagCache.color[i]) {
-      draw_diag_block(i, text, color);
-      snprintf(diagCache.text[i], sizeof(diagCache.text[i]), "%s", text);
-      diagCache.color[i] = color;
+  ElmDtcInfo dtc;
+  const bool haveDtc = diagTakeDtc(dtc);
+  v.dtcKind = diagDtcKind(dtcLive, haveDtc, dtc);
+  v.dtcCount = v.dtcKind == 4 ? dtc.count : 0;
+  for (uint8_t i = 0; i < 4; i++)
+    v.dtcCodes[i] = i < v.dtcCount ? dtc.codes[i] : (uint16_t)0;
+  return v;
+}
+
+// Нарисовать экран по view. prev == nullptr — кадр с нуля: сначала статика, затем
+// всё остальное. Иначе каждый сектор, подсказки и центр обновляются только при
+// изменении своего куска картинки: снимок OBD приходит 10 раз в секунду, а
+// меняется в нём обычно одно-два значения.
+void draw_diag_screen(const DiagView* prev, const DiagView& v) {
+  const bool fresh = prev == nullptr;
+  if (fresh) draw_diag_static();
+
+  for (int i = 0; i < DIAG_SECTOR_COUNT; i++) {
+    if (fresh || strcmp(prev->text[i], v.text[i]) != 0 ||
+        prev->color[i] != v.color[i]) {
+      draw_diag_block(i, v.text[i], v.color[i]);
     }
 
-    if (!diagCache.valid || pct != diagCache.pct[i]) {
+    if (fresh || prev->pct[i] != v.pct[i]) {
       // Сначала приглушённая дуга на весь сектор, затем яркая на долю значения:
       // так уменьшение значения не оставляет старых пикселей.
+      const float a0 = diagSectorFrom(i);
+      const float a1 = diagSectorTo(i);
       diagArcBase(i);
-      diagArcSpan(a0, a0 + (a1 - a0) * ((float)pct / 100.0f), color);
+      diagArcSpan(a0, a0 + (a1 - a0) * ((float)v.pct[i] / 100.0f), v.color[i]);
       // Дуга с каплями выходит за углы сектора на радиус капли, поэтому
       // «грязный» прямоугольник считается по расширенным границам — ровно тем
       // же, что и стирание в diagArcBase(), иначе на панели останется кайма.
       markRingDirty(a0 - DIAG_ARC_ERASE_PAD_DEG, a1 + DIAG_ARC_ERASE_PAD_DEG,
                     DIAG_ARC_R_IN - DIAG_ARC_CAP, DIAG_ARC_R_OUT + DIAG_ARC_CAP,
                     DIAG_ARC_CAP + 1);
-      diagCache.pct[i] = pct;
     }
   }
 
-  // Подсказки в нижнем слоте зависят только от состояния связи, поэтому
-  // перерисовываются при его смене и при полной перерисовке экрана.
-  if (!diagCache.hintValid || diagCache.hintLink != link) {
-    draw_diag_hints(link);
-    diagCache.hintValid = true;
-    diagCache.hintLink = link;
-  }
+  // Подсказки в нижнем слоте зависят только от состояния связи.
+  if (fresh || prev->link != v.link) draw_diag_hints(v.link);
 
-  // Центр обновляется по «ключу картинки»: статус, число кодов, сами коды и
-  // состояние связи. Обновление раз в 250 мс снимок не меняет, поэтому лишних
-  // перерисовок круга не будет.
-  ElmDtcInfo dtc;
-  const bool haveDtc = diagTakeDtc(dtc);
-  const uint8_t kind = diagDtcKind(dtcLive, haveDtc, dtc);
-  const uint8_t count = kind == 4 ? dtc.count : 0;
-  bool centerChanged = !diagCache.centerValid || diagCache.dtcKey != kind ||
-                       diagCache.dtcCount != count;
+  // Центр — по «ключу картинки»: статус, число кодов и сами коды.
+  bool centerChanged = fresh || prev->dtcKind != v.dtcKind ||
+                       prev->dtcCount != v.dtcCount;
   if (!centerChanged) {
-    for (uint8_t i = 0; i < 4 && i < count; i++)
-      if (diagCache.dtcCodes[i] != dtc.codes[i]) centerChanged = true;
-  }
-  if (centerChanged) {
-    draw_diag_center(dtcLive);
-    diagCache.centerValid = true;
-    diagCache.dtcKey = kind;
-    diagCache.dtcCount = count;
     for (uint8_t i = 0; i < 4; i++)
-      diagCache.dtcCodes[i] = i < count ? dtc.codes[i] : (uint16_t)0;
+      if (prev->dtcCodes[i] != v.dtcCodes[i]) centerChanged = true;
   }
+  if (centerChanged) draw_diag_center(v);
 
-  diagCache.valid = true;
   flushDirty();
 }
 
@@ -3163,9 +3281,38 @@ void draw_diag_screen() {
 // Данные устройства (название и модель), идентификация платы, дата сборки,
 // состояние карты и кнопка WEB. Настройки правятся только в веб-форме.
 
-void draw_about_screen() {
+// Что видно на About: строки платы/дисплея постоянны, а меняются карта и кнопка
+// WEB (она же показывает состояние переключения радио).
+struct AboutView {
+  bool webOn = false;
+  bool webBusy = false;
+  bool webRequested = false;  // true — включаем, false — выключаем
+  bool sdReady = false;
+  char sdLabel[16] = {};
+  char webLine[40] = {};      // SSID или "WEB DISABLED"
+};
+
+bool sameAboutView(const AboutView& a, const AboutView& b) {
+  return a.webOn == b.webOn && a.webBusy == b.webBusy &&
+         a.webRequested == b.webRequested && a.sdReady == b.sdReady &&
+         strcmp(a.sdLabel, b.sdLabel) == 0 &&
+         strcmp(a.webLine, b.webLine) == 0;
+}
+
+AboutView about_view() {
+  AboutView v;
+  v.webOn = web_is_enabled();
+  v.webBusy = web_is_busy();
+  v.webRequested = web_is_requested();
+  v.sdReady = storage_sd_ready();
+  snprintf(v.sdLabel, sizeof(v.sdLabel), "%s", storage_sd_label().c_str());
+  snprintf(v.webLine, sizeof(v.webLine), "%s",
+           v.webOn ? web_ap_ssid().c_str() : "WEB DISABLED");
+  return v;
+}
+
+void draw_about_screen(const AboutView& v) {
   auto& d = g();
-  const bool webOn = web_is_enabled();
   screenHeader(d, "ABOUT", 34, 2);
   d.setTextColor(TFT_GREEN, TFT_BLACK);
   d.drawString("SmartDash", SCREEN_CENTER_X, 68, 2);
@@ -3184,26 +3331,24 @@ void draw_about_screen() {
   d.drawString(__DATE__ " " __TIME__, 302, 192, 1);
   // Строка карты: без неё непонятно, почему журналы пустые. NO CARD — красный,
   // как и признак проблемы; рабочая карта — обычный белый.
-  const bool sdOn = storage_sd_ready();
-  d.setTextColor(sdOn ? TFT_WHITE : 0xF800, TFT_BLACK);
-  d.drawString(storage_sd_label().c_str(), 302, 220, 1);
-  aboutSdShown = sdOn;
+  d.setTextColor(v.sdReady ? TFT_WHITE : 0xF800, TFT_BLACK);
+  d.drawString(v.sdLabel, 302, 220, 1);
 
   drawRule(d, 244);
   d.setTextDatum(middle_center);
   d.setTextColor(UI_LABEL, TFT_BLACK);
-  d.drawString(webOn ? web_ap_ssid().c_str() : "WEB DISABLED", SCREEN_CENTER_X, 264, 1);
+  d.drawString(v.webLine, SCREEN_CENTER_X, 264, 1);
 
   // Единственный интерактивный элемент экрана: радио включается только по тапу.
   // Поднятие AP занимает сотни мс и делается в отдельной задаче, поэтому есть
   // промежуточное состояние — иначе кажется, что тап не сработал.
-  const bool webBusy = web_is_busy();
-  const uint16_t btnBg = webBusy ? UI_BUSY_BG : (webOn ? UI_OK_BG : UI_DIM);
+  const uint16_t btnBg =
+      v.webBusy ? UI_BUSY_BG : (v.webOn ? UI_OK_BG : UI_DIM);
   d.fillRoundRect(WEB_BTN.x, WEB_BTN.y, WEB_BTN.w, WEB_BTN.h, 8, btnBg);
-  d.setTextColor(webBusy ? TFT_BLACK : (webOn ? TFT_GREEN : TFT_BLACK), btnBg);
+  d.setTextColor(v.webBusy ? TFT_BLACK : (v.webOn ? TFT_GREEN : TFT_BLACK), btnBg);
   const char* btnText =
-      webBusy ? (web_is_requested() ? "WEB STARTING..." : "WEB STOPPING...")
-              : (webOn ? "WEB ON - TAP TO DISABLE" : "WEB OFF - TAP TO ENABLE");
+      v.webBusy ? (v.webRequested ? "WEB STARTING..." : "WEB STOPPING...")
+                : (v.webOn ? "WEB ON - TAP TO DISABLE" : "WEB OFF - TAP TO ENABLE");
   d.drawString(btnText, WEB_BTN.x + WEB_BTN.w / 2, WEB_BTN.y + WEB_BTN.h / 2, 1);
 
   drawSwipeHint(d, "SWIPE UP - BACK", 340);
@@ -3225,20 +3370,21 @@ void handle_nav_double_tap(int32_t x)
     nav.pin(n - 1);  // самое старое
   else
     nav.followFresh();  // самое свежее
-  navScreenDirty = true;
   SD_LOG("[UI] nav double tap -> pos %u/%u follow=%d\n", (unsigned)nav.sel,
          (unsigned)n, (int)nav.follow);
 }
 
 void handle_tap(int32_t x, int32_t y) {
-  if (screen() == Screen::About) {
+  if (screen() == ui::Id::About) {
     if (WEB_BTN.contains(x, y)) {
       web_set_enabled(!web_is_enabled());
-      draw_about_screen();
+      // Кнопка рисуется по view: достаточно попросить экран собрать кадр заново,
+      // и он сам увидит «WEB STARTING...» в этом же такте.
+      ui::screen_for(ui::Id::About).invalidate();
     }
     return;
   }
-  if (screen() == Screen::Nav)
+  if (screen() == ui::Id::Nav)
   {
     // Листание уведомлений тапами по половинам экрана: слева — предыдущее
     // (более старое), справа — следующее (к свежим).
@@ -3251,7 +3397,6 @@ void handle_tap(int32_t x, int32_t y) {
       if (nav.sel + 1 < n)
       {
         nav.sel++;
-        navScreenDirty = true;
       }
     }
     else
@@ -3259,19 +3404,18 @@ void handle_tap(int32_t x, int32_t y) {
       if (nav.sel > 0)
       {
         nav.sel--;
-        navScreenDirty = true;
       }
     }
     // Слежение выключается, пока выбрано не самое свежее, и включается на
     // позиции 0. pin() заодно фиксирует UID выбранного сообщения, иначе
-    // draw_nav_screen() вернул бы позицию к прежнему.
+    // nav_view() вернул бы позицию к прежнему.
     if (nav.sel == 0)
       nav.followFresh();
     else
       nav.pin(nav.sel);
     return;
   }
-  if (screen() == Screen::PhoneConnect)
+  if (screen() == ui::Id::PhoneConnect)
   {
     const bool on = ancs_is_enabled();
     if (PHONE_BTN.contains(x, y))
@@ -3289,24 +3433,27 @@ void handle_tap(int32_t x, int32_t y) {
         ancs_set_enabled(true);
         ancs_connect_saved();
       }
-      phoneScreenDirty = true;
+      // Кадр соберётся сам: экран сравнит view и увидит новый режим.
+      ui::screen_for(ui::Id::PhoneConnect).invalidate();
     }
     return;
   }
 
-  if (screen() != Screen::ElmConnect) return;
+  if (screen() != ui::Id::ElmConnect) return;
 
   if (ELM_SCAN_BTN.contains(x, y)) {
     if (elm_is_paused())
     {
       // Радио держит телефон: тап по Scan переключает обратно на ELM327.
       ancs_set_enabled(false);
-      elm_screen_dirty = true;
+      ui::screen_for(ui::Id::ElmConnect).invalidate();
       return;
     }
     connectTarget = "";
     elm_start_scan();
-    elm_screen_dirty = true;
+    // Текст статуса берётся из connectTarget и elm_status(): differ поймает
+    // это сам, invalidate() нужен только чтобы список стёрся сразу.
+    ui::screen_for(ui::Id::ElmConnect).invalidate();
     return;
   }
   // Подключённый адаптер показывается как информация: тапы по области списка
@@ -3319,7 +3466,7 @@ void handle_tap(int32_t x, int32_t y) {
     if (row < (int)n) {
       connectTarget = entries[row].address;
       elm_connect(connectTarget);
-      elm_screen_dirty = true;
+      ui::screen_for(ui::Id::ElmConnect).invalidate();
     }
   }
 }
@@ -3332,19 +3479,20 @@ void resetDragRun() {
   dragSampleSeen = false;
   elm_set_race_mode(elm_is_connected());
   lastDragState = drag_state();
-  dragScreenDirty = true;
   storage_log("DRAG RESET");
-  draw_drag_screen();
+  // Кадр соберётся в этом же такте: poll_touch() идёт до вызова экрана в
+  // ui_loop(), а invalidate() сдвигает отсчёт таймера и сбрасывает drawn-копию.
+  ui::screen_for(ui::Id::Drag).invalidate();
 }
 
 // Удержание на экране поездки: палец больше TRIP_HOLD_MS в любой точке экрана
 // сбрасывает счётчики. Отдельного тап-обработчика нет.
 void resetTripRun() {
   trip_reset();
-  // Кадр рисуется здесь же, и draw_trip_screen() оставляет актуальный
-  // drawnTripKey: ui_loop() в этом такте увидит совпадение и не выведет второй
-  // полный кадр (252 КБ по QSPI).
-  draw_trip_screen();
+  // Кадр перерисуется в этом же такте: poll_touch() идёт до вызова экрана в
+  // ui_loop(), а invalidate() заставляет его собрать view заново. Отдельный
+  // немедленный кадр дал бы вторую полную передачу 252 КБ по QSPI.
+  ui::screen_for(ui::Id::Trip).invalidate();
 }
 
 // Опрос CST816S. Свайп >=60 px за 1 с:
@@ -3381,30 +3529,30 @@ void poll_touch() {
       // наполовину виден, и подготовка в него была бы видна глазом.
       if (now - touch.startedAt < 1000 && now - touch.lastClick > 150 &&
           carousel.phase == CarouselAnim::Phase::Idle) {
-        Screen target = screen();
+        ui::Id target = screen();
         bool vertical = ady >= SWIPE_MIN_PX && ady > adx * SWIPE_RATIO;
         bool horizontal = adx >= SWIPE_MIN_PX && adx > ady * SWIPE_RATIO &&
-                          screen() != Screen::ElmConnect && screen() != Screen::About &&
-                          screen() != Screen::PhoneConnect;
+                          screen() != ui::Id::ElmConnect && screen() != ui::Id::About &&
+                          screen() != ui::Id::PhoneConnect;
 
-        if (vertical && dy < 0 && screen() == Screen::Dash) {
-          target = Screen::ElmConnect;
-        } else if (vertical && dy > 0 && screen() == Screen::Dash) {
-          target = Screen::About;
+        if (vertical && dy < 0 && screen() == ui::Id::Dash) {
+          target = ui::Id::ElmConnect;
+        } else if (vertical && dy > 0 && screen() == ui::Id::Dash) {
+          target = ui::Id::About;
         }
-        else if (vertical && dy < 0 && screen() == Screen::Nav)
+        else if (vertical && dy < 0 && screen() == ui::Id::Nav)
         {
-          target = Screen::PhoneConnect;
+          target = ui::Id::PhoneConnect;
         }
-        else if (vertical && dy < 0 && screen() == Screen::About)
+        else if (vertical && dy < 0 && screen() == ui::Id::About)
         {
-          target = Screen::Dash;
+          target = ui::Id::Dash;
         }
-        else if (vertical && dy > 0 && screen() == Screen::ElmConnect)
+        else if (vertical && dy > 0 && screen() == ui::Id::ElmConnect)
         {
           target = screenState.elmReturn;
         }
-        else if (vertical && dy > 0 && screen() == Screen::PhoneConnect)
+        else if (vertical && dy > 0 && screen() == ui::Id::PhoneConnect)
         {
           target = screenState.phoneReturn;
         }
@@ -3453,7 +3601,7 @@ void poll_touch() {
   // так палец сначала видит подсказку RELEASE NOW, а увести палец в сторону до
   // отпускания — значит передумать. Условие пересчитывается по конечному
   // положению пальца, поэтому «отмена» работает буквально.
-  if (screen() == Screen::Trip && now - touch.startedAt >= TRIP_HOLD_MS &&
+  if (screen() == ui::Id::Trip && now - touch.startedAt >= TRIP_HOLD_MS &&
       adx < TRIP_HOLD_SHIFT && ady < TRIP_HOLD_SHIFT) {
     // Касание не должно заодно засчитаться тапом и попасть в серию двойных.
     touch.lastTapAt = 0;
@@ -3463,11 +3611,11 @@ void poll_touch() {
     resetTripRun();
     return;
   }
-  if (isTap && screen() != Screen::Drag && screen() != Screen::Nav) {
+  if (isTap && screen() != ui::Id::Drag && screen() != ui::Id::Nav) {
     touch.lastTapAt = 0;
     touch.lastTapLeft = false;
   }
-  if (isTap && screen() == Screen::Drag && secondTap) {
+  if (isTap && screen() == ui::Id::Drag && secondTap) {
     // Второй тап за 400 мс — сброс замера. Третий не продолжает серию.
     touch.lastTapAt = 0;
     touch.lastClick = now;
@@ -3475,7 +3623,7 @@ void poll_touch() {
     resetDragRun();
     return;
   }
-  if (isTap && screen() == Screen::Nav && secondTap && sameHalf) {
+  if (isTap && screen() == ui::Id::Nav && secondTap && sameHalf) {
     // Nav: двойной тап — прыжок к краю списка. Одиночный тап листает по
     // одному, поэтому без этой ветки серия просто сдвинула бы экран на две
     // записи вместо перехода к самому свежему.
@@ -3504,9 +3652,9 @@ void poll_button() {
   if (level && !last && millis() - touch.lastClick > 250) {
     touch.lastClick = millis();
     SD_LOGln("[UI] button press");
-    bool modal = screen() == Screen::ElmConnect || screen() == Screen::About ||
-                 screen() == Screen::PhoneConnect;
-    Screen target = modal ? Screen::Dash : otherMainScreen(screen());
+    bool modal = screen() == ui::Id::ElmConnect || screen() == ui::Id::About ||
+                 screen() == ui::Id::PhoneConnect;
+    ui::Id target = modal ? ui::Id::Dash : otherMainScreen(screen());
     switchScreen(target);
   }
   last = level;
@@ -3522,65 +3670,32 @@ void poll_button() {
 // Задний экран готовится целиком до начала движения: иначе второй экран
 // пришлось бы рисовать уже на глазах.
 
-// Собрать сдвинутый кадр в произвольную цель. Передний кадр стоит в offset,
-// задний — вплотную к нему с той стороны, откуда он приезжает: при off < 0
-// справа (W+off), при off > 0 слева (off-W). Каждый выводится только своей
-// видимой частью, поэтому за кадр уходят те же ~360 строк, что и у полного
-// кадра, а не 720.
-template <typename T>
-void carouselDrawTo(T& disp) {
-  const int32_t off = constrain(carousel.offset, -(int32_t)SCREEN_WIDTH,
-                                (int32_t)SCREEN_WIDTH);
-  disp.clearClipRect();
-  if (off == 0) {
-    frontSprite->pushSprite(&disp, 0, 0);
-    return;
-  }
+// Собрать сдвинутый кадр: механика двух спрайтов и обрезка видимых половин
+// живёт в композиторе (ui_compositor.cpp). Здесь остаётся только текущее
+// смещение анимации.
+void carouselDraw() { ui::carousel_blit(display_get(), carousel.offset); }
 
-  // Передний кадр: видимая часть [max(0,off), min(W, off+W)).
-  const int32_t fx0 = max((int32_t)0, off);
-  const int32_t fx1 = min((int32_t)SCREEN_WIDTH, off + SCREEN_WIDTH);
-  if (fx1 > fx0) {
-    disp.setClipRect(fx0, 0, fx1 - fx0, SCREEN_HEIGHT);
-    frontSprite->pushSprite(&disp, off, 0);
-  }
-
-  // Задний кадр: вплотную к переднему.
-  const int32_t backX = off > 0 ? off - SCREEN_WIDTH : SCREEN_WIDTH + off;
-  const int32_t bx0 = max((int32_t)0, backX);
-  const int32_t bx1 = min((int32_t)SCREEN_WIDTH, backX + SCREEN_WIDTH);
-  if (bx1 > bx0) {
-    disp.setClipRect(bx0, 0, bx1 - bx0, SCREEN_HEIGHT);
-    backSprite->pushSprite(&disp, backX, 0);
-  }
-  disp.clearClipRect();
-}
-
-void carouselDraw() { carouselDrawTo<lgfx::LGFX_Device>(display_get()); }
-
-// Сбросить кэши отрисовки: следующий кадр перерисуется с нуля.
+// Сбросить состояние отрисовки: следующий кадр соберётся с нуля. Вызывается
+// перед отрисовкой кадра в задний спрайт и после обмена спрайтов: экраны
+// перестают «знать», что нарисовано, потому что рисуют уже в другом буфере.
 void resetDrawCaches() {
-  static_drawn = false;
-  invalidateWidgetCache();
   // Полоса точек больше не описывает панель: экран будет собран заново.
-  forgetBusyLine();
-  tripScreenDirty = true;
-  drawnTripKeyValid = false;
+  hideBusyLine();
+  for (uint8_t i = 0; i < (uint8_t)ui::Id::Count; i++)
+    ui::screen_for((ui::Id)i).invalidate();
 }
 
 // Вход на экран кроме отрисовки включает побочные эффекты: Drag начинает замер
 // и включает race-режим, Diag включает опрос DTC. Такие кадры нельзя держать
 // в кэше заднего спрайта: повторный вход обязан выполнить эффекты заново.
-bool screenHasEntryEffects(Screen s) {
-  return s == Screen::Drag || s == Screen::Diag || s == Screen::ElmConnect;
-}
+bool screenHasEntryEffects(ui::Id s) { return ui::screen_for(s).entryEffects(); }
 
 // Подготовить второй экран в заднем спрайте. Состояние экрана не меняется:
 // рисуем «как будто» мы уже на нём. Кэши виджетов при этом портятся (draw_*
 // пишут в них то, что попало в задний спрайт), поэтому перед отрисовкой их
 // сбрасывают, а после — сбрасывают ещё раз, уже под передний.
-void carouselPrepare(Screen to) {
-  if (!canvas_ok) return;
+void carouselPrepare(ui::Id to) {
+  if (!ui::compositor_ready()) return;
   carousel.backDrawn = false;
   // Кадр уже лежит в заднем спрайте (обратный свайп после предыдущего) — он
   // снят с этого же экрана и не устарел, если прошло немного времени.
@@ -3592,12 +3707,11 @@ void carouselPrepare(Screen to) {
   }
   resetDrawCaches();
 
-  drawSprite = backSprite;
-  frameSilent = true;   // flush()/flushDirty() из draw_* не должны лезть на панель
+  // Кадр собирается в задний спрайт и молчит: flush()/flushDirty() из draw_*
+  // на панель не попадут, её выведет carouselDraw() после подготовки.
+  ui::begin_frame(ui::back_canvas(), true, true);
   drawScreenFrame(to);
-  frameSilent = false;
-  drawSprite = nullptr;
-  // После отрисовки кэши описывают уже задний экран.
+  ui::target_front();
   carousel.backDrawn = true;
   if (!screenHasEntryEffects(to)) {
     carousel.backValid = true;
@@ -3612,12 +3726,10 @@ void carouselPrepare(Screen to) {
 // Начать переход. Возвращает false, если анимация для этого перехода не
 // положена: крутится только карусель (Dash, Trip, Drag, Diag, Nav); модальные
 // экраны и About едут вбок.
-bool carouselBegin(Screen from, Screen to, int dir) {
-  auto inCarousel = [](Screen s) {
-    return s == Screen::Dash || s == Screen::Trip || s == Screen::Drag ||
-           s == Screen::Diag || s == Screen::Nav;
-  };
-  if (!inCarousel(from) || !inCarousel(to) || !canvas_ok) return false;
+bool carouselBegin(ui::Id from, ui::Id to, int dir) {
+  if (!ui::screen_for(from).inCarousel() || !ui::screen_for(to).inCarousel() ||
+      !ui::compositor_ready())
+    return false;
 
   // Сначала побочные эффекты ухода со старого экрана, потом отрисовка нового:
   // иначе drag_cancel() снял бы режим race уже после того, как Diag его включил.
@@ -3653,9 +3765,7 @@ bool carouselStep() {
   if (carousel.offset == target) {
     // Доехали. Меняем спрайты местами: приезжавший экран становится передним,
     // и обычный путь снова работает без швов.
-    LGFX_Sprite* t = frontSprite;
-    frontSprite = backSprite;
-    backSprite = t;
+    ui::swap_canvases();
     carousel.offset = 0;
     carouselDraw();          // показать новый экран целиком
     // В заднем спрайте остался кадр, с которого уехали: обратный свайп покажет
@@ -3683,80 +3793,128 @@ bool carouselStep() {
   return true;
 }
 
-// Нарисовать кадр одного экрана в текущий спрайт вместе с побочными эффектами
-// входа. Анимации карусели нужно нарисовать второй экран заранее, в задний
-// спрайт, ещё до начала движения.
-void drawScreenFrame(Screen s) {
-  if (s == Screen::ElmConnect) {
-    connectTarget = "";
-    elm_screen_dirty = false;
-    last_elm_draw = millis();
-    // RSSI живого линка опрашиваем только пока экран открыт: HCI-команда встаёт
-    // в очередь рядом с запросами OBD и на главном экране лишняя.
-    elm_set_rssi_watch(true);
-    // Поиск и подключение живут в elmTask и продолжаются при любой навигации:
-    // открытие экрана не сбрасывает состояние сканера.
-    draw_elm_screen();
-  } else if (s == Screen::Drag) {
-    drag_begin();
-    dragSampleSeen = false;
-    elm_set_race_mode(elm_is_connected());
-    lastDragState = drag_state();
-    dragScreenDirty = false;
-    lastDragDraw = millis();
-    draw_drag_screen();
-  } else if (s == Screen::Trip) {
-    // Экран поездки не меняет профиль опроса: ему нужны те же обороты,
-    // скорость, температура, напряжение и (реже) расход, что и главному экрану.
-    // Кадр рисуется здесь же и оставляет актуальный drawnTripKey, поэтому флаг
-    // valid не сбрасываем: иначе ui_loop() вывел бы второй полный кадр.
-    tripScreenDirty = false;
-    draw_trip_screen();
-  } else if (s == Screen::Diag) {
-    // Race и diag взаимно исключаются в elmTask: race важнее для замера.
-    elm_set_diag_mode(true);
-    diagScreenDirty = false;
-    lastDiagDraw = millis();
-    // В спрайте лежит предыдущий экран, поэтому статика и кэш значений
-    // сбрасываются: иначе первый кадр Diag будет собран из чужих пикселей.
-    diagInvalidate();
-    draw_diag_screen();
-  } else if (s == Screen::About) {
-    draw_about_screen();
-  } else if (s == Screen::Nav) {
-    navScreenDirty = false;
-    last_nav_draw = millis();
-    draw_nav_screen();
-  } else if (s == Screen::PhoneConnect) {
-    phoneScreenDirty = false;
-    last_phone_draw = millis();
-    draw_phone_screen();
-  } else {
-    ui_show_dash();
-  }
+// Нарисовать кадр одного экрана в текущий спрайт. Анимации карусели нужно
+// нарисовать второй экран заранее, в задний спрайт, ещё до начала движения.
+// Побочных эффектов входа здесь больше нет: их выполняет enter() при переходе.
+// tick() вызывается, потому что экран рисует не «живое состояние», а свою view:
+// без сборки кадр взялся бы из прошлого захода или из нулей. Снимка нет —
+// haveSample = false, поэтому автомат замера этот вызов не сдвинет.
+void drawScreenFrame(ui::Id s) {
+  const ui::Frame frame{cur, false, millis()};
+  ui::Screen& scr = ui::screen_for(s);
+  scr.tick(frame);
+  scr.frame(frame);
 }
 
 // Побочные эффекты перехода и сброс кэшей — без отрисовки: анимация карусели
 // применяет состояние отдельно от рисования кадра, а вход на экран (drag_begin,
 // режимы ELM) выполняется один раз и в известном порядке.
-void applyScreenState(Screen next, bool resetCaches) {
+// Порядок важен: leave(prev) → enter(next) → подготовка кадра. Иначе
+// drag_cancel() снял бы режим race уже после того, как Diag его включил.
+void applyScreenState(ui::Id next, bool resetCaches) {
   if (screen() == next) return;
-  Screen prev = screen();
-  if (next == Screen::ElmConnect && prev != Screen::ElmConnect) screenState.elmReturn = prev;
-  if (next == Screen::PhoneConnect && prev != Screen::PhoneConnect)
-    screenState.phoneReturn = prev;
-  if (prev == Screen::Nav)
-  {
-    // При возврате на Nav — снова самое свежее и режим слежения.
-    nav.reset();
-  }
+  const ui::Id prev = screen();
+  if (next == ui::Id::ElmConnect) screenState.elmReturn = prev;
+  if (next == ui::Id::PhoneConnect) screenState.phoneReturn = prev;
   screenState.cur = next;
   // Серия двойного тапа живёт внутри одного экрана: тап, которым ушли с Drag,
   // не должен «доклеиться» к тапу на Nav или About.
   touch.lastTapAt = 0;
   touch.lastTapLeft = false;
 
-  if (prev == Screen::Drag) {
+  ui::screen_for(prev).leave(next);
+  ui::screen_for(next).enter(prev);
+
+  if (!resetCaches) return;
+  resetDrawCaches();
+}
+
+// Сбросить анимацию, если она шла: спрайты и состояние экрана должны совпадать.
+void carouselCancel() {
+  carousel.phase = CarouselAnim::Phase::Idle;
+  carousel.offset = 0;
+  carousel.lastDrawn = 0;
+}
+
+void switchScreen(ui::Id next) {
+  if (screen() == next) return;
+  carouselCancel();
+  applyScreenState(next, true);
+  drawScreenFrame(screen());
+}
+
+// --- Экраны ----------------------------------------------------------------
+// Каждый экран держит свою view (то, что видно) и нарисованную копию. view
+// собирается в tick(), frame() сравнивает её с нарисованной и красит разницу;
+// нет разницы — нет и кадра. Классы зовут draw_*(), принимающие view.
+//
+// tick() получает каждый такт: экран замера обязан видеть сэмплы и в те такты,
+// когда кадр не выводится, иначе таймер и отметки скорости «замрут». Тяжёлые
+// экраны (ELM, Phone, About) собирают view по дешёвому ключу, а не каждый такт.
+
+class DashScreen final : public ui::Screen {
+ public:
+  ui::Id id() const override { return ui::Id::Dash; }
+  // Пока идёт стартовая анимация, кадр собирается целиком: виджеты мигают
+  // поверх полного кадра, и кусками было бы дороже.
+  bool allowsPartial() const override { return sweep_done; }
+  void invalidate() override { drawnValid_ = false; }
+  void tick(const ui::Frame& f) override {
+    // Сглаживание идёт каждый такт, а не только по новым снимкам: иначе
+    // стрелка дёргалась бы на «пропущенных» тактах.
+    view_ = dash_view(f.now, !drawnValid_);
+  }
+  void frame(const ui::Frame&) override {
+    // Ничего не изменилось — кадр не выводится вовсе. Разница по одному полю
+    // (например, точке статуса) уже перерисовывается кусками внутри.
+    if (drawnValid_ && sameDashView(drawn_, view_)) return;
+    draw_dash_screen(drawnValid_ ? &drawn_ : nullptr, view_);
+    drawn_ = view_;
+    drawnValid_ = true;
+  }
+
+ private:
+  DashView view_{};
+  DashView drawn_{};
+  bool drawnValid_ = false;
+};
+
+class TripScreen final : public ui::Screen {
+ public:
+  ui::Id id() const override { return ui::Id::Trip; }
+  void invalidate() override { drawnValid_ = false; }
+  void tick(const ui::Frame&) override {
+    // Подсказка сброса меняется по времени удержания, поэтому view строится на
+    // каждом такте, а не только когда пришёл снимок.
+    view_ = trip_view(trip_stats(), tripHoldState());
+  }
+  void frame(const ui::Frame&) override {
+    // Перерисовка по изменению видимого изображения, а не по таймеру.
+    if (drawnValid_ && sameTripView(drawn_, view_)) return;
+    draw_trip_screen(view_);
+    drawn_ = view_;
+    drawnValid_ = true;
+  }
+
+ private:
+  TripView view_{};    // что видно сейчас
+  TripView drawn_{};   // что нарисовано: compare и paint говорят об одном
+  bool drawnValid_ = false;
+};
+
+class DragScreen final : public ui::Screen {
+ public:
+  ui::Id id() const override { return ui::Id::Drag; }
+  bool entryEffects() const override { return true; }
+  void enter(ui::Id) override {
+    drag_begin();
+    dragSampleSeen = false;
+    elm_set_race_mode(elm_is_connected());
+    lastDragState = drag_state();
+    lastDragDraw = millis();
+    drawnValid_ = false;
+  }
+  void leave(ui::Id) override {
     // Уходим с экрана посреди заезда: закрываем CSV и сохраняем итог.
     const DragState st = drag_state();
     if (st == DragState::Armed || st == DragState::Running) {
@@ -3768,68 +3926,426 @@ void applyScreenState(Screen next, bool resetCaches) {
     drag_cancel();
     elm_set_race_mode(false);
     dragSampleSeen = false;
+    drawnValid_ = false;
   }
-  if (prev == Screen::Diag) {
+  void invalidate() override {
+    drawnValid_ = false;
+    // Сброс замера (двойной тап) обязан отразиться в этом же такте: ограничение
+    // 100 мс только уменьшает частоту кадров в Running, откладывать сброс ему
+    // нечего.
+    lastDragDraw = millis() - repaintMs();
+  }
+  // Частота кадра в Running: таймер тикает каждые 10 мс, но таблица и
+  // сегментная строка дороже differ по прямоугольникам, поэтому строку
+  // обновляем не чаще 100 мс. Вне Running кадр нужен только при смене картинки.
+  static constexpr uint32_t repaintMs() { return 100; }
+
+  void tick(const ui::Frame& f) override;
+  void frame(const ui::Frame& f) override {
+    if (drawnValid_) {
+      // Ничего не изменилось: кадр не нужен вовсе.
+      if (sameDragView(drawn_, view_)) return;
+      // Пока автомат ведёт заезд, таблица и строка времени обновляются не чаще
+      // 100 мс: каждый сэмпл меняет только доли секунды.
+      if (drag_state() == DragState::Running &&
+          f.now - lastDragDraw < repaintMs())
+        return;
+    }
+    lastDragDraw = f.now;
+    draw_drag_screen(view_);
+    drawn_ = view_;
+    drawnValid_ = true;
+  }
+
+ private:
+  DragView view_{};
+  DragView drawn_{};
+  bool drawnValid_ = false;
+};
+
+class DiagScreen final : public ui::Screen {
+ public:
+  ui::Id id() const override { return ui::Id::Diag; }
+  bool entryEffects() const override { return true; }
+  void enter(ui::Id) override {
+    // Race и diag взаимно исключаются в elmTask: race важнее для замера.
+    elm_set_diag_mode(true);
+    // В спрайте лежит предыдущий экран, поэтому следующий кадр собирается с
+    // нуля: статика и все значения, иначе секторы лягут на чужие пиксели.
+    drawnValid_ = false;
+  }
+  void leave(ui::Id) override {
     // DTC опрашивается только пока экран открыт; уходя, сбрасываем список.
     elm_set_diag_mode(false);
-    diagScreenDirty = true;
+    // Кадр в спрайте устарел: вернувшись, экран обязан собраться заново.
+    drawnValid_ = false;
   }
-  if (prev == Screen::ElmConnect) {
-    // Уровень сигнала нужен только на этом экране: снимаем флаг, чтобы HCI не
-    // опрашивал RSSI во время обычного опроса OBD на главном экране.
+  void invalidate() override { drawnValid_ = false; }
+  void tick(const ui::Frame&) override {
+    // Держим флаг включённым: если ELM инициализировался уже после входа на
+    // экран, профиль применится на ближайшем такте elmTask.
+    elm_set_diag_mode(true);
+    // Снимок OBD приходит не каждый такт, поэтому view строится и здесь.
+    view_ = diag_view();
+  }
+  void frame(const ui::Frame&) override {
+    // Таймера больше нет: раньше полный кадр раз в 250 мс был единственным
+    // способом поймать изменения, теперь их находит сравнение view. DTC входит
+    // в view, поэтому новый код тоже перерисует центр без опроса по расписанию.
+    if (drawnValid_ && sameDiagView(drawn_, view_)) return;
+    draw_diag_screen(drawnValid_ ? &drawn_ : nullptr, view_);
+    drawn_ = view_;
+    drawnValid_ = true;
+  }
+
+ private:
+  DiagView view_{};    // что видно сейчас
+  DiagView drawn_{};   // что нарисовано: compare и paint говорят об одном
+  bool drawnValid_ = false;
+};
+
+// Экраны телефона и ELM Monitor обновляются при изменении view, а не по
+// таймеру: точки «идёт попытка» стали полем view, а полный кадр здесь стоит
+// ~50 мс, поэтому по расписанию его собирать незачем. Период ниже — частота
+// пересборки view (RSSI и список скана), а не кадра: кадр по-прежнему только
+// когда картинка изменилась.
+constexpr uint32_t ELM_REFRESH_MS = 600;
+class ElmScreen final : public ui::Screen {
+ public:
+  ui::Id id() const override { return ui::Id::ElmConnect; }
+  bool inCarousel() const override { return false; }
+  bool entryEffects() const override { return true; }
+  void enter(ui::Id) override {
+    connectTarget = "";
+    drawnValid_ = false;
+    // Строка статуса могла содержать адрес прошлой цели: view нужно собрать заново.
+    built_ = false;
+    // RSSI живого линка опрашиваем только пока экран открыт: HCI-команда встаёт
+    // в очередь рядом с запросами OBD и на главном экране лишняя. Поиск и
+    // подключение живут в elmTask и продолжаются при любой навигации: открытие
+    // экрана не сбрасывает состояние сканера.
+    elm_set_rssi_watch(true);
+  }
+  void leave(ui::Id) override {
+    // Уровень сигнала нужен только на этом экране.
     elm_set_rssi_watch(false);
+    drawnValid_ = false;
+    built_ = false;
+  }
+  void invalidate() override {
+    drawnValid_ = false;
+    built_ = false;
+  }
+  void tick(const ui::Frame& f) override {
+    // Дешёвый ключ, как у Nav: сборка ElmView тянет снимок списка под
+    // portENTER_CRITICAL и собирает String для статуса, а tick() зовётся сотни
+    // раз в секунду. Пересобираем по смене статуса/линка/фазы, раз в секунду
+    // (время линка) и раз в ELM_REFRESH_MS — чтобы поймать RSSI и новые
+    // устройства в списке скана. Это прежняя частота кадра на этом экране.
+    const ElmStatus st = elm_status();
+    const bool linked = elm_is_connected();
+    const bool holds = elm_is_paused();
+    const int8_t phase =
+        (!linked && !holds && elm_busy(st)) ? busyDotPhase(f.now) : -1;
+    const uint32_t upSec = linked ? f.now / 1000 : 0;
+    if (built_ && st == status_ && linked == linked_ && holds == holds_ &&
+        upSec == upSec_ && f.now - builtAt_ < ELM_REFRESH_MS) {
+      // Изменилась только фаза точек: список скана и данные линка не трогаем.
+      view_.dotPhase = phase;
+      dotPhase_ = phase;
+      return;
+    }
+    view_ = elm_view(f.now);
+    built_ = true;
+    builtAt_ = f.now;
+    status_ = st;
+    linked_ = linked;
+    holds_ = holds;
+    dotPhase_ = phase;
+    upSec_ = upSec;
+  }
+  void frame(const ui::Frame&) override {
+    if (drawnValid_ && sameElmView(drawn_, view_)) return;
+    draw_elm_screen(drawnValid_ ? &drawn_ : nullptr, view_);
+    drawn_ = view_;
+    drawnValid_ = true;
   }
 
-  if (!resetCaches) return;
-  touch.lastTapAt = 0;  // новая серия тапов после смены экрана
-  resetDrawCaches();
-}
+ private:
+  ElmView view_{};
+  ElmView drawn_{};
+  bool drawnValid_ = false;
+  bool built_ = false;
+  uint32_t builtAt_ = 0;
+  ElmStatus status_ = ElmStatus::Idle;
+  bool linked_ = false;
+  bool holds_ = false;
+  int8_t dotPhase_ = -1;
+  uint32_t upSec_ = 0;
+};
 
-// Сбросить анимацию, если она шла: спрайты и состояние экрана должны совпадать.
-void carouselCancel() {
-  carousel.phase = CarouselAnim::Phase::Idle;
-  carousel.offset = 0;
-  carousel.lastDrawn = 0;
-}
+class NavScreen final : public ui::Screen {
+ public:
+  ui::Id id() const override { return ui::Id::Nav; }
+  void invalidate() override { drawnValid_ = false; }
+  // Уход с экрана сбрасывает листание: при возврате снова самое свежее и режим
+  // слежения. Раньше это стояло веткой в applyScreenState().
+  void leave(ui::Id) override {
+    nav.reset();
+    drawnValid_ = false;
+    built_ = false;
+  }
+  void tick(const ui::Frame& f) override {
+    now_ = f.now;
+    // View строится не каждый такт: сборка копирует тексты и гоняет
+    // транслитерацию, а tick() зовётся сотни раз в секунду. Достаточно дешёвого
+    // ключа: версия кольца уведомлений, состояние линка и выбор пользователя.
+    const AncsStatus st = ancs_status();
+    AncsPhoneInfo info;
+    const bool linked = ancs_get_connected(info);
+    const uint32_t ver = ancs_notes_version();
+    const size_t n = ancs_note_count();
+    // Фаза точек меняется сама по времени, поэтому её тоже надо заметить, иначе
+    // полоса «PHONE» замрёт. Сама фаза — дешёвое поле: если изменилась только
+    // она, копировать тексты заново незачем.
+    const int8_t phase =
+        (!linked && st != AncsStatus::Off) ? busyDotPhase(f.now) : -1;
+    if (built_ && ver == ver_ && st == status_ && linked == linked_ &&
+        n == count_ && nav.sel == sel_ && nav.follow == follow_) {
+      view_.dotPhase = phase;
+      dotPhase_ = phase;
+      return;
+    }
+    view_ = nav_view(now_);
+    built_ = true;
+    ver_ = ver;
+    status_ = st;
+    linked_ = linked;
+    count_ = n;
+    sel_ = nav.sel;
+    follow_ = nav.follow;
+    dotPhase_ = phase;
+  }
+  // Перерисовка по изменению изображения, а не по таймеру: раньше раз в 600 мс
+  // экран собирался целиком только чтобы поймать пришедшее уведомление. Позиция,
+  // текст и статус входят в view, поэтому differ видит их сам.
+  void frame(const ui::Frame&) override {
+    if (drawnValid_ && sameNavView(drawn_, view_)) return;
+    draw_nav_screen(drawnValid_ ? &drawn_ : nullptr, view_);
+    drawn_ = view_;
+    drawnValid_ = true;
+  }
 
-void switchScreen(Screen next) {
-  if (screen() == next) return;
-  carouselCancel();
-  applyScreenState(next, true);
-  drawScreenFrame(screen());
+ private:
+  NavView view_{};
+  NavView drawn_{};
+  bool drawnValid_ = false;
+  bool built_ = false;  // view_ собран хотя бы раз
+  uint32_t ver_ = 0;
+  AncsStatus status_ = AncsStatus::Off;
+  bool linked_ = false;
+  size_t count_ = 0;
+  size_t sel_ = 0;
+  bool follow_ = true;
+  uint32_t now_ = 0;
+  int8_t dotPhase_ = -1;
+};
+
+class PhoneScreen final : public ui::Screen {
+ public:
+  ui::Id id() const override { return ui::Id::PhoneConnect; }
+  bool inCarousel() const override { return false; }
+  void invalidate() override {
+    drawnValid_ = false;
+    built_ = false;
+  }
+  void tick(const ui::Frame& f) override {
+    // Те же дешёвые ворота, что у Elm: phone_view() транслитерирует имя и берёт
+    // снимок ANCS, а tick() зовётся сотни раз в секунду. Ключ — статус, линк,
+    // режим и версия уведомлений + время линка раз в секунду.
+    const AncsStatus st = ancs_status();
+    const bool on = ancs_is_enabled();
+    const uint32_t ver = ancs_notes_version();
+    const int8_t phase = (on && st != AncsStatus::Linked && ancs_busy(st))
+                             ? busyDotPhase(f.now)
+                             : -1;
+    const uint32_t upSec = f.now / 1000;
+    if (built_ && st == status_ && on == on_ && ver == ver_ && upSec == upSec_) {
+      // Изменилась только фаза точек: имя и снимок ANCS переспрашивать не надо.
+      view_.dotPhase = phase;
+      dotPhase_ = phase;
+      return;
+    }
+    view_ = phone_view(f.now);
+    built_ = true;
+    status_ = st;
+    on_ = on;
+    ver_ = ver;
+    dotPhase_ = phase;
+    upSec_ = upSec;
+  }
+  void frame(const ui::Frame&) override {
+    if (drawnValid_ && samePhoneView(drawn_, view_)) return;
+    draw_phone_screen(drawnValid_ ? &drawn_ : nullptr, view_);
+    drawn_ = view_;
+    drawnValid_ = true;
+  }
+
+ private:
+  PhoneView view_{};
+  PhoneView drawn_{};
+  bool drawnValid_ = false;
+  bool built_ = false;
+  AncsStatus status_ = AncsStatus::Off;
+  bool on_ = false;
+  uint32_t ver_ = 0;
+  int8_t dotPhase_ = -1;
+  uint32_t upSec_ = 0;
+};
+
+// About — событийный экран, но и он собирается по view: строки STORAGE и кнопки
+// WEB меняются без действий пользователя (карта, старт/стоп радио). Период —
+// только частота пересборки view: кадр выводится, когда картинка изменилась.
+constexpr uint32_t ABOUT_REFRESH_MS = 1000;
+
+class AboutScreen final : public ui::Screen {
+ public:
+  ui::Id id() const override { return ui::Id::About; }
+  bool inCarousel() const override { return false; }
+  void invalidate() override {
+    drawnValid_ = false;
+    built_ = false;  // тап по кнопке WEB должен отразиться сразу
+  }
+  void tick(const ui::Frame& f) override {
+    // about_view() зовёт storage_sd_label() (SD_MMC.cardSize()) и собирает две
+    // строки. Карта и радио меняются редко, а тап по кнопке сам инвалидирует
+    // экран, поэтому пересобираем view по смене дешёвых признаков, а не каждый
+    // такт.
+    const bool webOn = web_is_enabled();
+    const bool webBusy = web_is_busy();
+    const bool sd = storage_sd_ready();
+    if (built_ && webOn == webOn_ && webBusy == webBusy_ && sd == sd_ &&
+        f.now - builtAt_ < ABOUT_REFRESH_MS)
+      return;
+    view_ = about_view();
+    built_ = true;
+    builtAt_ = f.now;
+    webOn_ = webOn;
+    webBusy_ = webBusy;
+    sd_ = sd;
+  }
+  void frame(const ui::Frame&) override {
+    if (drawnValid_ && sameAboutView(drawn_, view_)) return;
+    draw_about_screen(view_);
+    drawn_ = view_;
+    drawnValid_ = true;
+  }
+
+ private:
+  AboutView view_{};
+  AboutView drawn_{};
+  bool drawnValid_ = false;
+  bool built_ = false;
+  uint32_t builtAt_ = 0;
+  bool webOn_ = false;
+  bool webBusy_ = false;
+  bool sd_ = false;
+};
+
+void DragScreen::tick(const ui::Frame& f) {
+  // Профиль опроса следует за подключением: если ELM инициализировался уже
+  // после входа на Drag, флаг race-mode иначе остался бы выключенным.
+  elm_set_race_mode(true);
+  // Экран замера работает только с реальными снимками (ELM или тест через
+  // USB Serial): без данных автомат не двигается.
+  if (f.haveSample && f.sample.t_ms != 0) {
+    const VehicleSample& s = f.sample;
+    dragSampleSeen = true;
+    // Только новый снимок: повторная подача того же t_ms не двигает автомат
+    // (время холостых не накапливается и пересечения отметок не считаются).
+    const DragState before = drag_state();
+    // «Есть связь» для автомата замера — по фасаду ELM, а не по снимку:
+    // снимок с нулевыми значениями приходит и при живом линке, и наоборот.
+    drag_feed(s.t_ms, s.rpm, s.speed_kmh, elm_is_connected() || sim_is_active());
+    // Все сэмплы от Armed до финиша идут в отдельный CSV заезда; в общий
+    // ELM-журнал попадает только итог.
+    if (before == DragState::Armed || before == DragState::Running) {
+      storage_drag_sample(s.t_ms, s.t_tx_ms, s.t_rx_ms, s.rpm, s.speed_kmh,
+                          before == DragState::Armed ? "ARM" : "RUN");
+    }
+  }
+
+  DragState st = drag_state();
+  if (st != lastDragState) {
+    if (st == DragState::Armed && lastDragState == DragState::Waiting) {
+      storage_drag_begin(drag_result().target, f.sample.t_ms);
+    }
+    if (st == DragState::Aborted && drag_result().abort == DragAbort::NoLaunch) {
+      // Разгазовка на месте: ни одной отметки не пройдено. Удаляем начатый
+      // CSV и возвращаемся к ожиданию холостых без записи в NVS и журнал.
+      storage_drag_reset();
+      drag_begin();
+      dragSampleSeen = false;
+      st = drag_state();
+    } else if (st == DragState::Finished || st == DragState::Aborted) {
+      DragResult r = drag_result();
+      String splits;
+      for (int i = 0; i < DRAG_MAX_SPLITS; i++) {
+        if (i) splits += "|";
+        splits += r.has[i] ? String(r.split_cs[i]) : String("-1");
+      }
+      storage_drag_finish(r.total_cs, splits.c_str(), st == DragState::Aborted,
+                          drag_abort_text(r.abort));
+      saveDragResult();
+    }
+    lastDragState = st;
+    // Кадр соберётся в этом же такте: differ увидит новый state в view.
+    lastDragDraw = f.now - repaintMs();
+  }
+
+  // View строится после подачи сэмпла: таймер и отметки должны отражать тот
+  // снимок, который автомат только что принял.
+  view_ = drag_view();
 }
 
 }  // namespace
 
-// Выделить спрайт и заполнить кэш отрисовки невозможными значениями, чтобы
-// первая же ui_show_dash() перерисовала все виджеты, включая видимый ноль.
+// Таблица экранов. Порядок обязан совпадать с ui::Id: static_assert ниже не даст
+// им разъехаться, а обращение идёт по индексу, без поиска.
+namespace ui {
+namespace {
+
+DashScreen dashScreen;
+TripScreen tripScreen;
+DragScreen dragScreen;
+DiagScreen diagScreen;
+NavScreen navScreen;
+AboutScreen aboutScreen;
+ElmScreen elmScreen;
+PhoneScreen phoneScreen;
+
+ui::Screen* const kScreens[] = {
+    &dashScreen, &tripScreen, &dragScreen, &diagScreen,
+    &navScreen, &aboutScreen, &elmScreen, &phoneScreen,
+};
+
+}  // namespace
+
+static_assert(sizeof(kScreens) / sizeof(kScreens[0]) == (size_t)Id::Count,
+              "таблица экранов должна совпадать с ui::Id");
+
+ui::Screen& screen_for(Id id) { return *kScreens[(size_t)id]; }
+
+}  // namespace ui
+
+// Выделить спрайт и сбросить экраны, чтобы первый же кадр собрался с нуля.
 void ui_init() {
   pinMode(BTN_PIN, INPUT_PULLUP);
   apply_rotation();  // первый кадр рисуется в нужной ориентации
-  if (!canvas_ok) {
-    // Оба спрайта одинаковы; панели важен только тот, что сейчас виден.
-    canvasA.setPsram(true);
-    canvasA.setColorDepth(16);
-    canvasB.setPsram(true);
-    canvasB.setColorDepth(16);
-    frontSprite = &canvasA;
-    backSprite = &canvasB;
-    canvas_ok = canvasA.createSprite(SCREEN_WIDTH, SCREEN_HEIGHT) != nullptr &&
-                canvasB.createSprite(SCREEN_WIDTH, SCREEN_HEIGHT) != nullptr;
-    if (!canvas_ok) { frontSprite = backSprite = nullptr; }
-  }
-  if (!partialBuf) {
-    partialBuf = static_cast<uint16_t*>(heap_caps_malloc(
-        SCREEN_WIDTH * PARTIAL_SLICE_H * sizeof(uint16_t),
-        MALLOC_CAP_DMA | MALLOC_CAP_8BIT));
-  }
+  ui::compositor_init();
 
   cur = {};
-  drawn = {};
-  invalidateWidgetCache();
-  static_drawn = false;
-  dirtyRectCount = 0;
-  needFullFlush = false;
+  ui::drop_frame();
   last_sweep_ms = millis();
   sweep_step = 0;
   sweep_done = !gSettings.bootAnim;
@@ -3841,80 +4357,18 @@ void ui_init() {
     cur.volt = 0.0f;
   }
   settingsRedrawPending = false;
-  lastDragDraw = 0;
-  dragScreenDirty = true;
   lastDragState = DragState::Disabled;
   dragSampleSeen = false;
-  tripScreenDirty = true;
-  drawnTripKeyValid = false;
-  drawnTripHold = TripHold::Idle;
-  lastDiagDraw = 0;
-  diagScreenDirty = true;
-  diagInvalidate();
+  // Все экраны начинают с чистого листа: в спрайтах ещё ничего нет.
+  for (uint8_t i = 0; i < (uint8_t)ui::Id::Count; i++)
+    ui::screen_for((ui::Id)i).invalidate();
 }
 
 // Веб-форма сохранила новые значения. Обработка идёт в ui_loop(), чтобы не
 // рисовать из обработчика HTTP и не гнать полный кадр на каждое поле формы.
 void ui_settings_changed() { settingsRedrawPending = true; }
 
-void ui_web_state_changed() { aboutRedrawPending = true; }
-
-// Рендер по «грязным» виджетам. У каждого виджета своё сравнение с кэшем, чтобы
-// при изменении только напряжения или точки статуса не перерисовывать дугу RPM.
-// Готовый кадр уходит на панель только изменившимися кусками.
-void ui_show_dash() {
-  const bool freshStatic = !static_drawn;
-  if (freshStatic) draw_static();
-
-  // Сглаживание идёт каждый тик UI, а не только по новым снимкам.
-  uint32_t rpmNow = millis();
-  float targetRpm = constrain(cur.rpm, 0, gSettings.rpmMax);
-  if (freshStatic || lastRpmSmoothMs == 0 || rpmNow - lastRpmSmoothMs > 1000) {
-    shownRpm = targetRpm;
-  } else {
-    uint32_t dt = rpmNow - lastRpmSmoothMs;
-    float tau = targetRpm >= shownRpm ? RPM_TAU_UP_MS : RPM_TAU_DOWN_MS;
-    shownRpm += (targetRpm - shownRpm) * (1.0f - expf(-(float)dt / tau));
-  }
-  lastRpmSmoothMs = rpmNow;
-  const int shownRpmInt = (int)lroundf(shownRpm);
-
-  if (drawn.rpm != shownRpmInt) {
-    // Sentinel означает свежую статику: дугу нужно перерисовать целиком.
-    if (drawn.rpm < 0) draw_rpm(shownRpmInt);
-    else update_rpm(drawn.rpm, shownRpmInt);
-    drawn.rpm = shownRpmInt;
-  }
-
-  if (dirty) {
-    // Сравниваем с тем же диапазоном, который реально рисуется: значение выше 99
-    // от мусорного ответа OBD иначе считалось бы «изменившимся» на каждом сэмпле.
-    const int shownSpeed = constrain(cur.speed_kmh, 0, 99);
-    if (drawn.speed_kmh != shownSpeed) {
-      draw_speed(shownSpeed);
-      drawn.speed_kmh = shownSpeed;
-    }
-    dirty = false;
-  }
-
-  // Блок температуры/напряжения и полоса статуса живут вне флага dirty: уровень
-  // линка приходит не снимком, а из фасада ELM, поэтому «поиск → ELM OK» может
-  // смениться на такте, когда новых данных ещё нет.
-  // Блок показывает десятые доли вольта, поэтому сравниваем тоже десятые:
-  // 13.84 -> 13.86 меняет цифру, но разница сырых float меньше 0.05.
-  const int drawnVoltTenths = constrain((int)lroundf(drawn.volt * 10.0f), 0, 199);
-  const int curVoltTenths = constrain((int)lroundf(cur.volt * 10.0f), 0, 199);
-  const LinkIndicator link = linkIndicator();
-  if (drawn.coolant_c != cur.coolant_c || drawnVoltTenths != curVoltTenths ||
-      drawnLinkRank != linkRank(link)) {
-    draw_bottom(cur.coolant_c, cur.volt);
-    drawn.coolant_c = cur.coolant_c;
-    drawn.volt = cur.volt;
-    drawnLinkRank = linkRank(link);
-  }
-
-  flushDirty();
-}
+void ui_web_state_changed() { ui::screen_for(ui::Id::About).invalidate(); }
 
 // Основной тик UI. Порядок важен: сначала ввод может сменить экран, затем
 // отрисовывается активный. Данные от реального ELM останавливают анимацию.
@@ -3927,24 +4381,13 @@ void ui_loop() {
   if (settingsRedrawPending) {
     settingsRedrawPending = false;
     apply_rotation();
-    static_drawn = false;
-    invalidateWidgetCache();
-    needFullFlush = true;
+    ui::request_full_frame();
     // Выключение анимации действует сразу, включение — после перезагрузки.
     if (!gSettings.bootAnim) sweep_done = true;
-    if (screen() == Screen::About) draw_about_screen();  // модель правится в вебе
-    else if (screen() == Screen::ElmConnect) elm_screen_dirty = true;
-    else if (screen() == Screen::Nav)
-      navScreenDirty = true;
-    else if (screen() == Screen::PhoneConnect)
-      phoneScreenDirty = true;
-    else if (screen() == Screen::Drag) dragScreenDirty = true;
-    else if (screen() == Screen::Trip) tripScreenDirty = true;
-    else if (screen() == Screen::Diag) {
-      // От настроек зависят цвета и шкала RPM: экран собирается заново.
-      diagInvalidate();
-      diagScreenDirty = true;
-    }
+    // Изменились шкала, зоны дуги и подписи: перерисоваться обязан любой экран,
+    // а не только тот, что открыт сейчас. Раньше это была цепочка if по id.
+    for (uint8_t i = 0; i < (uint8_t)ui::Id::Count; i++)
+      ui::screen_for((ui::Id)i).invalidate();
   }
   perf_add(PERF_UI_SETUP, micros() - t);
 
@@ -3961,7 +4404,6 @@ void ui_loop() {
   bool haveSample = vehicle_take(sample);
   if (haveSample) {
     cur = sample;
-    dirty = true;
     // Поездка копится непрерывно, независимо от открытого экрана. Расход
     // приходит редко (раз в 5 с, медленный слот), флаг hasFuel отделяет «PID не
     // поддерживается» от честного нуля. Состояние линка — из фасада ELM, а не
@@ -3974,32 +4416,32 @@ void ui_loop() {
   trip_tick(now);
 
   t = micros();
-  const Screen screenBeforeInput = screen();
+  const ui::Id screenBeforeInput = screen();
   poll_touch();
   poll_button();
   // Радио у телефона («ELM OFF»): Trip, Drag и Diag без OBD бессмысленны, а
   // свайпами обратно на них не попасть. Если экран открыт в этот момент, уводим
   // его на Dash.
-  if (radioHeldByPhone() && (screen() == Screen::Trip || screen() == Screen::Drag ||
-                             screen() == Screen::Diag)) {
+  if (radioHeldByPhone() && (screen() == ui::Id::Trip || screen() == ui::Id::Drag ||
+                             screen() == ui::Id::Diag)) {
     storage_log("UI screen: phone holds radio, leave %s",
-                screen() == Screen::Trip ? "trip"
-                                         : (screen() == Screen::Drag ? "drag" : "diag"));
-    switchScreen(Screen::Dash);
+                screen() == ui::Id::Trip ? "trip"
+                                         : (screen() == ui::Id::Drag ? "drag" : "diag"));
+    switchScreen(ui::Id::Dash);
   }
   perf_add(PERF_UI_INPUT, micros() - t);
 
   t = micros();
   // Снимок взят до обработки ввода. На входе в Drag он ещё с дашборда: такой
   // сэмпл мог бы сразу прервать замер (ELM LOST) или испортить интерполяцию.
-  if (screen() == Screen::Drag && screenBeforeInput != Screen::Drag) haveSample = false;
+  if (screen() == ui::Id::Drag && screenBeforeInput != ui::Id::Drag) haveSample = false;
 
   // Подключившийся ELM прерывает анимацию: дальше значения приходят из OBD.
   // Отмечаем конец анимации, чтобы вернуться к частичному выводу кадра.
   if (connected && !sweep_done) sweep_done = true;
 
   // На Drag, Diag и Trip стартовая анимация не нужна: там свои данные или ELM.
-  if (screen() != Screen::Drag && screen() != Screen::Diag && screen() != Screen::Trip &&
+  if (screen() != ui::Id::Drag && screen() != ui::Id::Diag && screen() != ui::Id::Trip &&
       !connected && !sweep_done &&
       now - last_sweep_ms >= SWEEP_INTERVAL_MS) {
     last_sweep_ms = now;
@@ -4017,7 +4459,6 @@ void ui_loop() {
     // Напряжение: 16.0 -> 0 шагами по 0.5 В.
     float volt = 16.0f - s * 0.5f;
     cur.volt = volt > 0.0f ? volt : 0.0f;
-    dirty = true;
 
     if (s >= SWEEP_STEPS) {
       sweep_done = true;
@@ -4041,7 +4482,7 @@ void ui_loop() {
   linkWasConnected = connected;
   if (linkWas && !connected) {
     trip_feed(0, 0, 0, COOLANT_NO_DATA, 0.0f, false);
-    if (screen() == Screen::Drag) drag_feed(0, 0, 0, false);
+    if (screen() == ui::Id::Drag) drag_feed(0, 0, 0, false);
   }
 
   // Радио перешло к телефону: OBD молчит, и прошлые значения показывать нельзя —
@@ -4053,31 +4494,9 @@ void ui_loop() {
     if (phoneHolds)
     {
       cur = VehicleSample();
-      dirty = true;
-      needFullFlush = true;
+      ui::request_full_frame();
       storage_log("UI dash cleared: radio held by phone");
     }
-    elm_screen_dirty = true;
-  }
-
-  // Экраны телефона перерисовываются по событию, а не каждый такт. Версия
-  // списка меняется и при обновлении текста на месте (Modified), когда число
-  // активных уведомлений прежнее — по одному счётчику это не видно.
-  const AncsStatus stNow = ancs_status();
-  const size_t notesNow = ancs_note_count();
-  const uint32_t notesVerNow = ancs_notes_version();
-  const size_t foundNow = ancs_found_count();
-  if (stNow != lastAncsStatus || notesNow != lastNotes || notesVerNow != lastNotesVersion ||
-      foundNow != lastFound)
-  {
-    // Список изменился. draw_nav_screen() восстановит nav.sel по сохранённому
-    // UID и вернётся к свежему, если запись закрыли.
-    lastAncsStatus = stNow;
-    lastNotes = notesNow;
-    lastNotesVersion = notesVerNow;
-    lastFound = foundNow;
-    navScreenDirty = true;
-    phoneScreenDirty = true;
   }
 
   // Анимация карусели: пока кадр едет, обычная отрисовка экрана не нужна — на
@@ -4089,127 +4508,14 @@ void ui_loop() {
     return;
   }
 
-  if (screen() == Screen::Drag) {
-    // Профиль опроса следует за подключением: если ELM инициализировался уже
-    // после входа на Drag, флаг race-mode иначе остался бы выключенным.
-    elm_set_race_mode(true);
-    // Экран замера работает только с реальными снимками (ELM или тест через
-    // USB Serial): без данных автомат не двигается.
-    if (haveSample && cur.t_ms != 0) {
-      dragSampleSeen = true;
-      // Только новый снимок: повторная подача того же t_ms не двигает автомат
-      // (время холостых не накапливается и пересечения отметок не считаются).
-      const DragState before = drag_state();
-      // «Есть связь» для автомата замера — по фасаду ELM, а не по снимку:
-      // снимок с нулевыми значениями приходит и при живом линке, и наоборот.
-      drag_feed(cur.t_ms, cur.rpm, cur.speed_kmh, connected);
-      // Все сэмплы от Armed до финиша идут в отдельный CSV заезда; в общий
-      // ELM-журнал попадает только итог.
-      if (before == DragState::Armed || before == DragState::Running) {
-        storage_drag_sample(cur.t_ms, cur.t_tx_ms, cur.t_rx_ms, cur.rpm, cur.speed_kmh,
-                            before == DragState::Armed ? "ARM" : "RUN");
-      }
-    }
-
-    DragState st = drag_state();
-    if (st != lastDragState) {
-      if (st == DragState::Armed && lastDragState == DragState::Waiting) {
-        storage_drag_begin(drag_result().target, cur.t_ms);
-      }
-      if (st == DragState::Aborted && drag_result().abort == DragAbort::NoLaunch) {
-        // Разгазовка на месте: ни одной отметки не пройдено. Удаляем начатый
-        // CSV и возвращаемся к ожиданию холостых без записи в NVS и журнал.
-        storage_drag_reset();
-        drag_begin();
-        dragSampleSeen = false;
-        st = drag_state();
-      } else if (st == DragState::Finished || st == DragState::Aborted) {
-        DragResult r = drag_result();
-        String splits;
-        for (int i = 0; i < DRAG_MAX_SPLITS; i++) {
-          if (i) splits += "|";
-          splits += r.has[i] ? String(r.split_cs[i]) : String("-1");
-        }
-        storage_drag_finish(r.total_cs, splits.c_str(), st == DragState::Aborted,
-                            drag_abort_text(r.abort));
-        saveDragResult();
-      }
-      lastDragState = st;
-      dragScreenDirty = true;
-    }
-    // Каждые 100 мс кадр нужен только пока идёт отсчёт: в ожидании, после финиша
-    // и без данных экран статичен, а каждая перерисовка — это fillScreen, ~45
-    // строк и полный вывод кадра из PSRAM.
-    const bool ticking = st == DragState::Running;
-    if (dragScreenDirty || (ticking && now - lastDragDraw >= 100)) {
-      lastDragDraw = now;
-      dragScreenDirty = false;
-      draw_drag_screen();
-    }
-  } else if (screen() == Screen::Trip) {
-    // Перерисовка по изменению видимого изображения, а не по таймеру: пока
-    // счётчики не менялись, экран трогать не нужно. Отдельно ловится каждое из
-    // трёх состояний удержания — подсказка про сброс меняет цвет и текст.
-    const TripHold hold = tripHoldState();
-    const TripDrawKey key = trip_draw_key(trip_stats());
-    if (!drawnTripKeyValid || tripScreenDirty || hold != drawnTripHold ||
-        !sameTripKey(key, drawnTripKey)) {
-      tripScreenDirty = false;
-      draw_trip_screen();
-    }
-  } else if (screen() == Screen::Diag) {
-    // Держим флаг включённым: если ELM инициализировался уже после входа на
-    // экран, профиль применится на ближайшем такте elmTask.
-    elm_set_diag_mode(true);
-    if (diagScreenDirty || now - lastDiagDraw >= 250) {
-      lastDiagDraw = now;
-      diagScreenDirty = false;
-      draw_diag_screen();
-    }
-  } else if (screen() == Screen::ElmConnect) {
-    // Вывод всего экрана стоит ~50 мс: не делаем его на каждый шаг точек.
-    if (elm_screen_dirty || now - last_elm_draw >= 600) {
-      last_elm_draw = now;
-      elm_screen_dirty = false;
-      draw_elm_screen();
-    }
-  }
-  else if (screen() == Screen::Nav)
-  {
-    if (navScreenDirty || now - last_nav_draw >= 600)
-    {
-      last_nav_draw = now;
-      navScreenDirty = false;
-      draw_nav_screen();
-    }
-  }
-  else if (screen() == Screen::PhoneConnect)
-  {
-    if (phoneScreenDirty || now - last_phone_draw >= 600)
-    {
-      last_phone_draw = now;
-      phoneScreenDirty = false;
-      draw_phone_screen();
-    }
-  }
-  else if (screen() == Screen::About)
-  {
-    // Статический экран: draw_about_screen() вызывается при входе и смене
-    // настроек, кнопка WEB оживает отдельно. Строку STORAGE перерисовываем,
-    // когда состояние карты разошлось с нарисованным.
-    if (aboutRedrawPending || storage_sd_ready() != aboutSdShown) {
-      aboutRedrawPending = false;
-      aboutSdShown = storage_sd_ready();
-      draw_about_screen();
-    }
-  }
-  else
-  {
-    ui_show_dash();
-  }
-  // Смена фазы точек — после отрисовки кадра: на такте полной перерисовки
-  // строка с точками уже выведена целиком, и вторая передача полосы не нужна.
-  refreshBusyLine();
+  // Экран получает каждый такт, независимо от того, будет ли кадр: подача
+  // сэмплов в автомат замера и режимы ELM обязаны работать и в «тихие» такты.
+  // frame() сам решает, что показать: собрать view, сравнить с нарисованным и
+  // покрасить разницу. Отдельного due() больше нет.
+  ui::Screen& active = ui::screen_for(screen());
+  const ui::Frame frame{cur, haveSample, now};
+  active.tick(frame);
+  active.frame(frame);
   perf_add(PERF_UI_DRAW, micros() - t);
 }
 
@@ -4222,16 +4528,16 @@ bool ui_show_screen(const char *name)
   static const struct
   {
     const char *key;
-    Screen screen;
+    ui::Id screen;
   } map[] = {
-      {"dash", Screen::Dash},
-      {"trip", Screen::Trip},
-      {"drag", Screen::Drag},
-      {"diag", Screen::Diag},
-      {"nav", Screen::Nav},
-      {"phone", Screen::PhoneConnect},
-      {"elm", Screen::ElmConnect},
-      {"about", Screen::About},
+      {"dash", ui::Id::Dash},
+      {"trip", ui::Id::Trip},
+      {"drag", ui::Id::Drag},
+      {"diag", ui::Id::Diag},
+      {"nav", ui::Id::Nav},
+      {"phone", ui::Id::PhoneConnect},
+      {"elm", ui::Id::ElmConnect},
+      {"about", ui::Id::About},
   };
   for (const auto &m : map)
   {
@@ -4248,8 +4554,9 @@ const uint8_t *ui_framebuffer(int *width, int *height)
 { // Спрайты создаются один раз в ui_init() и живут в PSRAM. Вызов допустим только
   // из UI-задачи: так кадр не меняется во время чтения. Отдаётся видимый
   // (передний) буфер.
-  if (!canvas_ok || !frontSprite) return nullptr;
+  LGFX_Sprite* front = ui::front_canvas();
+  if (!ui::compositor_ready() || !front) return nullptr;
   if (width) *width = SCREEN_WIDTH;
   if (height) *height = SCREEN_HEIGHT;
-  return static_cast<const uint8_t*>(frontSprite->getBuffer());
+  return static_cast<const uint8_t*>(front->getBuffer());
 }
