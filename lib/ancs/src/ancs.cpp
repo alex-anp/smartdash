@@ -151,6 +151,18 @@ constexpr uint32_t ANCS_GATT_DEADLINE_MS = 20000;
 // закрыл (ровно то, что видит пользователь: на приборе PHONE ON, в телефоне
 // «Не подключено»). Раз в 15 с сверяем состояние с контроллером.
 constexpr uint32_t ANCS_ALIVE_CHECK_MS = 15000;
+// Ожидание всплеска шторки после подписки. iOS при подписке на Notification
+// Source отдаёт уже висящие уведомления (pre-existing), но не гарантирует
+// этого: на свежем спаривании вместо всплеска бывает только чистка старых UID
+// (`Removed` по незнакомым), и экран остаётся пустым, хотя в шторке телефона
+// записи есть. Лечится повторной подпиской: снятие и установка CCCD заставляет
+// iOS прислать состав шторки заново. Ждём чуть больше, чем нужно одному
+// всплеску на 16 слотов (~0.1 с на запрос атрибутов, но pairing может
+// задержать первый ответ на секунды).
+constexpr uint32_t ANCS_REPLAY_WAIT_MS = 3000;
+// Сколько раз за линк пробуем переподписку. Двух хватает: если и после второй
+// iOS молчит, дело не в CCCD (шторка правда пуста или запрещена в настройках).
+constexpr uint8_t ANCS_REPLAY_TRIES = 2;
 // При подключении iPhone присылает всплеск: pre-existing уведомления, счётчики
 // категорий, иногда десяток событий за секунду. Слотов должно быть не меньше
 // такой пачки, иначе ответы приходят позже вытеснения и тексты теряются
@@ -303,6 +315,7 @@ struct AncsTimers {
   uint32_t serverTry = 0;
   uint32_t security = 0;
   uint32_t aliveCheck = 0;
+  uint32_t replay = 0;   // когда ждать всплеска шторки после подписки
 };
 AncsTimers timer;
 bool radioWaitLogged = false;
@@ -324,6 +337,10 @@ bool connected = false;
 bool connecting = false;
 bool gattSubscribed = false;  // подписки ANCS подняты, можно читать уведомления
 uint32_t gattRetryAt = 0;     // когда снова пробовать discovery/subscribe
+// Повторная подписка, если iOS не прислал всплеск шторки: сколько раз уже
+// пробовали на этом линке и не пора ли снимать CCCD.
+uint8_t replayTries = 0;
+uint32_t nsAtSubscribe = 0;   // nsTotal на момент подписки: был ли всплеск
 uint32_t connectStartedAt = 0;
 uint32_t linkUpAt = 0;         // когда линк поднялся: дедлайн discovery считается от него
 uint32_t lastAliveOkMs = 0;    // последний осмысленный признак живого линка
@@ -917,6 +934,9 @@ void teardownLink(const char* why) {
   gattSubscribed = false;
   nameRead = false;
   timer.aliveCheck = 0;
+  // Повтор подписки живёт ровно один линк: на новом счётчики и ожидание с нуля.
+  replayTries = 0;
+  timer.replay = 0;
   peerConn = 0xFFFF;
   clearGatt();
   clearPending();
@@ -951,12 +971,56 @@ bool pickAncsChars(NimBLEClient* c) {
   return hasNs && hasCp && hasDs;
 }
 
+// Порядок подписок важен: Data Source поднимается ПЕРВЫМ. Всплеск шторки iOS
+// начинает отдавать сразу после записи CCCD в Notification Source, а ответы на
+// запрос атрибутов идут через Data Source. При обратном порядке первые события
+// приходят раньше, чем готов приёмник ответов, и часть текстов теряется
+// (`Added` без `NAVD`). Apple этот порядок не требует, но укладывается в него.
 bool subscribeAll() {
   bool ok = true;
-  if (chrNotif && !chrNotif->subscribe(chrNotif->canNotify(), notifCB, true)) ok = false;
   if (chrData && !chrData->subscribe(chrData->canNotify(), dataCB, true)) ok = false;
+  if (chrNotif && !chrNotif->subscribe(chrNotif->canNotify(), notifCB, true)) ok = false;
   alog("ANCS SUB ns=%d ds=%d ok=%d", chrNotif ? 1 : 0, chrData ? 1 : 0, ok ? 1 : 0);
   return ok;
+}
+
+// Повторная подписка на Notification Source: снять CCCD и поставить заново.
+// iOS не гарантирует всплеск pre-existing при подписке — на свежем спаривании
+// он иногда отдаёт только `Removed` по UID прошлой сессии, и экран остаётся
+// пустым при непустой шторке телефона. Снятие и установка CCCD заставляет iOS
+// прислать состав шторки заново. Дубли не страшны: applyNote() обновляет запись
+// по UID на месте, а не добавляет вторую.
+bool resubscribeNotif() {
+  if (!chrNotif) return false;
+  // unsubscribe() обнуляет и колбэк, и CCCD, поэтому порядок именно такой:
+  // сначала снять подписку, потом поставить заново. Внутри setNotify() колбэк
+  // возвращается ДО записи CCCD, так что всплеск, который iOS пришлёт сразу
+  // после записи, уже будет кому принять.
+  chrNotif->unsubscribe(true);
+  const bool ok = chrNotif->subscribe(chrNotif->canNotify(), notifCB, true);
+  alog("ANCS replay: resubscribe ns ok=%d", ok ? 1 : 0);
+  return ok;
+}
+
+// Всплеска не было — переподписываемся, но не больше ANCS_REPLAY_TRIES раз за
+// линк: если iOS не хочет отдавать шторку, цикл снятия/установки CCCD будет
+// только дёргать телефон без пользы.
+void checkReplay() {
+  const uint32_t now = millis();
+  if ((int32_t)(now - timer.replay) < 0) return;
+  // Всплеск пришёл (любое событие Notification Source) — больше ничего не
+  // делаем: pre-existing уже разобраны, повтор только задвоил бы запросы.
+  if (nsTotal != nsAtSubscribe) return;
+  if (replayTries >= ANCS_REPLAY_TRIES) return;
+  replayTries++;
+  alog("ANCS replay %u/%u: no burst after subscribe, resubscribing",
+              (unsigned)replayTries, (unsigned)ANCS_REPLAY_TRIES);
+  // Переподписка блокирующая, и всплеск может прийти прямо во время неё.
+  // Поэтому `nsAtSubscribe` не трогаем: событие, пришедшее в этом окне,
+  // следующей проверкой будет засчитано как всплеск. Срок тоже отсчитываем от
+  // завершения записи CCCD, иначе он истечёт мгновенно.
+  resubscribeNotif();
+  timer.replay = millis() + ANCS_REPLAY_WAIT_MS;
 }
 
 bool writeCp(const uint8_t* bytes, size_t len, const char* what, uint8_t tag) {
@@ -1291,6 +1355,8 @@ bool connectTo(const char* addr, bool random, const char* why) {
   connecting = true;
   gattSubscribed = false;
   nameRead = false;
+  replayTries = 0;
+  timer.replay = 0;
   clearGatt();
   // Колбэки принадлежат тому, кто создал объект клиента. Объект переиспользуется
   // разными модулями (getDisconnectedClient()), поэтому если он достался нам от
@@ -1449,9 +1515,26 @@ void pumpGatt() {
       return;
     }
   }
+  // Базовый счётчик событий снимается ДО записи CCCD: iOS начинает отдавать
+  // всплеск ещё во время синхронной записи, в задаче хоста. Если запомнить
+  // `nsTotal` после subscribeAll(), эти события попадут в базовую величину, и
+  // checkReplay() решит, что всплеска не было (проверено на железе: лишняя
+  // переподписка с блокировкой задачи на 13 с).
+  const uint32_t nsBefore = nsTotal;
   if (subscribeAll()) {
     gattSubscribed = true;
     lastAliveOkMs = now;
+    // Ждём всплеск шторки. Если за ANCS_REPLAY_WAIT_MS не придёт ни одного
+    // события, iOS либо считает шторку пустой, либо не стал её повторять —
+    // тогда переподпишемся (см. checkReplay()).
+    //
+    // Отсчёт идёт от ЗАВЕРШЕНИЯ подписки, а не от входа в pumpGatt(): запись
+    // CCCD синхронная и на живом линке занимает секунды, поэтому срок,
+    // отсчитанный от `now`, истекал бы раньше, чем телефон пришлёт всплеск, и
+    // переподписка срабатывала бы на исправном линке (проверено на железе).
+    replayTries = 0;
+    nsAtSubscribe = nsBefore;
+    timer.replay = millis() + ANCS_REPLAY_WAIT_MS;
     char addr[24];
     bool rnd = false;
     lockState();
@@ -1525,6 +1608,8 @@ void handleLinkLost() {
   gattSubscribed = false;
   nameRead = false;
   timer.aliveCheck = 0;
+  replayTries = 0;
+  timer.replay = 0;
   clearGatt();
   clearPending();
   // Ни srv->deleteClient(), ни delete cli: объект клиента сервера живёт до
@@ -1575,6 +1660,8 @@ void handlePeerUp() {
   gattSubscribed = false;
   gattRetryAt = 0;
   nameRead = false;  // у каждого нового линка имя читается заново
+  replayTries = 0;
+  timer.replay = 0;
   clearGatt();
   // Скан и реклама больше не нужны: линк уже есть, а активный скан забрал бы
   // окна у соединения.
@@ -2258,6 +2345,8 @@ void ancs_loop_once() {
       // событиям, которые drainNs() не успел обработать из-за лимита.
       requestMissingAttrs();
       checkPendingTimeouts();
+      // Проверка всплеска — после разбора: событие могло прийти в этом такте.
+      checkReplay();
     }
   }
 
