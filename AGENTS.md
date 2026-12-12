@@ -152,7 +152,8 @@ ESP32-S3 прибор Honda Dunk AF78 на PlatformIO/Arduino. Один env: `jc
   на месте, при новом линке кольцо активных очищается (iOS пришлёт pre-existing).
   План и состояние — `docs/NAV_DEV.md`
   (раздел «Грабли, найденные живым iPhone» — обязательное чтение перед правками
-  attr-конвейера).
+  attr-конвейера). Спецификация передающей стороны (ScooterNav, формат
+  `NV|<маневр>|<м>|<speed>`) — `docs/ancs.md`.
 - Отладочный переход на экран без тапов: `view dash|trip|drag|diag|nav|phone|elm|about`. Глагол
   именно `view` — `screen`, `scr` и `screenshot` заняты выгрузкой кадра
   (`screenshot_handle_line`). Кадр снимает `tools/screenshot.py`.
