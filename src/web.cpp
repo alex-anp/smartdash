@@ -1273,6 +1273,10 @@ bool web_is_busy() { return webBusy; }
 
 bool web_is_requested() { return webWanted; }
 
+// Сколько клиентов на точке. WiFi.softAPgetStationNum() — чтение счётчика
+// из Wi-Fi-стека, без блокировки радио, поэтому его можно звать из отчёта PERF.
+uint8_t web_station_count() { return webRunning ? WiFi.softAPgetStationNum() : 0; }
+
 void web_loop() {
   if (webDone) {
     webDone = false;

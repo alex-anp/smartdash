@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "config.h"
+#include "perf.h"
 #include "storage.h"
 
 namespace elm {
@@ -353,6 +354,8 @@ void drainRxRing(String& dst) {
 // кольцо, а конечный автомат команд в elmTask решает, когда ответ считается
 // полным.
 void notifyCB(NimBLERemoteCharacteristic*, uint8_t* data, size_t len, bool) {
+  // Сколько реально пришло по линку: PERF считает по этому эфирное время.
+  perf_radio_packet(false, len);
   portENTER_CRITICAL(&rxMux);
   for (size_t i = 0; i < len; i++) {
     const size_t next = (rxWriteIdx + 1) % RX_RING_SIZE;
@@ -687,6 +690,7 @@ bool sendCmdAsync(const char* cmd, uint32_t timeoutMs) {
   bool response = chrWrite->canWrite();
   bool ok = chrWrite->writeValue((uint8_t*)out, outLen + 1, response);
   if (!ok) return false;
+  perf_radio_packet(true, outLen + 1);
   cmdPending = cmd;
   cmdSentAt = millis();
   cmdTimeout = timeoutMs;

@@ -341,6 +341,9 @@ void initDriver() {
   setStatus(ElmStatus::Idle);
   clearFound();
   useOwnScan();
+  // Геометрия скана нужна счётчику радио: при окне, равном интервалу, сессия
+  // скана держит эфир целиком, и в строке RADIO airscan равно scan.
+  perf_radio_scan_window(SCAN_WINDOW_MS, SCAN_INTERVAL_MS);
 
   // Вся работа с BLE вынесена с ядра UI: вызовы сканирования и подключения
   // блокируются на сотни миллисекунд и заморозили бы тач и анимацию.
@@ -704,6 +707,12 @@ void elmTask(void*) {
     const uint32_t t = micros();
     elm_loop();
     perf_add(PERF_ELM, micros() - t);
+    // Состояния радио знает только эта задача: скан идёт, если объект сканера
+    // активен, линк — если GATT поднят (инициализация здесь ни при чём: эфир
+    // занят уже с момента соединения). На паузе сканер принадлежит ANCS, поэтому
+    // его скан нашему не приписываем — он попадает в счётчик ancs.
+    const bool scanning = !radioPaused && NimBLEDevice::getScan()->isScanning();
+    perf_radio(micros(), scanning, connected, radioPaused);
     vTaskDelay(pdMS_TO_TICKS(2));
   }
 }

@@ -15,6 +15,7 @@
 
 #include "config.h"
 #include "storage.h"
+#include "web.h"
 
 namespace {
 
@@ -24,12 +25,48 @@ struct Stat {
   uint32_t maxUs;
 };
 
+// Занятость радио за отчётный период. esp_coex_statistics() в этой сборке IDF
+// выпилен (в libcoexist.a остался только coex_status_get без счётчиков времени),
+// поэтому проценты считаются по факту того, что видит драйвер:
+//
+//   scan  — сколько времени шли сессии скана, умноженное на скважность
+//           окно/интервал: при окне, равном интервалу, скан занимает эфир всё
+//           это время целиком;
+//   link  — сколько времени жил линк, и сколько из этого реально ушло в эфир:
+//           пакеты и байты, которые транспорт отправил и принял;
+//   ancs  — сколько времени радио было отпущено ANCS (режим телефона).
+//
+// Время пакета считается по 1M PHY: 8 мкс на байт плюс ~250 мкс на преамбулу,
+// заголовок, CRC и межкадровый интервал с ACK. Это оценка снизу, без ретрансляций.
+constexpr uint32_t PKT_OVERHEAD_US = 250;
+constexpr uint32_t BYTE_AIR_US = 8;
+
+struct Radio {
+  uint32_t lastUs = 0;
+  uint32_t wallUs = 0;      // столько времени наблюдали
+  uint32_t scanUs = 0;      // из него шла сессия скана
+  uint32_t linkUs = 0;      // из него жил линк
+  uint32_t linkAirUs = 0;   // оценка эфира на обмен по линку
+  uint32_t ancsUs = 0;      // из него радио было отпущено ANCS
+  uint32_t txPkts = 0;
+  uint32_t rxPkts = 0;
+  uint32_t txBytes = 0;
+  uint32_t rxBytes = 0;
+  uint16_t windowMs = 45;
+  uint16_t intervalMs = 45;
+};
+
 portMUX_TYPE perfMux = portMUX_INITIALIZER_UNLOCKED;
 Stat stats[PERF_LANES];
+Radio radio;
 uint32_t lastCycleUs = 0;
 uint32_t lastReportMs = 0;
 
 uint32_t avgUs(const Stat& s) { return s.count ? s.totalUs / s.count : 0; }
+
+uint32_t pct(uint32_t part, uint32_t whole) {
+  return whole ? (uint32_t)((uint64_t)part * 100 / whole) : 0;
+}
 
 void report() {
   Stat snap[PERF_LANES];
@@ -67,6 +104,51 @@ void report() {
   storage_log("HEAP psram free=%u min=%u B",
               (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
               (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM));
+
+  // Занятость радио. `scan`/`link` — доля времени, когда шёл скан и когда жил
+  // линк; `airscan`/`airlink` — сколько из этого реально занято эфиром; `idle` —
+  // остаток, то есть время, свободное для Wi-Fi; `ancs` — радио отпущено ANCS
+  // (режим телефона), драйвер его не касается. Значения за 5 с, а не с загрузки:
+  // так видно переключение режимов.
+  //
+  // Честная оговорка: это BLE-сторона. Саму Wi-Fi-сторону в этой сборке IDF
+  // измерить нечем — esp_coex_statistics() выпилен, а coex_status_get() отдаёт
+  // флаги, а не время. `idle` поэтому — не «сколько занял Wi-Fi», а «сколько
+  // Bluetooth оставил радио свободным».
+  Radio r;
+  portENTER_CRITICAL(&perfMux);
+  r = radio;
+  radio.wallUs = 0;
+  radio.scanUs = 0;
+  radio.linkUs = 0;
+  radio.linkAirUs = 0;
+  radio.ancsUs = 0;
+  radio.txPkts = radio.rxPkts = 0;
+  radio.txBytes = radio.rxBytes = 0;
+  portEXIT_CRITICAL(&perfMux);
+
+  const uint32_t scanRfUs = r.windowMs >= r.intervalMs
+                                ? r.scanUs
+                                : (uint32_t)((uint64_t)r.scanUs * r.windowMs / r.intervalMs);
+  const uint32_t scanPct = pct(scanRfUs, r.wallUs);
+  const uint32_t linkPctRaw = pct(r.linkAirUs, r.wallUs);
+  // Оценка эфира по пакетам может превысить 100%, если за период ушло больше
+  // байт, чем позволяет нижняя граница: тогда показываем 100, а не 130.
+  const uint32_t linkPct = linkPctRaw < 100 ? linkPctRaw : 100;
+  const uint32_t ancsPct = pct(r.ancsUs, r.wallUs);
+  // Свободное радио — это остаток после нашего скана, нашего линка и времени,
+  // отданного ANCS. Время ANCS считается занятым намеренно: в этом режиме
+  // сканер и клиент принадлежат телефону, и что там происходит, нам не видно —
+  // записывать его в «свободно для Wi-Fi» было бы враньём в другую сторону.
+  // Складывать без ограничения нельзя: компоненты пересекаются по смыслу.
+  const uint32_t busyPct = scanPct + linkPct + ancsPct < 100 ? scanPct + linkPct + ancsPct : 100;
+  storage_log("RADIO scan=%u%% link=%u%% ancs=%u%% | airscan=%u%% airlink=%u%% bleidle=%u%%",
+              pct(r.scanUs, r.wallUs), pct(r.linkUs, r.wallUs), ancsPct, scanPct, linkPct,
+              100 - busyPct);
+  storage_log("RADIO pkt tx=%lu/%luB rx=%lu/%luB | ap=%d/%d",
+              (unsigned long)r.txPkts, (unsigned long)r.txBytes,
+              (unsigned long)r.rxPkts, (unsigned long)r.rxBytes,
+              web_is_enabled() ? 1 : 0, web_station_count());
 }
 
 }  // namespace
@@ -96,4 +178,45 @@ void perf_cycle(uint32_t nowUs) {
     report();
     perf_add(PERF_LOG, micros() - t);  // в следующей сводке: цена этой записи
   }
+}
+
+// Учёт эфирного времени. Вызывается из elmTask каждый такт (~2 мс), поэтому
+// здесь только сложение двух чисел: никаких аллокаций и вызовов в стек BLE.
+// `paused` — радио отпущено ANCS (режим телефона): наш драйвер к нему не
+// прикасается, но радио при этом занято телефоном, а не свободно.
+void perf_radio(uint32_t nowUs, bool scanning, bool linked, bool paused) {
+  portENTER_CRITICAL(&perfMux);
+  if (radio.lastUs != 0) {
+    const uint32_t dt = nowUs - radio.lastUs;
+    radio.wallUs += dt;
+    if (scanning) radio.scanUs += dt;
+    if (linked) radio.linkUs += dt;
+    if (paused) radio.ancsUs += dt;
+  }
+  radio.lastUs = nowUs;
+  portEXIT_CRITICAL(&perfMux);
+}
+
+void perf_radio_scan_window(uint16_t windowMs, uint16_t intervalMs) {
+  portENTER_CRITICAL(&perfMux);
+  radio.windowMs = windowMs;
+  radio.intervalMs = intervalMs;
+  portEXIT_CRITICAL(&perfMux);
+}
+
+// Учёт одного пакета линка: сколько их и сколько байт. Время в эфире считается
+// из размера пакета, поэтому ретрансляции и ACK в оценку не попадают — это
+// нижняя граница, а не точное значение.
+void perf_radio_packet(bool tx, size_t bytes) {
+  const uint32_t air = PKT_OVERHEAD_US + (uint32_t)bytes * BYTE_AIR_US;
+  portENTER_CRITICAL(&perfMux);
+  if (tx) {
+    radio.txPkts++;
+    radio.txBytes += bytes;
+  } else {
+    radio.rxPkts++;
+    radio.rxBytes += bytes;
+  }
+  radio.linkAirUs += air;
+  portEXIT_CRITICAL(&perfMux);
 }
