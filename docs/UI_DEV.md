@@ -240,7 +240,7 @@ View — обычная структура без поведения, `POD`, ф�
 ```cpp
 // 1. Скаляр: сравнить, нарисовать.
 if (!hasPrev || prev.speed != cur.speed) {
-  draw_speed(cur.speed);              // внутри: ui::dirty(...)
+  draw_speed_gauge(DASH_SPEED_GAUGE, cur.speed, ...);  // внутри: ui::dirty(...)
 }
 
 // 2. Интервал (дуга RPM): нужны оба конца, а не равенство.

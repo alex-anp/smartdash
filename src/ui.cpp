@@ -81,19 +81,46 @@ constexpr int RPM_SCALE_TICK_PX = 2;
 constexpr int RPM_SCALE_LABEL_R = 122;
 constexpr uint16_t RPM_SCALE_COLOR = 0x8044;  // #820826, тёмно-красная шкала с рисками
 
-// Блок скорости. "km/h" рисуется один раз в статике; при изменении значения
-// перекрашиваем только прямоугольник цифр, а не всю центральную область.
-// Оба разряда (десятки и единицы) существуют всегда: у значений 0..9 старший
-// разряд остаётся погашенным, но его сегменты видны как часть индикатора.
-constexpr int SPEED_DIGIT_W = 56;
-constexpr int SPEED_DIGIT_H = 96;
-constexpr int SPEED_SEG_T = 10;
-constexpr int SPEED_SPACING = 14;
-constexpr int SPEED_Y0 = SCREEN_CENTER_Y - 56;
-constexpr int SPEED_CLEAR_X = 110;
-constexpr int SPEED_CLEAR_Y = 118;
-constexpr int SPEED_CLEAR_W = 140;
-constexpr int SPEED_CLEAR_H = 104;  // до y=221; подпись km/h начинается с y=225
+// --- Табло скорости: одно на Dash и Nav -------------------------------------
+// Форма у табло одна — два семисегментных разряда и подпись "km/h" под ними,
+// прижатая правым краем к правому краю младшего разряда. Отличаются только
+// размеры и положение, поэтому геометрия приходит параметром (SpeedGauge), а не
+// зашита в функцию: раньше на Nav жила вторая копия отрисовки со своим размером
+// разряда и своей подписью по центру, и правки приходилось делать дважды.
+//
+// Диапазон — 0…99 км/ч, третьего разряда нет: на скутере 100+ не бывает, а
+// пустая третья позиция всю поездку выглядела бы поломкой. Значение вне
+// диапазона показывается как 99, а не отбрасывается — сама величина остаётся в
+// навигационном пакете и в журнале, обрезается только изображение.
+//
+// Оба разряда существуют всегда: у 0…9 десяткам передаётся -1 — сегменты гаснут,
+// но место остаётся видимым, поэтому табло не «прыгает» и не кажется выключенным.
+struct SpeedGauge {
+  int cx;         // центр пары разрядов
+  int y0;         // верх разрядов
+  int digitW;
+  int digitH;
+  int segT;       // толщина сегмента
+  int spacing;    // зазор между разрядами
+  int labelDy;    // от низа разрядов до центра подписи "km/h"
+  // Индекс шрифта в fontdata[], а не размер: третий аргумент drawString() —
+  // именно индекс, и 3 там означает GLCD 5×7, а не «в три раза крупнее».
+  // Масштаб задаётся setTextSize(), но подписи он не нужен: Font2 (индекс 2)
+  // без растяжения — тот же шрифт, что у статуса ELM и процентов прогресса.
+  uint8_t labelFont;
+};
+
+constexpr int SPEED_GAUGE_MAX = 99;
+// Стираемая область вокруг цифр. По бокам и сверху запас есть, снизу его почти
+// нет: под разрядами сразу начинается подпись "km/h", и щедрый отступ снизу
+// срезал бы её верх.
+constexpr int SPEED_CLEAR_PAD_X = 7;
+constexpr int SPEED_CLEAR_PAD_TOP = 6;
+constexpr int SPEED_CLEAR_PAD_BOTTOM = 2;
+
+// Dash: крупное табло по центру круга, подпись рисуется один раз в статике.
+constexpr SpeedGauge DASH_SPEED_GAUGE = {
+    SCREEN_CENTER_X, SCREEN_CENTER_Y - 56, 56, 96, 10, 14, 18, 2};
 
 // ЖК-блок в стиле Honda Dunk: окно 206x56, утопленное в чёрную рамку.
 // Фон — приглушённый желтоватый «old-school LCD», символы — чёрные сегменты;
@@ -753,28 +780,47 @@ void draw_seg_digit(lgfx::LGFX_Device& d, int x, int y, int w, int h, int t, int
   draw_seg_mask(d, x, y, w, h, t, digitMask(digit), on, off, 2);
 }
 
-// Блок скорости. Подпись "km/h" рисуется один раз в draw_static(), поэтому здесь
-// перекрашивается только прямоугольник цифр. Оба разряда рисуются всегда: у значений
-// 0..9 десяткам передаётся -1 — все сегменты гасятся, но индикатор остаётся видимым.
-void draw_speed(int speed) {
+// Нарисовать табло скорости. Подпись "km/h" здесь не стирается и не рисуется:
+// статику с ней рисует вызывающий (Dash — draw_static(), Nav — кадр целиком), а
+// здесь перерисовывается только прямоугольник цифр. Стираемая область прижата
+// к цифрам снизу — под ними сразу подпись.
+//
+// Вывод на панель виджет не делает: кадр заканчивает вызывающий. На Dash это
+// flushDirty() всего экрана (там же дуга RPM и нижний блок), на Nav — flush()
+// целого кадра: и табло, и подпись живут внутри одного кадра, и выводить их
+// порознь значило бы показать цифры раньше, чем подпись и остальную раскладку.
+void draw_speed_gauge(const SpeedGauge& s, int speed, uint16_t on, uint16_t off) {
   auto& d = g();
-  speed = constrain(speed, 0, 99);
+  speed = constrain(speed, 0, SPEED_GAUGE_MAX);
+  const int totalW = s.digitW * 2 + s.spacing;
+  const int x0 = s.cx - totalW / 2;
 
-  const int totalW = SPEED_DIGIT_W * 2 + SPEED_SPACING;
-  const int x0 = SCREEN_CENTER_X - totalW / 2;
+  const int clearX = x0 - SPEED_CLEAR_PAD_X;
+  const int clearY = s.y0 - SPEED_CLEAR_PAD_TOP;
+  const int clearW = totalW + 2 * SPEED_CLEAR_PAD_X;
+  const int clearH = s.digitH + SPEED_CLEAR_PAD_TOP + SPEED_CLEAR_PAD_BOTTOM;
+  d.fillRect(clearX, clearY, clearW, clearH, TFT_BLACK);
+  addDirtyRect(clearX, clearY, clearW, clearH);
 
-  d.fillRect(SPEED_CLEAR_X, SPEED_CLEAR_Y, SPEED_CLEAR_W, SPEED_CLEAR_H, TFT_BLACK);
-  addDirtyRect(SPEED_CLEAR_X, SPEED_CLEAR_Y, SPEED_CLEAR_W, SPEED_CLEAR_H);
+  // Десятки у 0…9 гасятся (-1), младший разряд горит всегда.
+  const int tens = speed / 10;
+  draw_seg_digit(d, x0, s.y0, s.digitW, s.digitH, s.segT, tens == 0 ? -1 : tens,
+                 on, off);
+  draw_seg_digit(d, x0 + s.digitW + s.spacing, s.y0, s.digitW, s.digitH, s.segT,
+                 speed % 10, on, off);
+}
 
-  const uint16_t on = 0xFFFF;
-  const uint16_t off = UI_FRAME;
-  const int d1 = speed / 10;
-  const int d2 = speed % 10;
-
-  draw_seg_digit(d, x0, SPEED_Y0, SPEED_DIGIT_W, SPEED_DIGIT_H, SPEED_SEG_T,
-                 d1 == 0 ? -1 : d1, on, off);
-  draw_seg_digit(d, x0 + SPEED_DIGIT_W + SPEED_SPACING, SPEED_Y0, SPEED_DIGIT_W,
-                 SPEED_DIGIT_H, SPEED_SEG_T, d2, on, off);
+// Подпись "km/h" под табло. Правый край совпадает с правым краем младшего
+// разряда — так подпись читается как часть индикатора, а не как отдельная строка.
+// Шрифт задаётся индексом в fontdata[] (см. labelFont), а не третьим аргументом
+// как масштабом: drawString() принимает там индекс шрифта.
+void draw_speed_label(const SpeedGauge& s, uint16_t color) {
+  auto& d = g();
+  const int right = s.cx + (s.digitW * 2 + s.spacing) / 2;
+  d.setTextDatum(middle_right);
+  d.setTextColor(color, TFT_BLACK);
+  d.drawString("km/h", right, s.y0 + s.digitH + s.labelDy, s.labelFont);
+  d.setTextDatum(middle_center);
 }
 
 // ЖК-окно: скруглённая чёрная рамка, внутри — подсветка с лёгким затемнением
@@ -1082,12 +1128,7 @@ void draw_static() {
   draw_arc_bg();
   draw_rpm_scale();
   // Подпись скорости тем же шрифтом, что и статус ELM (Font2, без масштабирования).
-  // Правый край совпадает с правым краем второго (младшего) разряда.
-  const int speedRight = SCREEN_CENTER_X + (SPEED_DIGIT_W * 2 + SPEED_SPACING) / 2;
-  d.setTextDatum(middle_right);
-  d.setTextColor(UI_SUBTLE, TFT_BLACK);
-  d.drawString("km/h", speedRight, SPEED_Y0 + SPEED_DIGIT_H + 18, 2);
-  d.setTextDatum(middle_center);
+  draw_speed_label(DASH_SPEED_GAUGE, UI_SUBTLE);
 
   ui::request_full_frame();
 }
@@ -1158,7 +1199,8 @@ void draw_dash_screen(const DashView* prev, const DashView& v) {
     else update_rpm(prev->rpm, v.rpm);
   }
 
-  if (!prev || prev->speed != v.speed) draw_speed(v.speed);
+  if (!prev || prev->speed != v.speed)
+    draw_speed_gauge(DASH_SPEED_GAUGE, v.speed, TFT_WHITE, UI_FRAME);
 
   const bool bottomChanged =
       !prev || prev->coolant_c != v.coolant_c || prev->volt_dv != v.volt_dv ||
@@ -1969,7 +2011,10 @@ NavView nav_view(uint32_t now) {
     v.haveGuide = true;
     v.maneuver = (uint8_t)g.maneuver;
     v.dist_m = g.dist_m;
-    v.speed = g.speed_kmh;
+    // Скорость приводится к тому, что рисуется: табло общее с Dash и знает
+    // только 0…99. Без этого differ видел бы разницу между 104 и 105 км/ч, при
+    // которых кадр одинаков (обе дают 99), и перерисовывал бы табло зря.
+    v.speed = g.speed_kmh > SPEED_GAUGE_MAX ? SPEED_GAUGE_MAX : g.speed_kmh;
     v.progress = g.progress;
     v.remain_m = g.remain_m;
     v.stale = (uint32_t)(now - g.atMs) > NAV_STALE_MS;
@@ -2034,20 +2079,23 @@ constexpr int NAV_BADGE_ARROW = 66;              // стрелка внутри 
 constexpr uint16_t NAV_BADGE_BG = 0x1C7F;        // синий фон значка
 constexpr uint16_t NAV_BADGE_INK = 0xFFFF;       // белая стрелка на синем
 
-// Табло скорости на Nav: разряды 40x68, сегмент 7 px. Мельче, чем на Dash
-// (56x96), но крупнее строки Drag: в правой половине оно должно читаться
-// боковым зрением.
-//
-// Младшие два разряда видны всегда, как на главном экране: при 0…9 десяткам
-// передаётся -1 — сегменты гаснут, но место остаётся видимым, поэтому табло не
-// «прыгает» и не кажется выключенным. Третий разряд появляется только с
-// 100 км/ч: на скутере это редкость, а пустая третья позиция всю поездку
-// выглядела бы поломкой.
+// Табло скорости на Nav — то же, что на Dash, только меньше: разряды 40x68,
+// сегмент 7 px. Форма одна (два разряда и "km/h"), поэтому отрисовка общая —
+// draw_speed_gauge() из блока Dash. В правой половине табло должно читаться
+// боковым зрением, но спорить размером со стрелкой манёвра ему незачем.
 constexpr int NAV_DIGIT_W = 40;
 constexpr int NAV_DIGIT_H = 68;
 constexpr int NAV_SEG_T = 7;
 constexpr int NAV_DIGIT_GAP = 10;
-constexpr int NAV_SPEED_MAX = 999;  // больше не бывает ни у скутера, ни в пакете
+constexpr SpeedGauge NAV_SPEED_GAUGE = {
+    NAV_RIGHT_CX,
+    NAV_SPEED_Y - NAV_DIGIT_H / 2,
+    NAV_DIGIT_W,
+    NAV_DIGIT_H,
+    NAV_SEG_T,
+    NAV_DIGIT_GAP,
+    NAV_UNIT_Y - (NAV_SPEED_Y - NAV_DIGIT_H / 2) - NAV_DIGIT_H,  // 20
+    2};
 
 const char* const* nav_arrow_rows(uint8_t maneuver)
 {
@@ -2121,12 +2169,6 @@ void draw_nav_badge(lgfx::LGFX_Device& d, int cx, int cy, const char* const* row
   if (rows)
     draw_icon_mask_scaled(d, cx, cy, NAV_ARROW_W, NAV_ARROW_H, NAV_BADGE_ARROW,
                           rows, ink);
-}
-
-void drawStatsDigit(lgfx::LGFX_Device& d, int x, int y, int digit, uint16_t on,
-                    uint16_t off)
-{
-  draw_seg_digit(d, x, y, NAV_DIGIT_W, NAV_DIGIT_H, NAV_SEG_T, digit, on, off);
 }
 
 // Полоса прогресса маршрута: пройденная часть горит цветом активных цифр,
@@ -2213,27 +2255,12 @@ void draw_nav_screen(const NavView* prev, const NavView& v)
     d.drawString(dist, NAV_LEFT_CX, NAV_DIST_Y, &fonts::Font2);
     d.setTextSize(1);
 
-    // Правая половина — скорость из пакета навигатора. Ведущий разряд виден
-    // всегда, как на главном экране: у 0…9 он погашен (-1), но место остаётся,
-    // поэтому табло не прыгает и не выглядит выключенным. Третий разряд нужен
-    // только для 100+ км/ч.
-    const int speed = v.speed > NAV_SPEED_MAX ? NAV_SPEED_MAX : (int)v.speed;
-    const int digits = speed >= 100 ? 3 : 2;
-    const int totalW = NAV_DIGIT_W * digits + NAV_DIGIT_GAP * (digits - 1);
-    const int x0 = NAV_RIGHT_CX - totalW / 2;
-    const int y0 = NAV_SPEED_Y - NAV_DIGIT_H / 2;
-    int place = 1;
-    for (int i = 0; i < digits; i++) place *= 10;
-    for (int i = 0; i < digits; i++) {
-      place /= 10;
-      const int dgt = (speed / place) % 10;
-      // Погашенным может быть только ведущий разряд: 0…9 — десятки.
-      const bool blank = (dgt == 0 && i == 0);
-      drawStatsDigit(d, x0 + (NAV_DIGIT_W + NAV_DIGIT_GAP) * i, y0,
-                     blank ? -1 : dgt, main, UI_FRAME);
-    }
-    d.setTextColor(muted, TFT_BLACK);
-    d.drawString("km/h", NAV_RIGHT_CX, NAV_UNIT_Y, 2);
+    // Правая половина — скорость из пакета навигатора. Табло то же, что на
+    // главном экране (draw_speed_gauge): диапазон 0…99, оба разряда видны
+    // всегда, у 0…9 десятки погашены. Устаревшая подсказка гасит и цифры, и
+    // подпись.
+    draw_speed_gauge(NAV_SPEED_GAUGE, v.speed, main, UI_FRAME);
+    draw_speed_label(NAV_SPEED_GAUGE, muted);
 
     // Прогресс маршрута и остаток до финиша.
     snprintf(buf, sizeof(buf), "%u%%", (unsigned)v.progress);
