@@ -59,6 +59,13 @@ volatile bool fuelPollResetReq = false;
 volatile bool radioPaused = false;
 volatile bool radioPauseReq = false;
 
+// Придержать скан, пока поднята точка доступа WEB. В отличие от паузы ANCS,
+// линк и опрос OBD продолжаются: останавливается только поиск в эфире.
+// Активный скан с окном 100% делит единственное радио с Wi-Fi, и телефон видит
+// AP через десятки секунд вместо секунд.
+volatile bool scanHeld = false;
+volatile bool scanHoldReq = false;
+
 uint32_t pollStatAt = 0;  // когда последний раз писали POLLSTAT
 
 // Запрос на сброс соединения.
@@ -520,6 +527,26 @@ void elm_loop() {
   // снятия паузы.
   if (radioPaused) return;
 
+  // Точка доступа поднята: гасим скан на время, пока она нужна. Линк не рвём —
+  // если адаптер уже подключён, опрос OBD продолжается без изменений.
+  if (scanHoldReq != scanHeld) {
+    scanHeld = scanHoldReq;
+    if (scanHeld) {
+      storage_log("SCAN hold: WEB AP up");
+      // Объект сканирования один на устройство; пока WEB нужна точка, поиск
+      // останавливаем, а не ставим на паузу с окном: любое сканирование делит
+      // радио с Wi-Fi.
+      NimBLEDevice::getScan()->stop();
+      needScanRestart = false;
+    } else {
+      storage_log("SCAN hold off: WEB AP down");
+      if (!isConnected()) {
+        retryAt = millis();
+        needScanRestart = true;
+      }
+    }
+  }
+
   if (requestDisconnect) cleanupLink();
 
   // Первым делом разбираем обрыв: дальше идут уже операции «живого» канала.
@@ -555,13 +582,19 @@ void elm_loop() {
 
   if (requestScanStart) {
     requestScanStart = false;
-    // Этот вызов может блокироваться на сотни миллисекунд; он выполняется только
-    // в BLE-задаче, поэтому цикл UI/тача его не дожидается.
-    // Во время активной попытки подключения NimBLE вернёт BLE_HS_EBUSY, и тогда
-    // запрос скана оставляем на потом: иначе поиск глох бы до ручного тапа «Scan».
-    useOwnScan();
-    if (connecting || !NimBLEDevice::getScan()->start(SCAN_TIME_MS, false)) {
+    // Пока WEB держит точку доступа, эфир не сканируем: запрос откладываем, а не
+    // теряем, иначе после снятия удержания поиск не возобновился бы.
+    if (scanHeld) {
       needScanRestart = true;
+    } else {
+      // Этот вызов может блокироваться на сотни миллисекунд; он выполняется только
+      // в BLE-задаче, поэтому цикл UI/тача его не дожидается.
+      // Во время активной попытки подключения NimBLE вернёт BLE_HS_EBUSY, и тогда
+      // запрос скана оставляем на потом: иначе поиск глох бы до ручного тапа «Scan».
+      useOwnScan();
+      if (connecting || !NimBLEDevice::getScan()->start(SCAN_TIME_MS, false)) {
+        needScanRestart = true;
+      }
     }
   }
 
@@ -638,7 +671,8 @@ void elm_loop() {
     obdPollStatReport();
   }
 
-  if (needScanRestart && !connected && !connecting && !doConnect && !requestDirectConnect) {
+  if (needScanRestart && !scanHeld && !connected && !connecting && !doConnect &&
+      !requestDirectConnect) {
     const uint32_t now = millis();
     if ((int32_t)(now - retryAt) >= 0) {
       needScanRestart = false;
@@ -704,6 +738,10 @@ void setPaused(bool paused) { radioPauseReq = paused; }
 
 bool isPaused() { return radioPaused; }
 
+// Придержать скан, пока поднята точка доступа WEB: линк и опрос не трогаем,
+// останавливаем только поиск в эфире. Заявка, как и у паузы.
+void setScanHold(bool hold) { scanHoldReq = hold; }
+
 ElmStatus getStatus() { return status; }
 
 }  // namespace elm
@@ -737,5 +775,9 @@ void elm_reset_fuel_poll() { elm::requestFuelPollReset(); }
 void elm_set_paused(bool paused) { elm::setPaused(paused); }
 
 bool elm_is_paused() { return elm::isPaused(); }
+
+// Пока поднята точка доступа, поиск адаптера приостановлен: активный скан
+// занимает радио и Wi-Fi почти не пробивается к телефону.
+void elm_set_scan_hold(bool hold) { elm::setScanHold(hold); }
 
 ElmStatus elm_status() { return elm::getStatus(); }

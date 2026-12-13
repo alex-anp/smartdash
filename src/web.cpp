@@ -1255,6 +1255,10 @@ static void webApplyResult() {
   // Токен мутирующих запросов живёт ровно одну сессию AP.
   csrfToken = "";
   if (actual) ensureCsrfToken();
+  // Пока точка поднята, поиск адаптера придерживается: активный BLE-скан занимает
+  // единственное радио, и телефон видит сеть через десятки секунд. Линк и опрос
+  // OBD при этом не рвутся — см. elm_set_scan_hold().
+  elm_set_scan_hold(actual);
   // В NVS сохраняем реально работающее состояние, а не запрошенное.
   if (gSettings.webEnabled != actual) {
     gSettings.webEnabled = actual;
