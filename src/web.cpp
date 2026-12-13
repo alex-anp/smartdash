@@ -117,8 +117,8 @@ bool csrfValid() {
 
 bool boolArg(const char* key) { return server.arg(key) == "1"; }
 
-// Проверка CSRF и действие над журналом (on/off) — общая для /log и /nav.
-void handle_log_toggle(bool* flag, const char* redirectUri) {
+// Проверка CSRF и включение/выключение записи журнала /elm.log.
+void handle_log_toggle(const char* redirectUri) {
   if (!csrfValid()) {
     sendForbidden();
     return;
@@ -128,7 +128,7 @@ void handle_log_toggle(bool* flag, const char* redirectUri) {
     server.send(400, "text/plain; charset=utf-8", "Bad request");
     return;
   }
-  settings_set_log_channel(flag, action == "on");
+  settings_set_log_enabled(action == "on");
   prgRedirect(redirectUri);
 }
 
@@ -287,7 +287,7 @@ String noticeBox(const char* cls, const char* text) {
   return "<p class='" + String(cls) + "'>" + text + "</p>";
 }
 
-// Строка «Storage: … (microSD)» — одинакова на страницах журналов и заездов.
+// Строка «Storage: … (microSD)» — одинакова на страницах журнала и заездов.
 String storageHint() {
   return "<p class='hint'>Storage: " + htmlEscape(storage_sd_label()) +
          " (microSD)</p>";
@@ -375,7 +375,6 @@ String rootPage() {
   p += btnLink("SET FUEL CALIBRATION", "/fuel");
   p += btnLink("DRAG LOG", "/drag", "btn alt");
   p += btnLink("ELM LOG", "/log", "btn alt");
-  p += btnLink("NAV LOG", "/nav", "btn alt");
   return p + pageTail();
 }
 
@@ -500,75 +499,29 @@ void handle_fuel_cal_post() {
   prgRedirect("/fuel?saved=1");
 }
 
-// Описание страницы журнала: у ELM и NAV отличается только подпись, эндпоинты
-// текста, порог ротации и необязательная подсказка.
-struct LogPageDesc {
-  const char* title;
-  const char* legend;
-  const char* pageUri;     // форма переключения записи (/log, /nav)
-  const char* textUri;     // текст и выгрузка (/elm-log, /nav-log)
-  const char* rotation;    // порог ротации для подсказки
-  const char* hint;        // дополнительный абзац (nullptr — нет)
-  const char* clearPrompt; // текст подтверждения очистки
-  bool on;
-  size_t size;
-};
-
-String logPage(const LogPageDesc& d, const char* clearedMsg) {
-  String p = pageHead(d.title);
-  if (clearedMsg) {
-    p += noticeBox("ok", clearedMsg);
-  }
-  p += "<fieldset><legend>";
-  p += d.legend;
-  p += "</legend><p class='hint'>Recording: ";
-  p += d.on ? "<b>ON</b>" : "<b>OFF</b>";
-  if (!gSettings.logsEnabled) p += " (master switch is off)";
+// Журнал — отдельная страница; /elm-log остаётся текстовым эндпоинтом.
+// Запись переключается здесь же: не нужно уходить в общие настройки, чтобы
+// выключить диагностику на время, когда журнал не нужен.
+String logPage(bool cleared) {
+  String p = pageHead("ELM log");
+  if (cleared) p += noticeBox("ok", "Log cleared.");
+  p += "<fieldset><legend>ELM LOG</legend><p class='hint'>Recording: ";
+  p += gSettings.logElm ? "<b>ON</b>" : "<b>OFF</b>";
   p += "</p>" + storageHint() + "<p class='hint'>Stored: ";
-  p += String(d.size);
-  p += " bytes (rotation at ";
-  p += d.rotation;
-  p += ")</p>";
-  if (d.hint) {
-    p += "<p class='hint'>";
-    p += d.hint;
-    p += "</p>";
-  }
+  p += String(storage_log_size());
+  p += " bytes (rotation at 1 MB)</p>";
+  p += "<p class='hint'>Text view shows the last 32 KB by default.</p>";
   p += "</fieldset>";
-  // Запись переключается здесь же: не нужно уходить в общие настройки, чтобы
-  // выключить диагностику на время, когда журнал не нужен.
-  p += postForm(d.pageUri, d.on ? "off" : "on") +
-       submitButton(d.on ? "STOP RECORDING" : "START RECORDING", "btn alt") + "</form>";
-  const String uri(d.textUri);
-  p += "<div class='row'>" + btnLink("VIEW TAIL", uri) +
-       btnLink("VIEW FULL LOG", uri + "?all=1") + "</div>";
-  p += "<div class='row'>" + btnLink("DOWNLOAD TAIL", uri + "?dl=1", "btn alt") +
-       btnLink("DOWNLOAD FULL", uri + "?all=1&amp;dl=1", "btn alt") + "</div>";
-  p += postForm(d.textUri, "clear") +
-       submitButton("CLEAR LOG", "btn danger", d.clearPrompt) + "</form>";
+  p += postForm("/log", gSettings.logElm ? "off" : "on") +
+       submitButton(gSettings.logElm ? "STOP RECORDING" : "START RECORDING", "btn alt") + "</form>";
+  p += "<div class='row'>" + btnLink("VIEW TAIL", "/elm-log") +
+       btnLink("VIEW FULL LOG", "/elm-log?all=1") + "</div>";
+  p += "<div class='row'>" + btnLink("DOWNLOAD TAIL", "/elm-log?dl=1", "btn alt") +
+       btnLink("DOWNLOAD FULL", "/elm-log?all=1&amp;dl=1", "btn alt") + "</div>";
+  p += postForm("/elm-log", "clear") +
+       submitButton("CLEAR LOG", "btn danger", "Clear ELM log?") + "</form>";
   p += btnLink("MAIN", "/", "btn alt");
   return p + pageTail();
-}
-
-// Журнал — отдельная страница; /elm-log остаётся текстовым эндпоинтом.
-String logPage(bool cleared) {
-  const LogPageDesc d{"ELM log", "ELM LOG", "/log", "/elm-log", "1 MB",
-                      "Text view shows the last 32 KB by default.",
-                      "Clear ELM log?", gSettings.logsEnabled && gSettings.logElm,
-                      storage_log_size()};
-  return logPage(d, cleared ? "Log cleared." : nullptr);
-}
-
-// Журнал навигации: страница в том же стиле, что и /log; текст — /nav-log,
-// очистка — POST /nav-log с CSRF-токеном.
-String navPage(bool cleared) {
-  const LogPageDesc d{"Nav log", "NAV LOG", "/nav", "/nav-log", "512 KB",
-                      "Notifications from the phone (ANCS) for the maneuver "
-                      "parser dataset. Personal messages are logged too - clear "
-                      "the log after export.",
-                      "Clear nav log?", gSettings.logsEnabled && gSettings.logNav,
-                      storage_nav_log_size()};
-  return logPage(d, cleared ? "Nav log cleared." : nullptr);
 }
 
 // Каждый заезд лежит отдельным CSV. Со списка открывается страница просмотра
@@ -893,15 +846,10 @@ String settingsPage(bool saved) {
   p += selectField("rotation", "ROTATION", rotations, 4, gSettings.rotation);
   p += "</fieldset>";
 
-  p += "<fieldset><legend>Logs</legend>";
-  p += onOffField("logs_enabled", "MASTER", gSettings.logsEnabled);
+  p += "<fieldset><legend>Log</legend>";
   p += onOffField("log_elm", "ELM LOG", gSettings.logElm);
-  p += onOffField("log_nav", "NAV LOG", gSettings.logNav);
-  p += "<p class='hint'>MASTER stops both channels; the channel switches keep their "
-       "state for when it is turned back on. START on a log page turns MASTER on too, "
-       "so the other channel resumes as well if its switch is ON. Recording starts and "
-       "stops immediately: the file is closed, already written data stays readable. "
-       "Drag CSVs are always recorded.</p>";
+  p += "<p class='hint'>Recording starts and stops immediately: the file is closed, "
+       "already written data stays readable. Drag CSVs are always recorded.</p>";
   p += "</fieldset>";
 
   p += "<fieldset><legend>Fuel</legend>";
@@ -986,7 +934,7 @@ void handle_settings_post() {
   parseFloat("volt_mid", next.voltMid);
   parseFloat("volt_hi", next.voltHigh);
   parseInt("rotation", next.rotation);
-  // Флаги журналов: отсутствие поля (например, страница из кэша браузера)
+  // Флаг журнала: отсутствие поля (например, страница из кэша браузера)
   // означает «не трогать», а не «включить».
   auto parseFlag = [&ok](const char* key, bool& dst) {
     if (!server.hasArg(key)) return;
@@ -995,9 +943,7 @@ void handle_settings_post() {
     else if (v == "0") dst = false;
     else ok = false;
   };
-  parseFlag("logs_enabled", next.logsEnabled);
   parseFlag("log_elm", next.logElm);
-  parseFlag("log_nav", next.logNav);
   if (server.hasArg("boot_anim")) {
     const String v = server.arg("boot_anim");
     if (v != "0" && v != "1") ok = false;
@@ -1105,27 +1051,7 @@ void web_init() {
     server.send(200, "text/html; charset=utf-8", logPage(boolArg("cleared")));
   });
   // Переключение записи ELM-журнала прямо со страницы журнала (PRG-редирект).
-  server.on("/log", HTTP_POST, []() { handle_log_toggle(&gSettings.logElm, "/log"); });
-
-  // Журнал навигации: страница в том же стиле, текст — /nav-log, очистка — POST.
-  server.on("/nav", HTTP_GET, []() {
-    server.send(200, "text/html; charset=utf-8", navPage(boolArg("cleared")));
-  });
-  server.on("/nav", HTTP_POST, []() { handle_log_toggle(&gSettings.logNav, "/nav"); });
-  server.on("/nav-log", HTTP_POST, []() {
-    if (!csrfValid() || server.arg("action") != "clear") {
-      sendForbidden();
-      return;
-    }
-    storage_clear_nav_log();
-    prgRedirect("/nav?cleared=1");
-  });
-  server.on("/nav-log", HTTP_GET, []() {
-    const LogStream log{storage_nav_log_size(), storage_nav_log_tail_start,
-                        storage_read_nav_log, storage_hold_nav_rotation,
-                        boolArg("all") ? "nav-full.log" : "nav-tail.log"};
-    stream_log(log);
-  });
+  server.on("/log", HTTP_POST, []() { handle_log_toggle("/log"); });
 
   // Подробные данные заездов: по одному CSV на заезд в /drag.
   server.on("/drag", HTTP_GET, []() {

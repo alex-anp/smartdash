@@ -7,8 +7,8 @@
 
 // Тонкая обёртка над Arduino Preferences (NVS) и microSD.
 // В NVS лежит адрес последнего успешного ELM и счётчик загрузок;
-// журналы и CSV заездов пишутся на внешнюю карту (SDMMC) и живут между поездками.
-// Без карты прибор работает, но ничего не пишет: все функции журналов и заездов
+// журнал и CSV заездов пишутся на внешнюю карту (SDMMC) и живут между поездками.
+// Без карты прибор работает, но ничего не пишет: все функции журнала и заездов
 // молча возвращаются, пока карта не появится.
 void storage_init();
 // Раз в такт loop(): забрать результат фонового монтирования карты, заметить
@@ -83,11 +83,19 @@ void storage_log_v(const char* fmt, va_list args);
 // Сколько строк отброшено из-за переполнения очереди (для строки PERF).
 uint32_t storage_log_dropped();
 
-// Включение записи журналов. Выключенный канал не пишет новые строки и сразу
+// Почему прибор перезагрузился: короткое имя причины ("PANIC", "BROWNOUT", ...)
+// и её исходный код esp_reset_reason(). ESP-IDF печатает текст паники в UART0,
+// а у прибора консоль — USB CDC, поэтому сам текст теряется; причина сброса —
+// единственный след самопроизвольной перезагрузки. Читается из RTC-регистра,
+// переживает сброс.
+const char* storage_reset_reason_text();
+int storage_reset_reason_code();
+
+// Включение записи журнала. Выключенный журнал не пишет новые строки и сразу
 // закрывает свой файл (данные не теряются — они уже на карте); чтение, очистка
-// и ротация остаются рабочими. Флаги приходят из настроек, поэтому состояние
-// переживает перезагрузку. CSV заездов от них не зависит.
-void storage_set_log_flags(bool elm, bool nav);
+// и ротация остаются рабочими. Флаг приходит из настроек, поэтому состояние
+// переживает перезагрузку. CSV заездов от него не зависит.
+void storage_set_log_enabled(bool on);
 
 // Чтение журнала порциями: prev + current без лишней копии в памяти.
 size_t storage_log_size();
@@ -97,17 +105,6 @@ void storage_hold_log_rotation(bool hold);
 // Сдвинуть начало хвоста к началу полной строки.
 size_t storage_log_tail_start(size_t tailBytes);
 void storage_clear_log();
-
-// Журнал навигации: поток уведомлений ANCS пишется в отдельный файл /nav.log
-// (+ /nav.prev.log при 512 КБ). Свой мьютекс и дескриптор: запись одного
-// журнала не ждёт другого.
-void storage_nav_log(const char* fmt, ...);
-void storage_nav_log_v(const char* fmt, va_list args);
-size_t storage_nav_log_size();
-size_t storage_read_nav_log(char* buf, size_t len, size_t offset);
-void storage_hold_nav_rotation(bool hold);
-size_t storage_nav_log_tail_start(size_t tailBytes);
-void storage_clear_nav_log();
 
 // Подробные данные заезда: по одному CSV-файлу на заезд в каталоге /drag
 // на карте. Имя вида "0001_t60_b52.csv" кодирует номер, цель и номер загрузки.
@@ -134,10 +131,8 @@ void storage_drag_clear();
 
 // Вывод через USB Serial: "log" (хвост) и "log all" (весь файл).
 void storage_dump_log_serial(bool all);
-// То же для журнала навигации: 'nav notelog' / 'nav notelog all'.
-void storage_dump_nav_log_serial(bool all);
 // Состояние карты и листинг файлов — команда `sd`. Живёт здесь, потому что
-// нужны внутренние флаги mount и открытые дескрипторы журналов.
+// нужны внутренние флаги mount и открытый дескриптор журнала.
 void storage_dump_sd_state();
 
 #endif

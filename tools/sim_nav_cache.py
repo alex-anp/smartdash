@@ -1,23 +1,26 @@
 #!/usr/bin/env python3
-"""Проверка кэша активных уведомлений на экране Nav (без телефона).
+"""Проверка кэша активных уведомлений (кольцо ANCS, без телефона).
 
 Запуск:
   ~/.platformio/penv/bin/python tools/sim_nav_cache.py [PORT]
 
 Сценарий фиксированный и проверяет три свойства конвейера ancs.cpp:
 
-  1. Added по новому UID добавляет запись и увеличивает счётчик MESSAGE N/M.
+  1. Added по новому UID добавляет запись — растёт число активных записей
+     (`nav dump`, строка `notes:`; счётчика на экране больше нет с P4).
   2. Added/Modified по известному UID обновляет текст на месте — число
      записей не растёт (Яндекс Карты так повторяют подсказку с уменьшившимся
      расстоянием; раньше каждая такая доставка давала дубль в кольце).
-  3. Removed гасит запись по UID: из списка она исчезает, счётчик M
-     уменьшается, а в /nav.log остаётся и NAVS, и NAVD (история не теряется).
+  3. Removed гасит запись по UID: из списка она исчезает, а число активных
+     уменьшается. Истории журнала уведомлений больше нет (тексты на карту не
+     пишутся), поэтому проверяется только состояние кольца.
 
 После каждого шага печатается `nav dump`: строки с пометкой (closed) —
 закрытые уведомления, они лежат в кольце, но на экран не отдаются.
 """
 
 import glob
+import re
 import sys
 import time
 
@@ -44,10 +47,27 @@ def main():
     time.sleep(0.2)
     s.read_all()
 
+    def read_quiet(idle=0.25, limit=2.0):
+        # Читаем, пока поток не замолчит: ancs_loop() разбирает команду в своём
+        # такте, а USB CDC отдаёт вывод порциями. Фиксированная пауза 0.05 с
+        # обрывала ответ на середине, и вызывающий считал команду проглоченной.
+        buf = bytearray()
+        deadline = time.monotonic() + limit
+        last = time.monotonic()
+        while time.monotonic() < deadline:
+            chunk = s.read(4096)
+            if chunk:
+                buf.extend(chunk)
+                last = time.monotonic()
+            elif time.monotonic() - last > idle:
+                break
+            else:
+                time.sleep(0.01)
+        return bytes(buf).decode(errors="replace").strip()
+
     def command(line):
         s.write((line + "\n").encode())
-        time.sleep(0.05)
-        out = s.read_all().decode(errors="replace").strip()
+        out = read_quiet()
         if out:
             print(out)
         return out
@@ -55,10 +75,11 @@ def main():
     def note(fields):
         # Повтор с ростом паузы: ancs_loop() потребляет буфер в своём такте и
         # может быть занят, тогда команда отвечает "previous note not consumed".
+        # Повторять нужно именно ту же команду: она не была принята, поэтому
+        # новый UID не выдавался и дубля в кольце не будет.
         for attempt in range(8):
             s.write(("nav note " + fields + "\n").encode())
-            time.sleep(0.05)
-            out = s.read_all().decode(errors="replace").strip()
+            out = read_quiet()
             if "not consumed" in out:
                 wait = 0.2 * (attempt + 1)
                 print(f"busy, retry in {wait:.1f}s")
@@ -72,42 +93,72 @@ def main():
             return
         time.sleep(PAUSE)
 
+    def uids():
+        # UID выдаёт simNoteSeq, и он НЕ сбрасывается между `nav on`/`nav off`:
+        # после прошлого прогона первое уведомление получит вовсе не uid=1.
+        # Поэтому адресуем по фактическому UID, прочитанному из дампа.
+        dump = command("nav dump")
+        return re.findall(r"uid=(\d+)", dump)
+
+    def summary():
+        # "ANCS notes: N (M active)" — печатает сам прибор.
+        for line in command("nav dump").splitlines():
+            if line.startswith("ANCS notes:"):
+                return line.strip()
+        return "?"
+
     try:
         print(f"SIM nav cache {port}")
         command("nav on")
         command("nav info")
 
+        # 0. Кольцо могло остаться от прошлого прогона (выключение режима его не
+        #    очищает). Гасим всё, что висит, чтобы счётчики ниже были о самом
+        #    сценарии, а не о прошлом.
+        for old in uids():
+            note(f"uid={old} ev=2")
+        print(f"after cleanup: {summary()}")
+
         # 1. Две активные подсказки — как pre-existing при подписке.
         note('app="Яндекс Карты" title="Яндекс Карты" msg="Через 800 м поверните направо"')
         note('app="Яндекс Карты" title="Яндекс Карты" msg="Через 200 м поверните налево"')
-        command("nav dump")
+        print(f"after add: {summary()}")
         print("expect: notes: 2 (2 active)")
+
+        first = uids()[0] if uids() else None
+        if not first:
+            print("FAIL: no uid in dump")
+            return
 
         # 2. Обновление первой подсказки по её UID: текст меняется на месте,
         #    количество активных остаётся прежним (дубля быть не должно).
-        #    UID 1 — первый выданный симулятором (simNoteSeq стартует с 1).
-        note('uid=1 ev=1 app="Яндекс Карты" title="Яндекс Карты" msg="Через 300 м поверните направо"')
-        command("nav dump")
-        print("expect: notes: 2 (2 active), uid=1 с новым текстом, без второй записи uid=1")
+        note(f'uid={first} ev=1 app="Яндекс Карты" title="Яндекс Карты" '
+             f'msg="Через 300 м поверните направо"')
+        dump = command("nav dump")
+        print(f"after update: {summary()}")
+        print("expect: notes: 2 (2 active), "
+              f"uid={first} с новым текстом, без второй записи uid={first}")
+        print(f"  новый текст доехал: {'Через 300 м' in dump}")
 
-        # 3. Закрываем первое уведомление: из списка оно уходит, в кольце
-        #    остаётся погашенным (closed) — /nav.log историю сохраняет.
-        note('uid=1 ev=2')
-        command("nav dump")
-        print("expect: notes: 2 (1 active), uid=1 помечен (closed)")
+        # 3. Закрываем первое уведомление: активных остаётся 1, а закрытая
+        #    запись уходит в отдельную строку-счётчик "+ 1 closed".
+        note(f"uid={first} ev=2")
+        print(f"after remove: {summary()}")
+        print("expect: notes: 2 (1 active), + 1 closed")
 
         # 4. Новое уведомление другого приложения: снова 2 активных.
         note('app="Телефон" title="Телефон" msg="+7 916 123-45-67"')
-        command("nav dump")
+        print(f"after add 2: {summary()}")
         print("expect: notes: 3 (2 active)")
 
         # 5. Removed по неизвестному UID: ничего не добавляет и не ломает
         #    счётчики (в списке такого уведомления не было).
-        note('uid=999 ev=2')
-        command("nav dump")
+        note("uid=999 ev=2")
+        print(f"after remove unknown: {summary()}")
         print("expect: notes: 3 (2 active)")
 
-        command("nav notelog")
+        # Диагностика пакетов — в /elm.log (строки NAVX/NAVS/NAVD без текстов).
+        command("log")
     finally:
         try:
             command("nav off")

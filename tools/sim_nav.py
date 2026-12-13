@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Симуляция потока уведомлений для проверки экрана Nav и журнала /nav.log.
+"""Симуляция потока уведомлений для проверки экрана Nav.
 
 Запуск:
   ~/.platformio/penv/bin/python tools/sim_nav.py [PORT]
@@ -7,12 +7,18 @@
 Если PORT не указан, берётся первый найденный USB-CDC порт платы
 (/dev/cu.usbmodem* на macOS, /dev/ttyACM* или /dev/ttyUSB* на Linux).
 
-Сценарий фиксированный (не рандомизируется): подача одного «уведомления» на
-строку `nav note ...` с паузой ~300 мс, чтобы UI успевал перерисоваться.
-Значения повторяют ожидаемый формат Яндекс Карт (docs/NAV_DEV.md): длинный
-текст манёвра с кириллицей, короткая подсказка, дубликат, уведомление другого
-приложения. Экран Nav при этом открыт: перерисовка срабатывает на изменении
-ancs_note_count(), так что каждое сообщение видно на приборе.
+Сценарий фиксированный, без рандома: подача одного «уведомления» на строку
+`nav note ...` с паузой ~300 мс, чтобы UI успевал перерисоваться.
+
+Порядок проверяет экран целиком:
+
+1. Пакеты NV| (единственный источник подсказки, docs/ancs.md): один и тот же UID
+   обновляется событиями Modified — на экране меняются стрелка, расстояние,
+   скорость, прогресс и остаток. Последний пакет — прибытие (A с расстоянием 0),
+   после него Removed гасит подсказку.
+2. Свободный текст (Яндекс Карты и прочая шторка): экран его игнорирует — в
+   дороге нужен только манёвр. Уведомления шлются, чтобы убедиться, что кадр
+   Nav не меняется и чужие сообщения не подменяют навигацию.
 """
 
 import glob
@@ -22,6 +28,18 @@ import time
 import serial
 
 PAUSE = 0.3
+
+# Пакеты NV| от ScooterNav: манёвр, расстояние, скорость, прогресс, остаток.
+# UID один на всю сессию навигации — так делает живой навигатор, поэтому это
+# одновременно проверка обновления записи на месте (Modified).
+GUIDE_UID = 1
+GUIDE = [
+    "NV|S|250|0|0|4800",
+    "NV|R|150|42|37|2450",
+    "NV|L|80|25|68|980",
+    "NV|U|30|12|84|320",
+    "NV|A|0|0|100|0",
+]
 
 # Приложение, тема и тексты — как в ожидаемом дампе Яндекса; сообщения со
 # стрелками в Unicode проверяют пропуск неизвестных символов в latinSafe().
@@ -54,24 +72,46 @@ def main():
     time.sleep(0.2)
     s.read_all()
 
+    def read_quiet(idle=0.25, limit=2.0):
+        # Читаем, пока поток не замолчит: ancs_loop() разбирает команду в своём
+        # такте, а USB CDC отдаёт вывод порциями. Фиксированная пауза 0.05 с
+        # обрывала ответ на середине, и вызывающий считал команду проглоченной.
+        buf = bytearray()
+        deadline = time.monotonic() + limit
+        last = time.monotonic()
+        while time.monotonic() < deadline:
+            chunk = s.read(4096)
+            if chunk:
+                buf.extend(chunk)
+                last = time.monotonic()
+            elif time.monotonic() - last > idle:
+                break
+            else:
+                time.sleep(0.01)
+        return bytes(buf).decode(errors="replace").strip()
+
     def command(line):
         s.write((line + "\n").encode())
-        time.sleep(0.05)
-        out = s.read_all().decode(errors="replace").strip()
+        out = read_quiet()
         if out:
             print(out)
 
-    def note(app, title, msg):
+    def note(app, title, msg, uid=None, ev=None):
         # Ретрай с ростом паузы: ancs_loop() потребляет буфер в своём такте, но
         # может быть занят (GATT-discovery живого телефона, выгрузка журнала) —
         # тогда команда отвечает "previous note not consumed yet". Без ретрая
         # живой прогон 2026-12-02 терял 5 заметок из 7.
+        extra = ""
+        if uid is not None:
+            extra += f" uid={uid}"
+        if ev is not None:
+            extra += f" ev={ev}"
         for attempt in range(8):
-            s.write(f'nav note app="{app}" title="{title}" msg="{msg}"\n'.encode())
+            s.write(f'nav note{extra} app="{app}" title="{title}" msg="{msg}"\n'.encode())
             # Обязательно читать ответ: иначе буфер USB CDC заполнится и
-            # Serial.printf заблокирует UI-задачу.
-            time.sleep(0.05)
-            out = s.read_all().decode(errors="replace").strip()
+            # Serial.printf заблокирует UI-задачу. Ждём, пока поток замолчит:
+            # ответ приходит на такте ancs_loop(), а не сразу за write().
+            out = read_quiet()
             if "not consumed" in out:
                 wait = 0.2 * (attempt + 1)
                 print(f"busy, retry in {wait:.1f}s")
@@ -91,12 +131,30 @@ def main():
         command("nav on")
         command("nav info")
 
+        # 1. Основной путь: NV|-пакеты. Первый — Added, остальные — Modified по
+        # тому же UID, как у живого навигатора.
+        print("--- NV| packets (guidance screen)")
+        app = "com.scooternav.app"
+        title = "ScooterNav"
+        for i, msg in enumerate(GUIDE):
+            note(app, title, msg, uid=GUIDE_UID, ev=0 if i == 0 else 1)
+            print(f"guide: {msg}")
+        # Остановка навигации: навигатор убирает уведомление — экран чистится.
+        note(app, title, "", uid=GUIDE_UID, ev=2)
+        print("guide: removed (navigation stopped)")
+
+        # 2. Свободный текст. Экран его больше не показывает (решение
+        # 2026-12-13): в дороге нужен только манёвр, а чужие сообщения из
+        # шторки проскакивали на Nav вместо навигации. Шлём их, чтобы проверить
+        # именно это — кадр не должен меняться.
+        print("--- free text (ignored by the Nav screen)")
         for app, title, msg in NOTES:
             note(app, title, msg)
-            print(f"note: {app} | {title} | {msg}")
+            print(f"ignored: {app} | {title} | {msg}")
 
-        # Проверка выгрузки по USB: хвост журнала навигации.
-        command("nav notelog")
+        # Разобранные пакеты видны в /elm.log строками NAVX: без них «экран не
+        # обновился» не отличить от «пакет не дошёл».
+        command("log")
     finally:
         try:
             # Радио возвращаем адаптеру, чтобы прибор остался в штатном режиме.

@@ -51,7 +51,12 @@ void setup() {
   trip_init();      // Восстановить счётчики поездки из NVS (экран TRIP)
   // Строку BOOT пишет storage_loop(), когда карта реально смонтирована: в
   // setup() карты ещё нет, монтирование идёт в фоновой задаче.
-  Serial.println("SmartDash: 'log', 'log all', 'clear', 'sd', 'sim rpm=... spd=... coolant=... volt=...', 'nav help', 'scr'");
+  Serial.println("SmartDash: 'log', 'log all', 'clear', 'sd', 'boot', 'sim rpm=... spd=... coolant=... volt=...', 'nav help', 'scr'");
+  // Причина прошлого сброса — сразу при подключении. Панику ESP-IDF печатает
+  // в UART0, а здесь консоль USB CDC, поэтому текст паники теряется; эта
+  // строка показывает, был ли прошлый выход из строя паникой или питанием.
+  Serial.printf("reset reason: %s (%d)\r\n", storage_reset_reason_text(),
+                storage_reset_reason_code());
   display_init();  // ST77916 + подсветка + CST816S
   ui_init();       // Выделить спрайт и сбросить кэши отрисовки
   // Первый кадр дашборда рисуется в первом же loop(), а BLE начинает подключение

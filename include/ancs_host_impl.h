@@ -3,7 +3,7 @@
 
 #include "ancs_host.h"
 
-// Реализация AncsHost для SmartDash: радио у ELM327, журналы на microSD,
+// Реализация AncsHost для SmartDash: радио у ELM327, журнал на microSD,
 // адрес телефона в NVS. Живёт всё время работы прошивки.
 class AncsHostImpl : public AncsHost {
  public:
@@ -12,13 +12,9 @@ class AncsHostImpl : public AncsHost {
   bool radioReady() override;
 
   void log(const char* fmt, va_list args) override;
-  void noteLog(const char* fmt, va_list args) override;
   void console(const char* fmt, va_list args) override;
 
   const char* deviceName() override;
-
-  void dumpNoteLog(bool all) override;
-  void clearNoteLog() override;
 
   String lastPhone() override;
   int lastPhoneType() override;

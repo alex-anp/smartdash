@@ -20,11 +20,13 @@
 
 #include "battery_icon.h"
 #include "ancs.h"
+#include "nav.h"
 #include "config.h"
 #include "display.h"
 #include "dragrace.h"
 #include "elm327.h"
 #include "font_digits.h"
+#include "nav_arrows.h"
 #include "perf.h"
 #include "segment_digits.h"
 #include "settings.h"
@@ -255,54 +257,6 @@ bool phoneHoldsRadio = false; // elm_is_paused() в прошлом такте
 // «был → пропал». Снимок данных этого перехода больше не несёт (connected из
 // него убран), а накопителю поездки нужно знать, что интервал разорван.
 bool linkWasConnected = false;
-// Состояние экрана Nav: какое уведомление показано и следит ли экран за
-// свежим. Живёт только в UI-задаче, поэтому мьютекс не нужен. Связанные поля
-// меняются вместе, поэтому это структура с методами, а не набор глобальных
-// переменных, которые можно рассинхронизировать.
-struct NavContext {
-  size_t sel = 0;   // 0 — самое свежее, растёт к старым
-  uint32_t uid = 0; // UID выбранной записи
-  bool uidValid = false;
-  // Режим слежения: пока пользователь не листал, всегда показывается позиция 0,
-  // и приход новых уведомлений сразу выводит их на экран. Без него навигация
-  // по UID держала бы экран на записи, свежей в момент открытия: подгрузка
-  // шторки (на живом iPhone приходило до 67 событий) оставляла пользователя
-  // на случайной записи из середины. Любое листание выключает режим, двойной
-  // тап по правому краю включает снова.
-  bool follow = true;
-
-  // Сброс при входе/выходе с экрана: снова самое свежее и слежение.
-  void reset() {
-    sel = 0;
-    uid = 0;
-    uidValid = false;
-    follow = true;
-  }
-
-  // Экран следует за свежим: позиция 0, UID не запоминается. Иначе записанный
-  // UID заставил бы экран «прилипнуть» к записи, которая была свежей в момент
-  // отрисовки.
-  void followFresh() {
-    sel = 0;
-    follow = true;
-    uidValid = false;
-  }
-
-  // Закрепить просмотр на позиции pos: UID запоминается, чтобы новые
-  // уведомления и удаления из середины списка не сдвигали открытое сообщение.
-  void pin(size_t pos) {
-    sel = pos;
-    follow = false;
-    AncsNote picked;
-    if (ancs_get_note(picked, sel)) {
-      uid = picked.uid;
-      uidValid = true;
-    } else {
-      uidValid = false;
-    }
-  }
-};
-NavContext nav;
 
 // Конечный автомат тача. Свайп определяется, пока палец ещё на экране (маленькая
 // задержка); тап формируется только при отпускании и смещении менее 24 px.
@@ -315,8 +269,7 @@ struct TouchInput {
   int32_t startY = 0;
   uint32_t startedAt = 0;
   uint32_t lastClick = 0;   // защита от повторного свайпа/тапа/кнопки
-  uint32_t lastTapAt = 0;   // для двойного тапа (Drag — сброс, Nav — край списка)
-  bool lastTapLeft = false; // половина экрана предыдущего тапа (левая = true)
+  uint32_t lastTapAt = 0;   // для двойного тапа: сброс замера на Drag
 };
 TouchInput touch;
 
@@ -867,6 +820,32 @@ void draw_mask(lgfx::LGFX_Device& d, int x0, int y0, int w, int h,
 void draw_icon_mask(lgfx::LGFX_Device& d, int x, int y, int w, int h,
                     const char* const* rows, uint16_t color) {
   draw_mask(d, x - w / 2, y - h / 2, w, h, rows, color);
+}
+
+// Та же маска, уменьшенная до стороны `dst` и центрированная по (x, y).
+// Ближайший сосед без сглаживания: стрелка манёвра — это сплошной контур из
+// толстых штрихов, и сглаживание на 360-пиксельном экране дало бы серую кайму
+// вместо белой кромки. Коэффициент усадки 96/72 = 1.33, поэтому каждый пиксель
+// источника либо попадает в цель, либо пропускается — дыр в контуре нет, потому
+// что самый тонкий штрих в масках заметно толще единицы.
+void draw_icon_mask_scaled(lgfx::LGFX_Device& d, int x, int y, int srcW, int srcH,
+                           int dst, const char* const* rows, uint16_t color) {
+  const int x0 = x - dst / 2;
+  const int y0 = y - dst / 2;
+  for (int dy = 0; dy < dst; ++dy) {
+    const int sy = dy * srcH / dst;
+    const char* bits = rows[sy];
+    int run = -1;
+    for (int dx = 0; dx <= dst; ++dx) {
+      const int sx = dx * srcW / dst;
+      const bool ink = dx < dst && bits[sx] == '#';
+      if (ink && run < 0) run = dx;
+      if (!ink && run >= 0) {
+        d.drawFastHLine(x0 + run, y0 + dy, dx - run, color);
+        run = -1;
+      }
+    }
+  }
 }
 
 // Цифры нижнего блока: сначала погашенная основа (все сегменты), затем поверх —
@@ -1921,63 +1900,59 @@ const char *ancs_status_text(AncsStatus s)
   }
 }
 
-// Перенос строки по словам под ширину экрана. Возвращает, сколько байт
-// исходной строки ушло в эту строку. Длинное слово (URL без пробелов) рубится
-// посимвольно: иначе одна «строка» вылезает за край и обрезается панелью.
-size_t wrapTake(const char *s, size_t from, size_t total, size_t maxChars)
-{
-  size_t take = total - from;
-  if (take <= maxChars)
-    return take;
-  take = maxChars;
-  while (take > 0 && s[from + take] != ' ')
-    take--;
-  return take ? take : maxChars;
-}
-
-// Вывести очередную строку переноса и вернуть число съеденных байт вместе с
-// пробелами на стыке строк.
-size_t wrapLine(lgfx::LGFX_Device& d, const char* s, size_t from, size_t total,
-                size_t maxChars, int y, int size) {
-  const size_t take = wrapTake(s, from, total, maxChars);
-  char line[32];
-  snprintf(line, sizeof(line), "%.*s", (int)take, s + from);
-  d.drawString(line, SCREEN_CENTER_X, y, size);
-  size_t next = from + take;
-  while (next < total && s[next] == ' ') ++next;
-  return next - from;
-}
-
-// Что видно на экране навигации. Текст уже транслитерирован (latinSafe), потому
-// что шрифт без кириллицы: это часть изображения, а не данных. Позиция и признак
-// «есть сообщение» тоже здесь — рисование больше ничего не решает.
+// Что видно на экране навигации. Единственный источник — пакет NV| от
+// ScooterNav (docs/ancs.md): манёвр, расстояние до него, скорость, прогресс и
+// остаток маршрута приходят готовыми, разбор делает src/nav.cpp. Всё, что
+// рисуется, лежит здесь — differ сравнивает те же поля, которые попадут на
+// панель.
+//
+// Остальные уведомления шторки экран не показывает вовсе: прибор в дороге
+// отвечает на один вопрос — куда и сколько, а текст чужого сообщения только
+// сбивает. Пока пакета нет (навигация не запущена), экран остаётся пустым с
+// подсказкой, что делать.
 struct NavView {
   uint8_t status = 0;   // AncsStatus числом
   bool linked = false;
   int8_t dotPhase = -1; // фаза точек внизу, -1 — без точек
-  size_t count = 0;     // сколько уведомлений активно
-  size_t sel = 0;       // позиция от конца: 0 — самое свежее
-  bool haveNote = false;
-  bool complete = true; // пришли все атрибуты
-  char app[128] = {};
-  char title[256] = {};
-  char body[512] = {};
+  bool haveGuide = false;
+  uint8_t maneuver = 0;  // NavManeuver числом
+  uint32_t dist_m = 0;
+  uint16_t speed = 0;
+  uint8_t progress = 0;
+  uint32_t remain_m = 0;
+  bool stale = false;  // пакет давно не обновлялся: цифры гаснут до серого
 };
 
 bool sameNavViewExceptDots(const NavView& a, const NavView& b) {
-  return a.status == b.status && a.linked == b.linked && a.count == b.count &&
-         a.sel == b.sel && a.haveNote == b.haveNote &&
-         a.complete == b.complete && strcmp(a.app, b.app) == 0 &&
-         strcmp(a.title, b.title) == 0 && strcmp(a.body, b.body) == 0;
+  if (a.status != b.status || a.linked != b.linked || a.haveGuide != b.haveGuide ||
+      a.stale != b.stale)
+    return false;
+  if (a.haveGuide &&
+      (a.maneuver != b.maneuver || a.dist_m != b.dist_m || a.speed != b.speed ||
+       a.progress != b.progress || a.remain_m != b.remain_m))
+    return false;
+  return true;
 }
 
 bool sameNavView(const NavView& a, const NavView& b) {
   return a.dotPhase == b.dotPhase && sameNavViewExceptDots(a, b);
 }
 
-// Собрать view экрана навигации. Восстановление позиции по UID живёт здесь, а не
-// в рисовании: иначе «что видно» менялось бы только во время кадра, и differ
-// сравнивал бы разные вещи.
+// Сколько подсказка терпит молчание навигатора, прежде чем погаснуть.
+//
+// Порог заведомо большой, и не только потому, что пакеты идут не чаще 1 Гц.
+// Навигатор не отправляет пакет, если он не изменился (docs/ancs.md, F-45),
+// поэтому на светофоре или в пробке поток замолкает на минуты при живом
+// маршруте: расстояние не меняется — пакета нет. Короткий порог гасил бы
+// подсказку ровно тогда, когда она нужнее всего. Реальный признак конца
+// навигации — `Removed` от навигатора, он гасит подсказку сразу (applyNote());
+// серый цвет здесь страхует только от «приложение умерло молча».
+constexpr uint32_t NAV_STALE_MS = 45000;
+
+// Собрать view экрана навигации. Разбор NV|-пакета живёт в src/nav.cpp: экран
+// только копирует готовые поля. Нет пакета — нет подсказки: показывать вместо
+// неё текст последнего уведомления из шторки больше не нужно (решение 2026-12-13),
+// иначе чужие сообщения проскакивают на экран вместо навигации.
 NavView nav_view(uint32_t now) {
   NavView v;
   const AncsStatus st = ancs_status();
@@ -1985,58 +1960,204 @@ NavView nav_view(uint32_t now) {
   AncsPhoneInfo info;
   v.linked = ancs_get_connected(info);
   (void)info;  // имя телефона в статусе не нужно: там PHONE ON
-
-  const size_t n = ancs_note_count();
-  // Позиция просмотра восстанавливается по UID: в активном списке записи
-  // сдвигаются, когда срабатывает Removed или приходит новое уведомление.
-  // Если открытое сообщение закрыли, показываем самое свежее. В режиме слежения
-  // (nav.follow) UID не восстанавливается: показывается позиция 0.
-  if (nav.follow)
-  {
-    nav.sel = 0;
-  }
-  else if (n > 0 && nav.uidValid)
-  {
-    size_t pos = 0;
-    nav.sel = ancs_note_pos(nav.uid, pos) ? pos : 0;
-  }
-  if (nav.sel >= n)
-    nav.sel = n ? n - 1 : 0;
-  v.count = n;
-  v.sel = nav.sel;
   // Индикатор PHONE внизу мигает, пока линк не поднялся и ANCS не выключен:
-  // точки рисуются во всех промежуточных состояниях, включая рекламу, поэтому
-  // фаза определена там же, где рисуется полоса.
+  // точки рисуются во всех промежуточных состояниях, включая рекламу.
   v.dotPhase = (!v.linked && st != AncsStatus::Off) ? busyDotPhase(now) : -1;
-  if (n == 0)
-    return v;
 
-  // nav.sel отсчитывается от конца: 0 — самое свежее. Читаем ровно одно
-  // сообщение, а не копию всего кольца.
-  AncsNote note;
-  if (!ancs_get_note(note, nav.sel))
-    return v;
-  // UID запоминаем только для закреплённого просмотра: в режиме слежения экран
-  // и так показывает позицию 0, а записанный UID заставил бы его «прилипнуть» к
-  // записи, которая была свежей в момент отрисовки.
-  if (!nav.follow)
-  {
-    nav.uid = note.uid;
-    nav.uidValid = true;
+  NavGuidance g = {};
+  if (nav_get(g)) {
+    v.haveGuide = true;
+    v.maneuver = (uint8_t)g.maneuver;
+    v.dist_m = g.dist_m;
+    v.speed = g.speed_kmh;
+    v.progress = g.progress;
+    v.remain_m = g.remain_m;
+    v.stale = (uint32_t)(now - g.atMs) > NAV_STALE_MS;
   }
-  v.haveNote = true;
-  v.complete = note.complete;
-  // Буфер должен вмещать самый длинный атрибут целиком: title/message приходят
-  // по 255 байт, а транслитерация может удлинить строку (щ → shch), поэтому
-  // запас двойной.
-  latinSafe(v.app, sizeof(v.app), note.app);
-  latinSafe(v.title, sizeof(v.title), note.title);
-  latinSafe(v.body, sizeof(v.body), note.message);
   return v;
 }
 
+// --- Экран навигации -------------------------------------------------------
+// Компоновка (круг 360x360, рабочая окружность r≈175 от центра 180,180):
+//
+//            NAV                        <- заголовок
+//   ┌────────────────────┬─────────────┐
+//   │    ↱               │             │  <- стрелка манёвра слева,
+//   │                    │    042      │     скорость справа
+//   │   150 m            │   km/h      │  <- расстояние под стрелкой
+//   ├────────────────────┴─────────────┤
+//   │  ██████████░░░░░░░░░░░░░░  37%   │  <- прогресс маршрута
+//   │      LEFT 2.4 km                 │  <- остаток до финиша
+//   └──────────────────────────────────┘
+//              PHONE ON
+//
+// Манёвр и расстояние — самая важная пара в дороге, поэтому они в левой
+// половине и крупно; скорость из пакета навигатора справа, семисегментным
+// рендером, как на Dash и Drag. Ниже — полоса прогресса и остаток: «сколько
+// ещё ехать» одним взглядом. Статус телефона остаётся внизу, как был.
+
+// Геометрия. Раскладка повторяет компоновку экрана:
+//   заголовок NAV (y=34), манёвр словом (y=72), линия 90,
+//   слева значок манёвра 96x96 (центр y=148) и расстояние (y=220), справа
+//   табло скорости (центр y=152) и «km/h» (y=206),
+//   полоса прогресса с процентами (y=246), остаток маршрута (y=274),
+//   линия 294, статус телефона (y=312), подсказка свайпа (y=338).
+// Левая и правая половины — по центру экрана: 90 и 270.
+//
+// Высоты подобраны по кругу: на y=250 свободная ширина — около 320 px, поэтому
+// полоса 170 px с процентами (Font2 без масштаба, до 33 px у «100%») занимает
+// 170+8+33 = 211 и уверенно помещается рядом с осью экрана.
+constexpr int NAV_LEFT_CX = SCREEN_CENTER_X / 2;                    // 90
+constexpr int NAV_RIGHT_CX = SCREEN_CENTER_X + SCREEN_CENTER_X / 2; // 270
+constexpr int NAV_MANEUV_Y = 148;   // центр значка манёвра
+constexpr int NAV_DIST_Y = 220;     // центр строки расстояния до манёвра
+constexpr int NAV_DIST_SIZE = 2;    // Font2 в два раза: «12.4 km» ≈ 98 px в половину
+constexpr int NAV_SPEED_Y = 152;    // центр табло скорости
+constexpr int NAV_UNIT_Y = 206;     // подпись km/h под табло
+constexpr int NAV_BAR_Y = 246;      // полоса прогресса
+constexpr int NAV_BAR_H = 10;
+constexpr int NAV_BAR_W = 170;
+constexpr int NAV_PCT_GAP = 8;      // зазор между полосой и процентами
+constexpr int NAV_REMAIN_Y = 274;   // остаток маршрута под полосой
+constexpr int NAV_RULE_TOP = 90;    // разделитель под словом манёвра
+constexpr int NAV_RULE_BOTTOM = 294; // разделитель над статусом телефона
+constexpr int NAV_STATUS_Y = 312;
+constexpr int NAV_HINT_Y = 338;
+
+// Значок манёвра: синий скруглённый квадрат с белой стрелкой внутри. Стрелки в
+// масках нарисованы на весь кадр 96x96 (максимум 86x85 пикселей чернил), поэтому
+// под подложку их надо уменьшить, а не просто положить сверху: иначе белое
+// закрасило бы весь значок и синего фона не осталось бы видно.
+constexpr int NAV_BADGE_W = 96;                  // сторона подложки
+constexpr int NAV_BADGE_R = 20;                  // радиус скругления
+constexpr int NAV_BADGE_ARROW = 66;              // стрелка внутри значка
+constexpr uint16_t NAV_BADGE_BG = 0x1C7F;        // синий фон значка
+constexpr uint16_t NAV_BADGE_INK = 0xFFFF;       // белая стрелка на синем
+
+// Табло скорости на Nav: разряды 40x68, сегмент 7 px. Мельче, чем на Dash
+// (56x96), но крупнее строки Drag: в правой половине оно должно читаться
+// боковым зрением.
+//
+// Младшие два разряда видны всегда, как на главном экране: при 0…9 десяткам
+// передаётся -1 — сегменты гаснут, но место остаётся видимым, поэтому табло не
+// «прыгает» и не кажется выключенным. Третий разряд появляется только с
+// 100 км/ч: на скутере это редкость, а пустая третья позиция всю поездку
+// выглядела бы поломкой.
+constexpr int NAV_DIGIT_W = 40;
+constexpr int NAV_DIGIT_H = 68;
+constexpr int NAV_SEG_T = 7;
+constexpr int NAV_DIGIT_GAP = 10;
+constexpr int NAV_SPEED_MAX = 999;  // больше не бывает ни у скутера, ни в пакете
+
+const char* const* nav_arrow_rows(uint8_t maneuver)
+{
+  switch ((NavManeuver)maneuver)
+  {
+  case NavManeuver::Right:    return NAV_ARROW_RIGHT;
+  case NavManeuver::Left:     return NAV_ARROW_LEFT;
+  case NavManeuver::Straight: return NAV_ARROW_STRAIGHT;
+  case NavManeuver::Uturn:    return NAV_ARROW_UTURN;
+  case NavManeuver::Arrive:   return NAV_ARROW_ARRIVE;
+  }
+  return nullptr;
+}
+
+// Расстояние до манёвра: до 999 м в метрах, до 10 км — километры с одной
+// десятой, дальше — целые километры. Один знак после запятой осмыслен только
+// там, где он различим на приборе; «245.3 km» — это лишний разряд, который
+// ещё и не влезает в половину экрана.
+// Прибытие (A с расстоянием 0) — не «0 m», а «NOW»: пакет NV|A|0|… штатный и
+// означает, что до финиша не осталось пути.
+void format_nav_dist(uint32_t m, char* out, size_t len)
+{
+  if (m < 1000)
+    snprintf(out, len, "%u m", (unsigned)m);
+  else if (m < 10000)
+    snprintf(out, len, "%.1f km", (double)m / 1000.0);
+  else
+    snprintf(out, len, "%u km", (unsigned)((m + 500) / 1000));
+}
+
+// Остаток маршрута — та же единица, что у расстояния до манёвра, но с подписью
+// слева, чтобы строка читалась как «осталось всего»: "LEFT 2.4 km".
+void format_nav_remain(uint32_t m, char* out, size_t len)
+{
+  char dist[16];
+  format_nav_dist(m, dist, sizeof(dist));
+  snprintf(out, len, "LEFT %s", dist);
+}
+
+// Подсказка манёвра словом: пакет передаёт только код, а на экране нужно
+// направление для того, кто смотрит на прибор, а не на телефон. Стрелка
+// повторяет то же самое крупно, поэтому слово мелкое и служебное.
+const char* nav_maneuver_text(uint8_t maneuver)
+{
+  switch ((NavManeuver)maneuver)
+  {
+  case NavManeuver::Right:    return "TURN RIGHT";
+  case NavManeuver::Left:     return "TURN LEFT";
+  case NavManeuver::Straight: return "STRAIGHT";
+  case NavManeuver::Uturn:    return "U-TURN";
+  case NavManeuver::Arrive:   return "ARRIVE";
+  }
+  return "";
+}
+
+// Значок манёвра: синий скруглённый квадрат с белой стрелкой. Подложка — не
+// украшение: белая стрелка на чёрном экране сливалась с белыми цифрами скорости,
+// а цветной значок сразу отделяет «куда ехать» от «с какой скоростью». Радиус
+// скругления повторяет пропорцию плиток интерфейса (22 из 104), поэтому значок
+// читается как элемент того же набора, а не как случайный прямоугольник.
+void draw_nav_badge(lgfx::LGFX_Device& d, int cx, int cy, const char* const* rows,
+                    bool dim)
+{
+  const int x = cx - NAV_BADGE_W / 2;
+  const int y = cy - NAV_BADGE_W / 2;
+  // Устаревшая подсказка гаснет целиком: синяя плитка, оставшаяся яркой, врала
+  // бы о живых данных сильнее, чем посеревшая стрелка.
+  const uint16_t bg = dim ? UI_FRAME : NAV_BADGE_BG;
+  const uint16_t ink = dim ? UI_DIM : NAV_BADGE_INK;
+  d.fillRoundRect(x, y, NAV_BADGE_W, NAV_BADGE_W, NAV_BADGE_R, bg);
+  if (rows)
+    draw_icon_mask_scaled(d, cx, cy, NAV_ARROW_W, NAV_ARROW_H, NAV_BADGE_ARROW,
+                          rows, ink);
+}
+
+void drawStatsDigit(lgfx::LGFX_Device& d, int x, int y, int digit, uint16_t on,
+                    uint16_t off)
+{
+  draw_seg_digit(d, x, y, NAV_DIGIT_W, NAV_DIGIT_H, NAV_SEG_T, digit, on, off);
+}
+
+// Полоса прогресса маршрута: пройденная часть горит цветом активных цифр,
+// оставшаяся — тёмная рамка. Рамка рисуется всегда, чтобы полоса не «прыгала»
+// при 0 % и 100 %.
+//
+// Полоса стоит ровно по центру экрана: это главный индикатор «сколько пройдено»,
+// и его середина должна совпадать с осью прибора, а не с серединой пары
+// «полоса + проценты». Проценты рисуются следом справа и на центр не влияют:
+// иначе при смене разрядности (37% -> 100%) полоса уезжала бы с оси.
+void draw_nav_progress(lgfx::LGFX_Device& d, uint8_t progress, bool dim,
+                       const char* pct)
+{
+  const int barX = SCREEN_CENTER_X - NAV_BAR_W / 2;
+  d.drawRoundRect(barX, NAV_BAR_Y, NAV_BAR_W, NAV_BAR_H, NAV_BAR_H / 2, UI_DIM);
+  const int innerX = barX + 2;
+  const int innerW = NAV_BAR_W - 4;
+  const int fillW = innerW * (int)progress / 100;
+  if (fillW > 0)
+    d.fillRoundRect(innerX, NAV_BAR_Y + 2, fillW, NAV_BAR_H - 4, (NAV_BAR_H - 4) / 2,
+                    dim ? UI_DIM : TFT_WHITE);
+  // Проценты — Font2 без масштаба: их ширина уже посчитана textWidth(), а
+  // третий аргумент drawString() — индекс шрифта, а не масштаб (см. расстояние).
+  const int pctW = d.textWidth(pct, &fonts::Font2);
+  d.setTextColor(dim ? UI_DIM : UI_SUBTLE, TFT_BLACK);
+  d.drawString(pct, barX + NAV_BAR_W + NAV_PCT_GAP + pctW / 2,
+               NAV_BAR_Y + NAV_BAR_H / 2, &fonts::Font2);
+}
+
 // Экран навигации пассивен: ни подключение, ни отключение телефона отсюда не
-// делаются — только показ активных уведомлений и статус радио внизу. Управление
+// делаются — только показ подсказки навигатора и статус радио внизу. Управление
 // радио — в окне Phone Monitor.
 void draw_nav_screen(const NavView* prev, const NavView& v)
 {
@@ -2052,85 +2173,91 @@ void draw_nav_screen(const NavView* prev, const NavView& v)
 
   const AncsStatus st = (AncsStatus)v.status;
   const bool linked = v.linked;
-  const size_t n = v.count;
-
-  screenHeader(d, "NAV", 38, 4);
-
-  // Вторая строка — счётчик сообщений: первое число — позиция показанного
-  // (1 — самое свежее), второе — сколько уведомлений сейчас активно.
   char buf[48];
-  snprintf(buf, sizeof(buf), "MESSAGE %u/%u", (unsigned)(n ? v.sel + 1 : 0),
-           (unsigned)n);
-  d.setTextColor(UI_SUBTLE, TFT_BLACK);
-  d.drawString(buf, SCREEN_CENTER_X, 74, 2);
-  drawRule(d, 92);
 
-  if (n == 0)
+  // Заголовок как на About и на Drag/Trip: шрифт Font2 size 2, а не крупные
+  // цифры. Слово MOD ставит Nav в один ряд с замерами — экран показывает режим,
+  // а не отдельную величину, и крупный заголовок тут только спорил со стрелкой.
+  screenHeader(d, "NAV MOD", 34, 2);
+
+  // Вторая строка — направление манёвра словом. Она же служит подписью к
+  // стрелке: крупная иконка и мелкое слово повторяют друг друга намеренно —
+  // стрелка читается сразу, слово уточняет разворот и прибытие.
+  d.setTextColor(UI_SUBTLE, TFT_BLACK);
+  d.drawString(v.haveGuide ? nav_maneuver_text(v.maneuver) : "", SCREEN_CENTER_X, 72, 2);
+  drawRule(d, NAV_RULE_TOP);
+
+  if (v.haveGuide)
   {
-    d.setTextColor(UI_DIM, TFT_BLACK);
-    d.drawString("phone notifications appear here", SCREEN_CENTER_X, 170, 1);
-    d.drawString("open PHONE to connect", SCREEN_CENTER_X, 190, 1);
+    // Цвет подсказки: белый, пока пакеты идут, серый — если навигатор замолчал
+    // дольше NAV_STALE_MS. Устаревшее значение не должно выглядеть живым.
+    const uint16_t main = v.stale ? UI_DIM : TFT_WHITE;
+    const uint16_t muted = v.stale ? UI_DIM : UI_SUBTLE;
+
+    // Левая половина — значок манёвра и расстояние до него.
+    draw_nav_badge(d, NAV_LEFT_CX, NAV_MANEUV_Y, nav_arrow_rows(v.maneuver),
+                   v.stale);
+
+    char dist[16];
+    if (v.maneuver == (uint8_t)NavManeuver::Arrive && v.dist_m == 0)
+      snprintf(dist, sizeof(dist), "NOW");
+    else
+      format_nav_dist(v.dist_m, dist, sizeof(dist));
+    // Расстояние — первое, что нужно водителю, поэтому оно крупное. Это Font2 в
+    // два раза, а не Font4: в Font4 нет '.', 'k', 'm' и '/', поэтому «12.4 km»
+    // нарисовалось бы с пропусками. Третий аргумент drawString() — индекс шрифта
+    // (fontdata[]), а не масштаб, поэтому размер задаётся setTextSize().
+    // «245.3 km» в size 2 — это 114 px из ~150 доступных в половине.
+    d.setTextSize(NAV_DIST_SIZE);
+    d.setTextColor(main, TFT_BLACK);
+    d.drawString(dist, NAV_LEFT_CX, NAV_DIST_Y, &fonts::Font2);
+    d.setTextSize(1);
+
+    // Правая половина — скорость из пакета навигатора. Ведущий разряд виден
+    // всегда, как на главном экране: у 0…9 он погашен (-1), но место остаётся,
+    // поэтому табло не прыгает и не выглядит выключенным. Третий разряд нужен
+    // только для 100+ км/ч.
+    const int speed = v.speed > NAV_SPEED_MAX ? NAV_SPEED_MAX : (int)v.speed;
+    const int digits = speed >= 100 ? 3 : 2;
+    const int totalW = NAV_DIGIT_W * digits + NAV_DIGIT_GAP * (digits - 1);
+    const int x0 = NAV_RIGHT_CX - totalW / 2;
+    const int y0 = NAV_SPEED_Y - NAV_DIGIT_H / 2;
+    int place = 1;
+    for (int i = 0; i < digits; i++) place *= 10;
+    for (int i = 0; i < digits; i++) {
+      place /= 10;
+      const int dgt = (speed / place) % 10;
+      // Погашенным может быть только ведущий разряд: 0…9 — десятки.
+      const bool blank = (dgt == 0 && i == 0);
+      drawStatsDigit(d, x0 + (NAV_DIGIT_W + NAV_DIGIT_GAP) * i, y0,
+                     blank ? -1 : dgt, main, UI_FRAME);
+    }
+    d.setTextColor(muted, TFT_BLACK);
+    d.drawString("km/h", NAV_RIGHT_CX, NAV_UNIT_Y, 2);
+
+    // Прогресс маршрута и остаток до финиша.
+    snprintf(buf, sizeof(buf), "%u%%", (unsigned)v.progress);
+    draw_nav_progress(d, v.progress, v.stale, buf);
+
+    char remain[32];
+    format_nav_remain(v.remain_m, remain, sizeof(remain));
+    d.setTextColor(main, TFT_BLACK);
+    d.drawString(remain, SCREEN_CENTER_X, NAV_REMAIN_Y, 2);
   }
   else
   {
-    if (!v.haveNote)
-      return;
-
-    // Строка 1 — приложение (крупно, оранжевым), строка 2 — тема (крупно,
-    // белым), дальше — блок текста сообщения с переносом по словам.
-    d.setTextColor(UI_SUBTLE, TFT_BLACK);
-    snprintf(buf, sizeof(buf), "%.20s", v.app);
-    d.drawString(buf, SCREEN_CENTER_X, 112, 2);
-
-    // Тема: до двух строк по 26 символов (Font2 size 2 — 12 px на символ, поля по
-    // 24 px). Если тема уложилась в одну строку, вторая остаётся под текст.
-    d.setTextColor(TFT_WHITE, TFT_BLACK);
-    int titleRows = 0;
-    {
-      size_t from = 0;
-      const size_t total = strlen(v.title);
-      while (titleRows < 2 && from < total)
-      {
-        from += wrapLine(d, v.title, from, total, 26, 134 + titleRows * 18, 2);
-        ++titleRows;
-      }
-    }
-    const int textTop = 134 + titleRows * 18 + 12;
-    drawRule(d, textTop - 12);
-    // Текст сообщения: сколько строк осталось до линии статуса, шаг 16 px.
-    if (v.body[0])
-    {
-      const size_t total = strlen(v.body);
-      size_t from = 0;
-      int row = 0;
-      // Сколько строк осталось до линии статуса (y=268): при одной строке темы
-      // их шесть, при двух — пять.
-      const int maxRows = (256 - textTop) / 16;
-      while (from < total && row < maxRows)
-      {
-        from += wrapLine(d, v.body, from, total, 26, textTop + row * 16, 2);
-        ++row;
-      }
-      if (from < total || !v.complete)
-      {
-        snprintf(buf, sizeof(buf), "%s%s", from < total ? "..." : "",
-                 !v.complete ? " partial" : "");
-        d.setTextColor(UI_LABEL, TFT_BLACK);
-        d.drawString(buf, SCREEN_CENTER_X, 258, 1);
-      }
-    }
-    else
-    {
-      d.setTextColor(UI_LABEL, TFT_BLACK);
-      d.drawString("no text", SCREEN_CENTER_X, 180, 2);
-      // Неполнота видна и без текста: «нет атрибутов» и «атрибуты пришли
-      // пустыми» — разные состояния.
-      if (!v.complete)
-        d.drawString("partial", SCREEN_CENTER_X, 200, 1);
-    }
+    // Пакета NV| нет: навигация в ScooterNav не запущена либо пакет ещё не
+    // дошёл. Уведомления шторки здесь не показываются — см. комментарий к
+    // NavView. Подсказка зависит от линка: без телефона идти в PHONE, с
+    // телефоном — запускать маршрут.
+    d.setTextColor(UI_DIM, TFT_BLACK);
+    const char* line1 = linked ? "no navigation yet" : "phone not connected";
+    const char* line2 = linked ? "start a route in ScooterNav" : "open PHONE to connect";
+    d.drawString(line1, SCREEN_CENTER_X, 168, 2);
+    d.drawString(line2, SCREEN_CENTER_X, 196, 1);
   }
 
-  drawRule(d, 268, 60, 240);
+  drawRule(d, NAV_RULE_BOTTOM, 60, 240);
 
   // Статус телефона внизу: два состояния — отключён и подключён. Промежуточные
   // (реклама, подключение) показываются точками, пока линк не поднялся.
@@ -2139,20 +2266,20 @@ void draw_nav_screen(const NavView* prev, const NavView& v)
   if (linked)
   {
     hideBusyLine();
-    d.drawString("PHONE ON", SCREEN_CENTER_X, 290, 2);
+    d.drawString("PHONE ON", SCREEN_CENTER_X, NAV_STATUS_Y, 2);
   }
   else if (st == AncsStatus::Off)
   {
     hideBusyLine();
-    d.drawString("PHONE OFF", SCREEN_CENTER_X, 290, 2);
+    d.drawString("PHONE OFF", SCREEN_CENTER_X, NAV_STATUS_Y, 2);
   }
   else
   {
-    drawBusyLine(d, "PHONE", 290, TFT_ORANGE, v.dotPhase < 0 ? 0 : v.dotPhase);
+    drawBusyLine(d, "PHONE", NAV_STATUS_Y, TFT_ORANGE,
+                 v.dotPhase < 0 ? 0 : v.dotPhase);
   }
 
-  drawSwipeHint(d, "TAP LEFT/RIGHT - MESSAGES", 320);
-  drawSwipeHint(d, "SWIPE UP - PHONE", 338);
+  drawSwipeHint(d, "SWIPE UP - PHONE", NAV_HINT_Y);
 
   flush();
 }
@@ -3356,24 +3483,9 @@ void draw_about_screen(const AboutView& v) {
 }
 
 // Тап-зоны: на ELM — Scan/список, на Phone — Connect/Disconnect, на About —
-// только кнопка WEB, на Nav — листание по половинам экрана. Дашборд, Drag и Diag
-// тапы игнорируют: навигация свайпом, а случайное касание не должно менять радио.
-// Двойной тап на Nav — прыжок к краю списка: справа самое свежее, слева самое
-// старое. После прыжка вправо экран снова следит за свежим, после влево — стоит
-// на старой записи.
-void handle_nav_double_tap(int32_t x)
-{
-  const size_t n = ancs_note_count();
-  if (n == 0)
-    return;
-  if (x < SCREEN_CENTER_X)
-    nav.pin(n - 1);  // самое старое
-  else
-    nav.followFresh();  // самое свежее
-  SD_LOG("[UI] nav double tap -> pos %u/%u follow=%d\n", (unsigned)nav.sel,
-         (unsigned)n, (int)nav.follow);
-}
-
+// только кнопка WEB. Дашборд, Nav, Drag и Diag тапы игнорируют: навигация
+// свайпом, а случайное касание не должно меняться радио. Листания уведомлений
+// на Nav больше нет: экран показывает одну подсказку навигатора.
 void handle_tap(int32_t x, int32_t y) {
   if (screen() == ui::Id::About) {
     if (WEB_BTN.contains(x, y)) {
@@ -3382,37 +3494,6 @@ void handle_tap(int32_t x, int32_t y) {
       // и он сам увидит «WEB STARTING...» в этом же такте.
       ui::screen_for(ui::Id::About).invalidate();
     }
-    return;
-  }
-  if (screen() == ui::Id::Nav)
-  {
-    // Листание уведомлений тапами по половинам экрана: слева — предыдущее
-    // (более старое), справа — следующее (к свежим).
-    const size_t n = ancs_note_count();
-    if (n == 0)
-      return; // листать нечего
-    // Одиночный тап — шаг на одно сообщение.
-    if (x < SCREEN_CENTER_X)
-    {
-      if (nav.sel + 1 < n)
-      {
-        nav.sel++;
-      }
-    }
-    else
-    {
-      if (nav.sel > 0)
-      {
-        nav.sel--;
-      }
-    }
-    // Слежение выключается, пока выбрано не самое свежее, и включается на
-    // позиции 0. pin() заодно фиксирует UID выбранного сообщения, иначе
-    // nav_view() вернул бы позицию к прежнему.
-    if (nav.sel == 0)
-      nav.followFresh();
-    else
-      nav.pin(nav.sel);
     return;
   }
   if (screen() == ui::Id::PhoneConnect)
@@ -3593,10 +3674,9 @@ void poll_touch() {
   const bool isTap = now - touch.startedAt < 800 && adx < TAP_MAX_SHIFT &&
                      ady < TAP_MAX_SHIFT;
   // Двойной тап распознаётся по паре подряд идущих тапов не дальше 400 мс и
-  // в той же половине экрана: два тапа «слева, справа» — это листание, а не
-  // прыжок к краю.
+  // в той же половине экрана. Серию собирает только Drag (сброс замера): на
+  // остальных экранах тап одиночный.
   const bool secondTap = touch.lastTapAt && now - touch.lastTapAt <= 400;
-  const bool sameHalf = touch.lastTapLeft == (touch.startX < SCREEN_CENTER_X);
   // Удержание на Trip. Сброс выполняется на отпускании, а не в момент порога:
   // так палец сначала видит подсказку RELEASE NOW, а увести палец в сторону до
   // отпускания — значит передумать. Условие пересчитывается по конечному
@@ -3605,16 +3685,12 @@ void poll_touch() {
       adx < TRIP_HOLD_SHIFT && ady < TRIP_HOLD_SHIFT) {
     // Касание не должно заодно засчитаться тапом и попасть в серию двойных.
     touch.lastTapAt = 0;
-    touch.lastTapLeft = false;
     touch.lastClick = now;
     SD_LOGln("[UI] trip reset (hold)");
     resetTripRun();
     return;
   }
-  if (isTap && screen() != ui::Id::Drag && screen() != ui::Id::Nav) {
-    touch.lastTapAt = 0;
-    touch.lastTapLeft = false;
-  }
+  if (isTap && screen() != ui::Id::Drag) touch.lastTapAt = 0;
   if (isTap && screen() == ui::Id::Drag && secondTap) {
     // Второй тап за 400 мс — сброс замера. Третий не продолжает серию.
     touch.lastTapAt = 0;
@@ -3623,19 +3699,7 @@ void poll_touch() {
     resetDragRun();
     return;
   }
-  if (isTap && screen() == ui::Id::Nav && secondTap && sameHalf) {
-    // Nav: двойной тап — прыжок к краю списка. Одиночный тап листает по
-    // одному, поэтому без этой ветки серия просто сдвинула бы экран на две
-    // записи вместо перехода к самому свежему.
-    touch.lastTapAt = 0;
-    touch.lastClick = now;
-    handle_nav_double_tap(touch.startX);
-    return;
-  }
-  if (isTap) {
-    touch.lastTapAt = now;
-    touch.lastTapLeft = touch.startX < SCREEN_CENTER_X;
-  }
+  if (isTap) touch.lastTapAt = now;
   if (isTap && now - touch.lastClick > 250) {
     touch.lastClick = now;
     SD_LOG("[UI] tap %d,%d\n", (int)touch.x, (int)touch.y);
@@ -3818,9 +3882,8 @@ void applyScreenState(ui::Id next, bool resetCaches) {
   if (next == ui::Id::PhoneConnect) screenState.phoneReturn = prev;
   screenState.cur = next;
   // Серия двойного тапа живёт внутри одного экрана: тап, которым ушли с Drag,
-  // не должен «доклеиться» к тапу на Nav или About.
+  // не должен «доклеиться» к тапу на About или ELM.
   touch.lastTapAt = 0;
-  touch.lastTapLeft = false;
 
   ui::screen_for(prev).leave(next);
   ui::screen_for(next).enter(prev);
@@ -4088,47 +4151,44 @@ class NavScreen final : public ui::Screen {
  public:
   ui::Id id() const override { return ui::Id::Nav; }
   void invalidate() override { drawnValid_ = false; }
-  // Уход с экрана сбрасывает листание: при возврате снова самое свежее и режим
-  // слежения. Раньше это стояло веткой в applyScreenState().
   void leave(ui::Id) override {
-    nav.reset();
+    // Состояния листания больше нет: экран каждый раз собирается заново по
+    // текущей подсказке, а кэш кадра при возврате не нужен.
     drawnValid_ = false;
     built_ = false;
   }
   void tick(const ui::Frame& f) override {
-    now_ = f.now;
-    // View строится не каждый такт: сборка копирует тексты и гоняет
-    // транслитерацию, а tick() зовётся сотни раз в секунду. Достаточно дешёвого
-    // ключа: версия кольца уведомлений, состояние линка и выбор пользователя.
+    // View строится не каждый такт: tick() зовётся сотни раз в секунду, а
+    // подсказка меняется не чаще раза в секунду. Дешёвый ключ — версия
+    // подсказки (растёт на каждый принятый пакет и на её сброс) и состояние линка.
     const AncsStatus st = ancs_status();
     AncsPhoneInfo info;
     const bool linked = ancs_get_connected(info);
-    const uint32_t ver = ancs_notes_version();
-    const size_t n = ancs_note_count();
+    const uint32_t gver = nav_version();
     // Фаза точек меняется сама по времени, поэтому её тоже надо заметить, иначе
     // полоса «PHONE» замрёт. Сама фаза — дешёвое поле: если изменилась только
-    // она, копировать тексты заново незачем.
+    // она, копировать поля подсказки заново незачем.
     const int8_t phase =
         (!linked && st != AncsStatus::Off) ? busyDotPhase(f.now) : -1;
-    if (built_ && ver == ver_ && st == status_ && linked == linked_ &&
-        n == count_ && nav.sel == sel_ && nav.follow == follow_) {
+    // Возраст подсказки — тоже часть картинки (цифры гаснут), поэтому раз в
+    // NAV_STALE_MS/8 view пересобирается даже без новых пакетов: сравнение с
+    // drawn_ тогда само заметит переход «живое → устаревшее».
+    const bool staleTick = (f.now - staleCheckedAt_) >= NAV_STALE_MS / 8;
+    if (built_ && !staleTick && gver == guideVer_ && st == status_ && linked == linked_) {
       view_.dotPhase = phase;
       dotPhase_ = phase;
       return;
     }
-    view_ = nav_view(now_);
+    staleCheckedAt_ = f.now;
+    view_ = nav_view(f.now);
     built_ = true;
-    ver_ = ver;
+    guideVer_ = gver;
     status_ = st;
     linked_ = linked;
-    count_ = n;
-    sel_ = nav.sel;
-    follow_ = nav.follow;
     dotPhase_ = phase;
   }
-  // Перерисовка по изменению изображения, а не по таймеру: раньше раз в 600 мс
-  // экран собирался целиком только чтобы поймать пришедшее уведомление. Позиция,
-  // текст и статус входят в view, поэтому differ видит их сам.
+  // Перерисовка по изменению изображения, а не по таймеру: подсказка и статус
+  // входят в view, поэтому differ видит их сам.
   void frame(const ui::Frame&) override {
     if (drawnValid_ && sameNavView(drawn_, view_)) return;
     draw_nav_screen(drawnValid_ ? &drawn_ : nullptr, view_);
@@ -4141,13 +4201,10 @@ class NavScreen final : public ui::Screen {
   NavView drawn_{};
   bool drawnValid_ = false;
   bool built_ = false;  // view_ собран хотя бы раз
-  uint32_t ver_ = 0;
+  uint32_t guideVer_ = 0;
   AncsStatus status_ = AncsStatus::Off;
   bool linked_ = false;
-  size_t count_ = 0;
-  size_t sel_ = 0;
-  bool follow_ = true;
-  uint32_t now_ = 0;
+  uint32_t staleCheckedAt_ = 0;
   int8_t dotPhase_ = -1;
 };
 
@@ -4414,6 +4471,11 @@ void ui_loop() {
   }
   // Раз в 30 с счётчики уходят в NVS: писать пробег в флеш чаще нельзя.
   trip_tick(now);
+
+  // Подсказка навигатора собирается из кольца уведомлений ANCS здесь же, в
+  // UI-задаче: разбор идёт только при смене версии кольца, поэтому в тихие
+  // такты это одно сравнение. lib/ancs о формате пакета ничего не знает.
+  nav_track(now);
 
   t = micros();
   const ui::Id screenBeforeInput = screen();

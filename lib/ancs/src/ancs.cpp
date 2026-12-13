@@ -58,14 +58,6 @@ void alog(const char* fmt, ...) {
   va_end(args);
 }
 
-void nlog(const char* fmt, ...) {
-  if (!host) return;
-  va_list args;
-  va_start(args, fmt);
-  host->noteLog(fmt, args);
-  va_end(args);
-}
-
 void console(const char* fmt, ...) {
   if (!host) return;
   va_list args;
@@ -140,6 +132,45 @@ constexpr uint16_t ANCS_CONN_INTERVAL_MIN = 24;   // 30 мс
 constexpr uint16_t ANCS_CONN_INTERVAL_MAX = 40;   // 50 мс
 constexpr uint16_t ANCS_CONN_LATENCY = 0;         // без пропуска соединений
 constexpr uint16_t ANCS_CONN_SUPERVISION = 600;   // 6 с
+// iOS иногда перебивает параметры своими: в журнале после этого видно
+// `ANCSLINK itvl=24 lat=0 sup=72`, то есть 720 мс надзора вместо 6 с. При
+// таком надзоре контроллер объявляет телефон потерянным после одного-двух
+// пропущенных соединений, и линк рвётся с HCI 0x08 (`reason=520`) — ровно то,
+// что видели через 1.5–2.5 минуты после подключения. Запрос параметров один раз
+// в finishConnect() не помогает: телефон возвращает свои уже после него.
+// Поэтому раз в ANCS_STAT_MS (строка ANCSLINK) сверяем фактические параметры и,
+// если надзор просел ниже ANCS_CONN_SUPERVISION_MIN, просим 40/600 заново.
+// Порог 400 (4 с), а не 600: 2-секундный надзор от iOS работоспособен, и
+// дёргать его запросами незачем — лечим именно 720 мс, из-за которых рвётся.
+constexpr uint16_t ANCS_CONN_SUPERVISION_MIN = 400;
+// Как часто повторяем просьбу, если телефон продолжает настаивать на своём.
+// 30 с — компромисс: одна HCI-команда не мешает обмену, но и не превращается
+// в собственный трафик, который сам может стать причиной таймаута.
+constexpr uint32_t ANCS_PARAM_FIX_MS = 30000;
+// Сколько ждём после входящего линка, прежде чем просить 600. Звонок с просьбой
+// в первые полсекунды жизни линка — это смена параметров связи на ещё не
+// доказавшем жизнеспособность соединении: именно эта процедура один раз уронила
+// контроллер (`INT_WDT`, `ll_connection_update_ind_handler_hack`), а на коротких
+// входящих линках она попадает в то же окно, где они и умирают (наблюдение
+// 2026-12-13: b452, шесть входящих линков по 1-2 с). Поэтому сначала даём
+// линку подняться и подписаться, а сверку делает reassertConnParams().
+constexpr uint32_t ANCS_PARAM_LINK_GRACE_MS = 5000;
+// Повторное подключение после обрыва. Телефон подключается к прибору и сам, но
+// iOS делает это неохотно: после серии неудачных попыток перестаёт, и прибор
+// остаётся в рекламе навсегда (b452: шесть попыток телефона по 1-2 с, потом
+// 66 с тишины, пока не тапнули SmartDash в настройках Bluetooth). При этом
+// линк, который прибор поднимает САМ, живёт на порядок дольше: медиана 112 с
+// против 3.6 с у входящих (49 обрывов, 2026-12-13). Поэтому после обрыва зовём
+// connectTo() к сохранённому адресу сами, а реклама остаётся вторым путём.
+constexpr uint32_t ANCS_RECONNECT_DELAY_MS = 700;   // пауза перед первой попыткой
+constexpr uint32_t ANCS_RECONNECT_GAP_MS = 4000;    // пауза между попытками
+constexpr uint32_t ANCS_RECONNECT_CYCLE_MS = 30000; // пауза после серии неудач
+constexpr uint8_t ANCS_RECONNECT_TRIES = 3;         // попыток в одной серии
+// Линк, проживший меньше этого, считается «трепыханием»: если такие идут
+// подряд, автопереподключение начинает мешать самому себе (connect → обрыв →
+// connect). Тогда пауза растёт до ANCS_RECONNECT_CYCLE_MS, а не остаётся 700 мс.
+constexpr uint32_t ANCS_SHORT_LINK_MS = 5000;
+constexpr uint8_t ANCS_SHORT_LINK_LIMIT = 2;
 // Сколько ждём discovery+подписку на уже поднятом линке. Если линк есть, а
 // ANCS-характеристик нет и security не поднимается, устройство считает себя
 // подключённым, пока телефон уже показывает «Не подключено». Дольше ждать
@@ -216,7 +247,7 @@ struct AncsRequests {
 AncsRequests req;
 
 // Симуляция уведомления: UI кладёт тексты, ancs_loop() публикует его тем же
-// путём, что и живое (applyNote() с записью в /nav.log).
+// путём, что и живое (applyNote()).
 volatile bool simNoteReq = false;
 struct {
   uint32_t uid;     // 0 — новое уведомление, иначе событие по известному UID
@@ -289,7 +320,7 @@ volatile uint32_t notesVersion = 0;  // для перерисовки UI без 
 // Кольцо пополняется в порядке готовности атрибутов, а шторка телефона
 // упорядочена по времени появления уведомления, поэтому без сортировки записи
 // встают не на своё место. Индекс пересобирается лениво, по изменению
-// notesVersion, и нужен ещё ancs_note_pos().
+// notesVersion.
 size_t* noteOrder = nullptr;
 uint32_t noteOrderVersion = 0xFFFFFFFF;
 
@@ -316,6 +347,12 @@ struct AncsTimers {
   uint32_t security = 0;
   uint32_t aliveCheck = 0;
   uint32_t replay = 0;   // когда ждать всплеска шторки после подписки
+  uint32_t paramFix = 0; // когда в следующий раз сверять параметры связи
+  uint32_t reconnectAt = 0;    // когда следующая попытка переподключения
+  uint8_t reconnectTries = 0;  // сколько попыток уже сделано в этой серии
+  bool snap200 = false;        // снимок параметров через 200 мс после линка
+  bool snap1000 = false;       // и через 1 с: строка ANCSLINK раз в 10 с их не ловит
+  uint8_t backoff = 0;         // ступень затухания серий переподключений
 };
 AncsTimers timer;
 bool radioWaitLogged = false;
@@ -352,6 +389,21 @@ bool nameRead = false;  // Device Name (0x2A00) с телефона уже пр�
 NimBLEServer* srv = nullptr;
 bool serverReady = false;
 bool cliFromServer = false;  // cli получен из srv->getClient(), а не createClient()
+// «Хотим вернуть связь сами»: поднимается обрывом, снимается успешным линком,
+// ручным Disconnect и выключением режима. Нужен, чтобы авто-переподключение не
+// спорило с пользователем и не дозванивалось после явного отключения.
+bool reconnectWanted = false;
+// Запрет авто-переподключения до следующего явного подключения. Снять
+// reconnectWanted мало: если Disconnect нажат, пока наша исходящая попытка ещё
+// в полёте, teardownLink() её отменяет, и отмена приходит колбэком
+// onConnectFail/onDisconnect уже после того, как ветка Disconnect погасила
+// желание. Разбор такого эха снова поднял бы reconnectWanted и прибор
+// дозвонился бы против воли пользователя. Поэтому запрет живёт до connectTo(),
+// входящего линка или включения режима.
+bool reconnectBlocked = false;
+// Сколько кряду линков прожило меньше ANCS_SHORT_LINK_MS. Сбрасывается длинным
+// линком и снимается вместе с reconnectWanted.
+uint8_t shortLinks = 0;
 
 // Обрыв разбирает ancs_loop(), колбэк только фиксирует факт.
 volatile bool linkLost = false;
@@ -366,6 +418,12 @@ volatile int linkFailedReason = 0;
 volatile bool peerUp = false;
 volatile bool peerDown = false;
 volatile uint16_t peerConn = 0xFFFF;
+// Хендл «лишнего» входящего линка, который мы закрыли сами. Его DISCONNECT не
+// должен выглядеть потерей рабочего соединения. Сравнение идёт по хендлу
+// рабочего линка (`cli->getConnHandle()`), поэтому запись живёт только до
+// первого разбора: у стека хендл уникален среди активных соединений, а
+// переиспользование номера после закрытия отсекается сверкой с рабочим.
+uint16_t extraConn = 0xFFFF;
 char peerAddr[24] = "";
 uint8_t peerAddrType = BLE_ADDR_PUBLIC;
 bool gapHooked = false;
@@ -407,7 +465,7 @@ struct Pending {
   size_t subLen = 0;
   size_t msgLen = 0;
   // Атрибуты ограничены запросом ANCS_ATTR_LEN байт, локальные буферы взяты
-  // с запасом на них: message — основной текст навигационной подсказки.
+  // с запасом на них: message — самый длинный атрибут уведомления.
   char app[64] = "";
   char title[128] = "";
   char subtitle[128] = "";
@@ -543,80 +601,18 @@ Pending* findPending(const uint8_t* uid4, int* order) {
   return nullptr;
 }
 
-// Текст уведомления идёт в журнал отдельными строками: alog() обрезает
-// строку на 168 байтах, а app+title+subtitle+message в одну не помещаются.
+// Диагностика собранного уведомления — без самих текстов. Текст уведомления
+// (в том числе личные сообщения) на карту не пишется вообще: журнал нужен,
+// чтобы отличить «атрибуты не дошли» от «дошли, но пакет битый», а для этого
+// достаточно длин. Полные строки видны только в `nav dump` по USB.
 void logNote(const Pending& p) {
-  alog("ANCS NOTE uid=%lu ev=%u cat=%u cnt=%u flags=%02X got=%02X complete=%d",
-              (unsigned long)p.uidKey, (unsigned)p.event, (unsigned)p.category,
-              (unsigned)p.count, (unsigned)p.flags, (unsigned)p.got,
-              (p.got & GOT_ALL) == GOT_ALL ? 1 : 0);
-  if (p.app[0]) alog("ANCS APP uid=%lu %s", (unsigned long)p.uidKey, p.app);
-  if (p.title[0]) alog("ANCS TTL uid=%lu %s", (unsigned long)p.uidKey, p.title);
-  if (p.subtitle[0]) alog("ANCS SUB uid=%lu %s", (unsigned long)p.uidKey, p.subtitle);
-  if (p.message[0]) alog("ANCS MSG uid=%lu %s", (unsigned long)p.uidKey, p.message);
-}
-
-// --- Запись собранного уведомления в журнал уведомлений ---------------------
-// Одна строка на уведомление, по порядку появления: uid, событие, категория,
-// флаги и все тексты полями key=значение. Байты, ломающие построчный формат
-// (переводы строк, '|'), заменяются пробелом; '=' внутри текста не трогаем.
-// Фильтра по приложениям нет: пишется всё, выборку делает приложение.
-
-void navEscaped(char* dst, size_t cap, const char* src) {
-  size_t j = 0;
-  if (src) {
-    for (size_t i = 0; src[i] && j + 1 < cap; i++) {
-      const char ch = src[i];
-      dst[j++] = (ch == '\r' || ch == '\n' || ch == '\t' || ch == '|') ? ' ' : ch;
-    }
-  }
-  dst[j] = '\0';
-}
-
-// Добавить к строке поле " key=<экранированный текст>|". При нехватке места
-// вписывает сколько влезает и ставит '+' на месте последнего символа строки:
-// обрезанное поле видно сразу, а не превращается в потерянное.
-void navField(char* line, size_t cap, size_t& used, bool& truncated,
-              const char* key, const char* val) {
-  if (truncated || used + 2 >= cap) {
-    truncated = true;
-    return;
-  }
-  // Экранированный текст не длиннее исходного (замены по одному байту).
-  char esc[260];  // самый длинный атрибут — message, 256 байт
-  navEscaped(esc, sizeof(esc), val);
-  const int need = snprintf(line + used, cap - used, " %s=%s|", key, esc);
-  if (need <= 0) {
-    truncated = true;
-    return;
-  }
-  if (used + (size_t)need < cap) {
-    used += (size_t)need;  // поле поместилось целиком
-  } else {
-    used = cap - 2;        // строку обрезали по границе буфера
-    line[used] = '+';      // маркер обрезки вместо последнего символа
-    line[used + 1] = '\0';
-    truncated = true;
-  }
-}
-
-// Одна строка NAVD в /nav.log. Буфер 512 байт: maneuver-тексты короткие, но
-// полный message (до 256 байт) плюс app/title/sub помещается целиком;
-// сверх того обрезается с маркером '+', а не теряется. Буфер оправдан:
-// стек ancsTask поднят до 6144, а nlog() принимает до 512 байт.
-void navLogNote(const Pending& p) {
-  char line[512];
-  size_t used = (size_t)snprintf(line, sizeof(line),
-                                 "NAVD uid=%lu ev=%u cat=%u cnt=%u flags=%02X",
-                                 (unsigned long)p.uidKey, (unsigned)p.event,
-                                 (unsigned)p.category, (unsigned)p.count,
-                                 (unsigned)p.flags);
-  bool truncated = false;
-  navField(line, sizeof(line), used, truncated, "app", p.app);
-  navField(line, sizeof(line), used, truncated, "title", p.title);
-  navField(line, sizeof(line), used, truncated, "sub", p.subtitle);
-  navField(line, sizeof(line), used, truncated, "msg", p.message);
-  nlog("%s", line);
+  alog("ANCS NOTE uid=%lu ev=%u cat=%u cnt=%u flags=%02X got=%02X complete=%d "
+       "len=%u/%u/%u/%u",
+       (unsigned long)p.uidKey, (unsigned)p.event, (unsigned)p.category,
+       (unsigned)p.count, (unsigned)p.flags, (unsigned)p.got,
+       (p.got & GOT_ALL) == GOT_ALL ? 1 : 0, (unsigned)strlen(p.app),
+       (unsigned)strlen(p.title), (unsigned)strlen(p.subtitle),
+       (unsigned)strlen(p.message));
 }
 
 // Слот активной записи с этим UID или nullptr. Поиск идёт от свежих к старым:
@@ -636,8 +632,8 @@ AncsNote* findNoteLocked(uint32_t uid) {
 //  - Modified без записи добавляет её: после реконнекта iOS мог прислать
 //    изменение раньше, чем pre-existing Added;
 //  - Removed гасит запись по UID и не пишет дубль в кольцо.
-// В /nav.log при этом уходит строка на каждое событие — датасет для парсера
-// не теряет историю, даже если на экране запись уже погашена.
+// Тексты уведомлений на карту не пишутся: в журнал уходят только счётчики и
+// длины, полный набор виден по `nav dump`.
 void applyNote(const Pending& p) {
   AncsNote n = {};
   n.uid = p.uidKey;
@@ -653,14 +649,13 @@ void applyNote(const Pending& p) {
   copyText(n.title, sizeof(n.title), p.title);
   copyText(n.message, sizeof(n.message), p.message);
   logNote(p);
-  navLogNote(p);
 
   lockState();
   AncsNote* slot = findNoteLocked(p.uidKey);
   if (slot) {
     // Свежие атрибуты могли не дойти (таймаут Control Point) — не затираем
     // уже собранный текст пустыми строками. Для Removed это тоже верно: у
-    // события удаления атрибутов нет, а текст записи нужен в /nav.log.
+    // события удаления атрибутов нет, а текст записи нужен экрану.
     const bool keep = !n.complete && slot->event != EVENT_REMOVED;
     const uint32_t firstAt = slot->atMs;
     if (keep) {
@@ -951,7 +946,17 @@ void teardownLink(const char* why) {
 // двенадцати на сервис — строки дорогие.
 bool pickAncsChars(NimBLEClient* c) {
   bool hasNs = false, hasCp = false, hasDs = false;
-  for (auto* svc : c->getServices(true)) {
+  // getServices(true) возвращает пустой вектор и при «ANCS нет», и при
+  // оборванном discovery, а код ошибки кладёт в m_lastErr. Без него в журнале
+  // нельзя отличить «у телефона нет сервисов» от «линк умер посреди discovery»
+  // (ровно это и было видно на коротких входящих линках: CHARS ns=0 и обрыв
+  // через 20 мс, при этом getServices вернул 0 сервисов).
+  const auto svcs = c->getServices(true);
+  const int discErr = c->getLastError();
+  if (svcs.empty()) {
+    alog("ANCS discovery empty: services=%u err=%d", (unsigned)svcs.size(), discErr);
+  }
+  for (auto* svc : svcs) {
     const String su = uuidCompact(svc->getUUID());
     size_t logged = 0;
     for (auto* ch : svc->getCharacteristics(true)) {
@@ -1149,10 +1154,44 @@ int gapEvent(ble_gap_event* event, void*) {
   if (!enabled || !event) return 0;
   switch (event->type) {
     case BLE_GAP_EVENT_CONNECT: {
-      if (event->connect.status != 0 || connecting || connected) break;
+      // `connecting` здесь не повод отбрасывать событие: пока мы звоним
+      // сохранённому телефону, он может подключиться к нашей рекламе первым, и
+      // это заведомо лучший линк (медиана 112 с против 3.6 с у входящих). Раньше
+      // такое событие терялось, и прибор продолжал звонить в уже подключённый
+      // телефон до таймаута, а линк оставался неразобранным. Попытку отменяет
+      // handlePeerUp(), увидев этот флаг.
+      //
+      // Роль обязательна: событие приходит и на наше собственное исходящее
+      // соединение (role=master), а его разбирает NimBLEClient. Без проверки
+      // роли handlePeerUp() принял бы свой же линк за входящий.
+      if (event->connect.status != 0) break;
       // Событие приносит только conn_handle, адрес берём из описания соединения.
       ble_gap_conn_desc desc = {};
       if (ble_gap_conn_find(event->connect.conn_handle, &desc) != 0) break;
+      if (desc.role != BLE_GAP_ROLE_SLAVE) break;
+      // `peerUp` в условии — второй CONNECT, пришедший раньше, чем ancs_loop()
+      // успел разобрать первый. Без него новая пара перезаписала бы peerConn, а
+      // предыдущий линк остался бы висеть: iOS показал бы «Подключено», данные
+      // шли бы в никуда, и обрыв этого линка никто бы не разобрал.
+      if (connected || peerUp) {
+        // Второе входящее соединение при живом линке не нужно: прибор держит
+        // один линк с телефоном. Оставлять его висеть нельзя — iOS показал бы
+        // «Подключено», а данные шли бы через первый линк, и обрыв одного из
+        // двух разбирался бы как обрыв всего канала. Хендл запоминаем: событие
+        // DISCONNECT от закрытого лишним линком придёт сюда же, и без этой
+        // пометки оно выглядело бы как потеря рабочего соединения.
+        alog("ANCS peer: extra link, closing handle=%u", (unsigned)event->connect.conn_handle);
+        extraConn = event->connect.conn_handle;
+        ble_gap_terminate(event->connect.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+        break;
+      }
+      // Новая пара принята — пометка о «лишнем» линке к ней не относится.
+      // Без сброса номер закрытого лишнего соединения мог бы совпасть с её
+      // хендлом: если эта пара умрёт до подписки (connected ещё false, значит
+      // `mine` пуст), DISCONNECT выглядел бы «чужим» и был бы отброшен вместе
+      // с автодозвоном. Событие закрытия лишнего линка приходит раньше нового
+      // CONNECT, поэтому сброс здесь ничего не теряет.
+      extraConn = 0xFFFF;
       const NimBLEAddress peer(desc.peer_id_addr);
       copyText(peerAddr, sizeof(peerAddr), peer.toString().c_str());
       peerAddrType = peer.getType();
@@ -1160,16 +1199,57 @@ int gapEvent(ble_gap_event* event, void*) {
       peerUp = true;
       break;
     }
-    case BLE_GAP_EVENT_DISCONNECT:
+    case BLE_GAP_EVENT_DISCONNECT: {
+      const uint16_t h = event->disconnect.conn.conn_handle;
+      // Рабочий линк — тот, что держит объект клиента. Всё остальное (лишнее
+      // входящее, которое мы закрыли сами, чужое соединение) к каналу ANCS не
+      // относится. Сравнение по хендлу, а не по таймеру: хендл активного
+      // соединения уникален, а запоздавшее событие от закрытого лишнего линка
+      // иначе попало бы в разбор и зря уронило рабочий канал.
+      const uint16_t mine = (cli && connected) ? cli->getConnHandle() : 0xFFFF;
+      // Первое условие — лишний линк, который мы сами закрыли. Проверка `h !=
+      // mine` обязательна: номера хендлов переиспользуются, и после закрытия
+      // лишнего тот же номер может достаться рабочему соединению — без неё
+      // настоящий обрыв рабочего канала выглядел бы как «чужой».
+      const bool extra = extraConn != 0xFFFF && h == extraConn && h != mine;
+      if (extra || (mine != 0xFFFF && h != mine)) {
+        if (h == extraConn) extraConn = 0xFFFF;
+        alog("ANCS stray disconnect handle=%u reason=%d (ignored)", (unsigned)h,
+             event->disconnect.reason);
+        break;
+      }
       if (connected) {
         // Обрыв входящего соединения (штатный путь) и созданного нами клиента
         // (поиск по рекламе) приходит сюда одинаково.
         linkLostReason = event->disconnect.reason;
         linkLost = true;
-      } else if (!connecting) {
+      }
+      else if (peerUp && h == peerConn) {
+        // Входящий линк закрылся раньше, чем ancs_loop() успел его разобрать:
+        // CONNECT и DISCONNECT попали в одну пачку событий. Без этой ветки
+        // handlePeerUp() вызвал бы srv->getClient() по уже мёртвому хендлу,
+        // получил nullptr и оставил прибор в рекламе без автодозвона.
+        peerUp = false;
+        linkLostReason = event->disconnect.reason;
+        linkLost = true;
+      }
+      else if (connecting && cliFromServer && h == peerConn) {
+        // Входящий линк умер, не дожив до подписки. Раньше это событие не
+        // разбирал никто: `connected` ещё false, значит первая ветка мимо, а
+        // вторая (`!connecting`) тоже мимо. `pumpGatt()` в это время не
+        // работает (он требует `connected`), поэтому дедлайн discovery не
+        // срабатывал, а таймаут connect() просто возвращал рекламу без
+        // автодозвона — прибор висел в рекламе до ручного тапа в настройках
+        // телефона. Разбираем как обычный обрыв: handleLinkLost() сбросит
+        // состояние и запланирует переподключение.
+        linkLostReason = event->disconnect.reason;
+        linkLost = true;
+      }
+      else if (!connecting) {
         peerDown = true;
       }
       break;
+    }
     default:
       break;
   }
@@ -1353,10 +1433,12 @@ bool connectTo(const char* addr, bool random, const char* why) {
   }
   cliFromServer = false;
   connecting = true;
+  reconnectBlocked = false;  // явное подключение снимает запрет
   gattSubscribed = false;
   nameRead = false;
   replayTries = 0;
   timer.replay = 0;
+  extraConn = 0xFFFF;  // пометка от прошлого линка к этому соединению не относится
   clearGatt();
   // Колбэки принадлежат тому, кто создал объект клиента. Объект переиспользуется
   // разными модулями (getDisconnectedClient()), поэтому если он достался нам от
@@ -1388,14 +1470,34 @@ void finishConnect() {
   gattSubscribed = false;
   gattRetryAt = 0;
   linkUpAt = millis();
+  timer.snap200 = false;
+  timer.snap1000 = false;
   lastAliveOkMs = linkUpAt;
   peerConn = cli->getConnHandle();
   // Параметры связи просим на КАЖДОМ линке, а не только при createClient():
   // входящее соединение от iPhone поднимает стек со своими умолчаниями, и
   // 2-секундный таймаут надзора был ровно причиной разрывов `reason=520`.
   // Для линка, где мы central, это то же самое обновление параметров.
-  cli->updateConnParams(ANCS_CONN_INTERVAL_MIN, ANCS_CONN_INTERVAL_MAX, ANCS_CONN_LATENCY,
-                        ANCS_CONN_SUPERVISION);
+  //
+  // На входящем линке просьбу откладываем: смена параметров на соединении,
+  // которому ещё нет и секунды, — это та же процедура, что один раз уронила
+  // контроллер (`INT_WDT` в `ll_connection_update_ind_handler_hack`), и ровно
+  // в это окно попадают короткие входящие линки. Сверку сделает
+  // reassertConnParams() через ANCS_PARAM_LINK_GRACE_MS.
+  if (cliFromServer) {
+    timer.paramFix = millis() + ANCS_PARAM_LINK_GRACE_MS;
+  } else {
+    cli->updateConnParams(ANCS_CONN_INTERVAL_MIN, ANCS_CONN_INTERVAL_MAX, ANCS_CONN_LATENCY,
+                          ANCS_CONN_SUPERVISION);
+    // Первую сверку параметров откладываем на один такт ANCSSTAT (10 с), а не на
+    // полные 30: телефон применяет свои значения через несколько секунд, и ждать
+    // полминуты с надзором 720 мс — это как раз окно, в котором линк и рвётся.
+    timer.paramFix = millis() + ANCS_STAT_MS;
+  }
+  // Линк поднялся — серия переподключений больше не нужна.
+  timer.reconnectTries = 0;
+  timer.backoff = 0;
+  reconnectWanted = false;
   // MTU: getMTU() сразу после link up возвращает 23, потому что обмен MTU ещё
   // идёт; через секунду в журнале уже видны ответы по 245 байт. Поэтому здесь
   // не зовём exchangeMTU() (стек делает это сам, а повторный вызов только
@@ -1491,6 +1593,39 @@ void requestSecurity(uint32_t now) {
   alog("ANCS security=%d handle=%u rc=%d", ok ? 1 : 0, (unsigned)peerConn, rc);
 }
 
+// Планирование переподключения после обрыва, произошедшего по нашей
+// инициативе. Нужна отдельно от handleLinkLost(): teardownLink() закрывает линк
+// сами (дедлайн discovery, провал проверки живости), и на такое событие
+// DISCONNECT приходит уже с connected == false, то есть в ветку peerDown, а не
+// в разбор обрыва. Без этого прибор после первого же «мёртвого» линка просто
+// оставался в рекламе — то самое поведение, из-за которого связь возвращал
+// только ручной тап в настройках телефона.
+void planReconnectAfterDrop() {
+  // Выключенный режим сам решает, что показывать: звать эту функцию из ветки
+  // выключения (teardownLink там тоже идёт) нельзя, иначе статус вернулся бы в
+  // Advertising и экран показал бы «идёт реклама» при выключенном ANCS.
+  if (!enabled) return;
+  // Линк закрыт по просьбе пользователя: рекламу поднимет основной цикл, а
+  // дозвон запрещён — здесь делать нечего.
+  if (reconnectBlocked) {
+    setStatus(Advertising);
+    return;
+  }
+  const uint32_t life = millis() - linkUpAt;
+  if (life < ANCS_SHORT_LINK_MS && shortLinks < 255) shortLinks++;
+  else if (life >= ANCS_SHORT_LINK_MS) shortLinks = 0;
+
+  reconnectWanted = true;
+  timer.reconnectTries = 0;
+  timer.reconnectAt = millis() + (shortLinks > ANCS_SHORT_LINK_LIMIT
+                                      ? ANCS_RECONNECT_CYCLE_MS
+                                      : ANCS_RECONNECT_DELAY_MS);
+  if (shortLinks > ANCS_SHORT_LINK_LIMIT) {
+    alog("ANCS reconnect: %u short links, backing off", (unsigned)shortLinks);
+  }
+  setStatus(Advertising);
+}
+
 void pumpGatt() {
   if (gattSubscribed || !cli || !connected) return;
   const uint32_t now = millis();
@@ -1502,7 +1637,7 @@ void pumpGatt() {
     alog("ANCS gatt deadline: no ANCS chars in %lu ms, dropping link",
                 (unsigned long)(now - linkUpAt));
     teardownLink("gatt deadline");
-    setStatus(Advertising);
+    planReconnectAfterDrop();
     return;
   }
   if ((int32_t)(now - gattRetryAt) < 0) return;
@@ -1572,7 +1707,7 @@ void checkLinkAlive() {
   if (!cli->isConnected()) {
     alog("ANCS alive: client not connected, dropping link");
     teardownLink("alive");
-    setStatus(Advertising);
+    planReconnectAfterDrop();
     return;
   }
   // Соединение есть по флагу клиента, но контроллер мог его уже не знать.
@@ -1580,7 +1715,7 @@ void checkLinkAlive() {
   if (ble_gap_conn_find(handle, &desc) != 0) {
     alog("ANCS alive: conn handle %u unknown to stack, dropping link", (unsigned)handle);
     teardownLink("alive");
-    setStatus(Advertising);
+    planReconnectAfterDrop();
     return;
   }
   // Флаги не заменяют запрос в эфир. ble_gap_conn_rssi() — HCI-команда
@@ -1594,10 +1729,116 @@ void checkLinkAlive() {
   if (rc != 0) {
     alog("ANCS alive: rssi query failed rc=%d, dropping link", rc);
     teardownLink("alive rssi");
-    setStatus(Advertising);
+    planReconnectAfterDrop();
     return;
   }
   lastAliveOkMs = now;
+}
+
+// Телефон может вернуть свои параметры связи уже после нашего запроса в
+// finishConnect(): в журнале это `ANCSLINK itvl=24 lat=0 sup=72`. Надзор 720 мс
+// означает, что один-два пропущенных соединения объявляют телефон потерянным, и
+// линк рвётся с reason=520. Лечим не «дёрганьем на каждый такт», а редкой
+// повторной просьбой: один запрос раз в ANCS_PARAM_FIX_MS.
+void reassertConnParams() {
+  if (!cli || !connected) return;
+  const uint32_t now = millis();
+  if ((int32_t)(now - timer.paramFix) < 0) return;
+
+  ble_gap_conn_desc d = {};
+  if (ble_gap_conn_find(cli->getConnHandle(), &d) != 0) {
+    // Состояние стека не подтвердилось — повторим на следующем такте ANCSSTAT.
+    timer.paramFix = now + ANCS_STAT_MS;
+    return;
+  }
+  // Параметры в порядке: следующая сверка — через обычный интервал.
+  if (d.supervision_timeout >= ANCS_CONN_SUPERVISION_MIN) {
+    timer.paramFix = now + ANCS_PARAM_FIX_MS;
+    return;
+  }
+
+  alog("ANCS params reset by phone: itvl=%u lat=%u sup=%u, asking 40/600 again",
+       (unsigned)d.conn_itvl, (unsigned)d.conn_latency,
+       (unsigned)d.supervision_timeout);
+  // Как периферия (iPhone подключился сам) это L2CAP-запрос контроллеру телефона,
+  // а не HCI у себя, поэтому отказ возможен и его надо видеть: иначе «не помогло»
+  // не отличить от «не попросили».
+  const bool ok = cli->updateConnParams(ANCS_CONN_INTERVAL_MIN, ANCS_CONN_INTERVAL_MAX,
+                                        ANCS_CONN_LATENCY, ANCS_CONN_SUPERVISION);
+  if (!ok) alog("ANCS params request rejected rc=%d", cli->getLastError());
+  // Следующая сверка — через ANCS_PARAM_FIX_MS в любом случае. Чаще просить
+  // нельзя: смена параметров связи — процедура контроллера, которая один раз
+  // уже уронила прибор (`INT_WDT` в `ll_connection_update_ind_handler_hack`),
+  // а надзор 720 мс на пару секунд не смертелен (2 пропущенных соединения).
+  timer.paramFix = now + ANCS_PARAM_FIX_MS;
+}
+
+// Самостоятельное переподключение после обрыва. iPhone подключается к прибору и
+// сам, но после нескольких неудачных попыток перестаёт, и прибор остаётся в
+// рекламе до ручного тапа в настройках Bluetooth. Своего линка это не заменяет,
+// а дополняет: connectTo() в роли central не конфликтует с рекламой, поэтому
+// оба пути работают одновременно и выигрывает тот, кто успел первым.
+//
+// Серия ограничена: ANCS_RECONNECT_TRIES попыток с паузой ANCS_RECONNECT_GAP_MS,
+// затем длинная пауза. Без ограничения прибор превратился бы в генератор
+// connect-запросов, которые мешают телефону заметить рекламу.
+//
+// `reconnectWanted` — «хотим вернуть связь сами». Его поднимает обрыв и снимает
+// успешный линк, ручное отключение или выключение режима. Отдельный флаг нужен,
+// потому что по одному `connected == false` не отличить «линк потеряли» от
+// «пользователь сам нажал Disconnect»: во втором случае дозваниваться нельзя.
+
+// Снимок фактических параметров связи в первые секунды жизни линка. Строка
+// ANCSLINK пишется раз в 10 с, а короткие входящие линки живут 1–2 с: их
+// параметры (надзор, шифрование) в журнале не видны ни разу, и нельзя понять,
+// душит их короткий надзор или телефон отваливается сам. Два снимка (200 мс и
+// 1 с) стоят две строки на входящий линк — только для них, у своих линков
+// параметры и так видны в ANCSLINK.
+void snapLinkParams(const char* when) {
+  if (!cli) return;
+  ble_gap_conn_desc d = {};
+  if (ble_gap_conn_find(cli->getConnHandle(), &d) != 0) {
+    alog("ANCSLINK@%s no conn", when);
+    return;
+  }
+  alog("ANCSLINK@%s itvl=%u lat=%u sup=%u enc=%d bonded=%d mtu=%u", when,
+       (unsigned)d.conn_itvl, (unsigned)d.conn_latency, (unsigned)d.supervision_timeout,
+       (int)d.sec_state.encrypted, (int)d.sec_state.bonded, (unsigned)cli->getMTU());
+}
+
+void planReconnect() {
+  if (!reconnectWanted || reconnectBlocked || !enabled || connected || connecting) return;
+  const uint32_t now = millis();
+  if ((int32_t)(now - timer.reconnectAt) < 0) return;
+  if (timer.reconnectTries >= ANCS_RECONNECT_TRIES) {
+    timer.reconnectTries = 0;
+    // Каждая пустая серия удлиняет паузу: 30 → 60 → 120 → 240 с (максимум 5 мин).
+    // Реклама всё это время в эфире, так что телефон по-прежнему может
+    // подключиться сам; просто мы перестаём звонить в пустоту с одной частотой.
+    if (timer.backoff < 3) timer.backoff++;
+    const uint32_t pause = ANCS_RECONNECT_CYCLE_MS << timer.backoff;
+    timer.reconnectAt = now + pause;
+    alog("ANCS reconnect: series done, next in %lu ms", (unsigned long)pause);
+    return;
+  }
+  const String saved = host->lastPhone();
+  if (!saved.length()) {
+    // Звонить некуда: гасим желание, иначе каждая итерация цикла читала бы NVS
+    // (lastPhone() идёт в Preferences) по тысяче раз в секунду.
+    reconnectWanted = false;
+    return;
+  }
+  const int type = host->lastPhoneType();
+  if (type != 0 && type != 1) {
+    // Тип адреса неизвестен — подключаться наугад нельзя, остаётся реклама.
+    reconnectWanted = false;
+    return;
+  }
+  timer.reconnectTries++;
+  timer.reconnectAt = now + ANCS_RECONNECT_GAP_MS;
+  alog("ANCS reconnect %u/%u to saved phone", (unsigned)timer.reconnectTries,
+              (unsigned)ANCS_RECONNECT_TRIES);
+  connectTo(saved.c_str(), type == 1, "reconnect");
 }
 
 void handleLinkLost() {
@@ -1608,6 +1849,7 @@ void handleLinkLost() {
   gattSubscribed = false;
   nameRead = false;
   timer.aliveCheck = 0;
+  timer.paramFix = 0;
   replayTries = 0;
   timer.replay = 0;
   clearGatt();
@@ -1617,6 +1859,11 @@ void handleLinkLost() {
   cli = nullptr;
   cliFromServer = false;
   peerConn = 0xFFFF;
+  // «Лишний» линк живёт вместе с рабочим: после обрыва его пометка не должна
+  // глушить DISCONNECT уже следующего соединения (хендлы переиспользуются).
+  extraConn = 0xFFFF;
+  timer.snap200 = false;
+  timer.snap1000 = false;
   lockState();
   linkedValid = false;
   unlockState();
@@ -1625,7 +1872,13 @@ void handleLinkLost() {
   // уведомления, закрытые в телефоне за время офлайна.
   resetNotesForLink();
   timer.adv = 0;  // рекламу для повторного подключения поднимаем сразу
-  setStatus(Advertising);
+  // Сами тоже пробуем подключиться: iOS после серии неудачных входящих попыток
+  // перестаёт подключаться и прибор висел бы в рекламе до ручного тапа в
+  // настройках телефона. Свой линк живёт заметно дольше входящего.
+  // Линк, закрытый по просьбе пользователя, сюда тоже приходит этим же событием
+  // (асинхронно от teardownLink()), но дозваниваться тогда нельзя — это
+  // проверяет planReconnectAfterDrop() по reconnectBlocked.
+  planReconnectAfterDrop();
 }
 
 void handlePeerUp() {
@@ -1635,12 +1888,30 @@ void handlePeerUp() {
   targetRandom = peerAddrType == BLE_ADDR_RANDOM;
   unlockState();
   alog("ANCS peer connected addr=%s type=%d", peerAddr, (int)peerAddrType);
-  if (!autoConn || connected || connecting) return;
+
+  // Нашу исходящую попытку снимаем ДО всех проверок ниже. Если телефон успел
+  // подключиться к нам сам, звонок ему больше не нужен, а незакрытая попытка
+  // опасна: её CONNECT придёт со статусом ошибки уже после того, как мы начали
+  // discovery по входящему линку, и разбор в ancs_loop_once() принял бы её за
+  // отказ входящего соединения. Объект клиента переиспользуется, поэтому отмена
+  // безопасна: событие отменённой попытки до разбора не доходит.
+  if (connecting && !cliFromServer) {
+    alog("ANCS peer: cancel outgoing connect");
+    if (cli && !cli->isConnected()) cli->cancelConnect();
+    connecting = false;
+    // Отмена может сама поднять onConnectFail с кодом ошибки. Признак относится
+    // к попытке, которую мы только что сняли, а не к входящему линку, поэтому
+    // гасим его здесь, а не ждём, пока ветка linkFailed увидит чужие поля.
+    linkFailed = false;
+  }
+
+  if (!autoConn || connected) return;
   if (!srv) {
     alog("ANCS peer: no server");
     return;
   }
   const uint16_t handle = peerConn;
+  reconnectBlocked = false;  // телефон подключился сам — запрет больше не нужен
   // Клиент поверх уже установленного соединения: GAP-роль у нас peripheral
   // (iPhone подключился сам), но GATT-клиент — мы, и ANCS-сервис на телефоне
   // виден именно на этом линке. connectTo() здесь не нужен и вреден: телефон
@@ -1653,10 +1924,16 @@ void handlePeerUp() {
   cliFromServer = true;
   connecting = true;
   connectStartedAt = millis();
+  // «Лишний» линк от прошлой сессии не имеет отношения к этому соединению:
+  // номера хендлов переиспользуются, и старая запись могла бы поглотить
+  // DISCONNECT уже рабочего канала.
+  extraConn = 0xFFFF;
   // Дедлайн discovery считается от подъёма линка, а не от connect(): у
   // входящего соединения (iPhone подключился сам) никакого connect() не было, и
   // без этого поле осталось бы от прошлой сессии.
   linkUpAt = connectStartedAt;
+  timer.snap200 = false;
+  timer.snap1000 = false;
   gattSubscribed = false;
   gattRetryAt = 0;
   nameRead = false;  // у каждого нового линка имя читается заново
@@ -1720,13 +1997,6 @@ void drainNs() {
     alog("NAVS raw=%02X %02X %02X %02X %02X %02X %02X %02X", (unsigned)ev[0],
                 (unsigned)ev[1], (unsigned)ev[2], (unsigned)ev[3], (unsigned)ev[4], (unsigned)ev[5],
                 (unsigned)ev[6], (unsigned)ev[7]);
-    // Событие в /nav.log — в момент прихода, а не в момент сбора атрибутов:
-    // для датасета важен именно интервал между уведомлениями (как часто
-    // приложение обновляет расстояние до манёвра). UID — тот же ключ, что в
-    // NAVD-строке (старший байт первым).
-    nlog("NAVS uid=%lu ev=%u cat=%u cnt=%u flags=%02X",
-                    (unsigned long)uidOf(uid4), (unsigned)eventId, (unsigned)category,
-                    (unsigned)categoryCount, (unsigned)eventFlags);
 
     int order = 0;
     Pending* p = findPending(uid4, &order);
@@ -2157,6 +2427,14 @@ void ancs_loop_once() {
       timer.adv = 0;
       timer.scan = 0;
       timer.stat = 0;
+      // Переподключение начинается с чистого листа: иначе после выключения и
+      // включения режима остались бы пауза затухания от прошлой сессии.
+      reconnectWanted = false;
+      reconnectBlocked = false;
+      timer.reconnectTries = 0;
+      timer.reconnectAt = 0;
+      timer.backoff = 0;
+      shortLinks = 0;
       host->radioAcquire();
       setStatus(AncsStatus::WaitRadio);
       alog("ANCS mode on: request radio from ELM");
@@ -2170,6 +2448,13 @@ void ancs_loop_once() {
         req.scanRunning = false;
       }
       teardownLink(nullptr);
+      // Режим выключен — дозваниваться некуда и незачем. Запрет снимаем: он
+      // относится к ручному Disconnect, а не к выключению режима, и после
+      // повторного включения 'nav on' прибор должен снова уметь звонить.
+      reconnectWanted = false;
+      reconnectBlocked = false;
+      timer.reconnectTries = 0;
+      shortLinks = 0;
       // Найденные телефоны тоже сбрасываем: иначе `nav info` при выключенном
       // режиме показывает старый список, будто скан ещё жив.
       lockState();
@@ -2221,8 +2506,6 @@ void ancs_loop_once() {
       copyText(p.subtitle, sizeof(p.subtitle), simNote.subtitle);
       copyText(p.message, sizeof(p.message), simNote.message);
       unlockState();
-      nlog("NAVS uid=%lu ev=%u cat=%u cnt=%u flags=%02X sim=1",
-                      (unsigned long)p.uidKey, (unsigned)p.event, 0u, 0u, 0u);
       applyNote(p);
     }
   }
@@ -2243,9 +2526,17 @@ void ancs_loop_once() {
 
   if (linkFailed) {
     linkFailed = false;
-    alog("ANCS connect failed reason=%d", linkFailedReason);
-    connecting = false;
-    setStatus(Advertising);
+    // Неудача нашей исходящей попытки не должна сбрасывать состояние входящего
+    // линка: если телефон подключился к нам сам, handlePeerUp() отменил
+    // connect(), и его CONNECT со статусом ошибки приходит уже после того, как
+    // начался discovery по входящему соединению.
+    if (cliFromServer) {
+      alog("ANCS connect failed reason=%d (incoming link, ignored)", linkFailedReason);
+    } else {
+      alog("ANCS connect failed reason=%d", linkFailedReason);
+      connecting = false;
+      setStatus(Advertising);
+    }
   }
 
   if (peerUp) handlePeerUp();
@@ -2298,7 +2589,13 @@ void ancs_loop_once() {
     // Отключение пользователем — это и есть «при следующем подключении iOS
     // пришлёт актуальную шторку»: старое состояние на экране гасим, иначе оно
     // висело бы до следующего обрыва, которого может не быть (Disconnect сам
-    // линк уже закрыл, handleLinkLost() для него не сработает).
+    // линк уже закрыл, handleLinkLost() для него не сработает). Авто-
+    // переподключение снимаем: пользователь попросил отключиться, и дозваниваться
+    // до телефона против его воли нельзя.
+    reconnectWanted = false;
+    reconnectBlocked = true;
+    timer.reconnectTries = 0;
+    shortLinks = 0;
     resetNotesForLink();
     setStatus(Advertising);
   }
@@ -2332,10 +2629,27 @@ void ancs_loop_once() {
     if (ensureServer()) {
       if (!advertising) startAdvertise();
     }
+    // Второй путь — подключиться самим. Реклама при этом не снимается:
+    // connect в роли central с ней не конфликтует, и если телефон отзовётся на
+    // рекламу первым, planReconnect() увидит connected и промолчит.
+    planReconnect();
   }
 
   if (connected) {
     checkLinkAlive();
+    reassertConnParams();
+    // Снимки параметров на первых секундах входящего линка (см. snapLinkParams).
+    if (cliFromServer && (!timer.snap200 || !timer.snap1000)) {
+      const uint32_t age = millis() - linkUpAt;
+      if (!timer.snap200 && age >= 200) {
+        timer.snap200 = true;
+        snapLinkParams("200ms");
+      }
+      if (!timer.snap1000 && age >= 1000) {
+        timer.snap1000 = true;
+        snapLinkParams("1s");
+      }
+    }
     readPeerName();
     pumpGatt();
     if (gattSubscribed) {
@@ -2440,8 +2754,8 @@ void ancs_init(AncsHost* h) {
   alog("ANCS server obj=%d", srv ? 1 : 0);
 
   // Стек 6144: конвейер уведомления держит Pending (~470 байт) + AncsNote
-  // (~470) + буферы строк журналов (line[256] + esc[260] в navLogNote, полные
-  // буферы журналов хоста). На 4096 это переполняет стек.
+  // (~470) плюс полные буферы строк журнала хоста. На 4096 это переполняет
+  // стек.
   xTaskCreatePinnedToCore(ancsTask, "ancs", 6144, nullptr, 1, nullptr, 0);
 }
 
@@ -2497,6 +2811,33 @@ bool ancs_get_note(AncsNote& out, size_t posFromEnd) {
   return foundNote;
 }
 
+// Самая свежая активная запись, тело которой начинается с bodyPrefix.
+//
+// Это запрос к кольцу, а не знание о конкретном приложении: библиотека не
+// разбирает тело, её просят «дай последнее уведомление с таким началом».
+// Нужен он потому, что приложение (свой разбор пакета) держит состояние
+// отдельно от кольца и должно находить свою запись, не копируя весь
+// список уведомлений в свою задачу на каждое событие шторки.
+bool ancs_find_note(const char* bodyPrefix, AncsNote& out) {
+  if (!notes || !noteOrder || !bodyPrefix || !bodyPrefix[0]) return false;
+  const size_t plen = strlen(bodyPrefix);
+  bool found = false;
+  lockState();
+  rebuildOrderLocked();
+  // От свежих к старым: обновившееся уведомление приложения обычно последнее.
+  // Индекс noteOrder содержит только активные записи (погашенные Removed в него
+  // не попадают), поэтому закрытая запись здесь не найдётся.
+  for (size_t k = noteActive; k > 0; k--) {
+    const AncsNote& n = notes[noteOrder[k - 1]];
+    if (strncmp(n.message, bodyPrefix, plen) != 0) continue;
+    memcpy(&out, &n, sizeof(AncsNote));
+    found = true;
+    break;
+  }
+  unlockState();
+  return found;
+}
+
 // Симуляция события без телефона: 'nav note [uid=<n> ev=<0|1|2>] app=...'.
 // Вызывается из задачи приложения, поэтому копирование в буфер симуляции идёт
 // под stateMutex: ancs_loop() читает его в BLE-задаче, и без блокировки тексты
@@ -2522,23 +2863,6 @@ bool ancs_sim_event(uint32_t uid, uint8_t ev, const char* app, const char* title
   return true;
 }
 
-// Позиция записи в списке активных по UID. Обход кольца под мьютексом:
-// экран зовёт это один раз на кадр, а не копирует кольцо целиком.
-bool ancs_note_pos(uint32_t uid, size_t& posFromEnd) {
-  if (!notes || !noteOrder) return false;
-  bool found = false;
-  lockState();
-  rebuildOrderLocked();
-  for (size_t k = 0; k < noteActive; k++) {
-    if (notes[noteOrder[k]].uid != uid) continue;
-    posFromEnd = noteActive - 1 - k;  // 0 — самое свежее
-    found = true;
-    break;
-  }
-  unlockState();
-  return found;
-}
-
 size_t ancs_found_count() {
   lockState();
   const size_t n = foundCount;
@@ -2554,10 +2878,12 @@ size_t ancs_note_count() {
 }
 
 uint32_t ancs_notes_version() {
-  lockState();
-  const uint32_t v = notesVersion;
-  unlockState();
-  return v;
+  // Без мьютекса: notesVersion — volatile uint32_t, пишется только под ним, а
+  // читается из чужой задачи на каждом такте UI (nav_track). Брать мьютекс
+  // BLE-ядра ради одного 32-битного чтения значило бы ставить UI в очередь к
+  // ancsTask по тысяче раз в секунду. Оторванное значение здесь безопасно:
+  // хуже, чем «перерисую на такт позже», не бывает.
+  return notesVersion;
 }
 
 // 'nav <команда>' — CLI приложения. Разбирается в задаче приложения, поэтому
@@ -2571,8 +2897,7 @@ bool ancs_handle_line(const char* line) {
 
   if (*arg == '\0' || strcmp(arg, "help") == 0) {
     console("nav on|off | adv | scan | phone | connect <MAC> [r] | info | dump | dismiss | "
-            "note [uid=<n> ev=<0|1|2>] app=<s> title=<s> msg=<s> | notelog [all] | "
-            "noteclear | auto <0|1>\r\n");
+            "note [uid=<n> ev=<0|1|2>] app=<s> title=<s> msg=<s> | auto <0|1>\r\n");
     return true;
   }
   if (strcmp(arg, "on") == 0) {
@@ -2608,17 +2933,6 @@ bool ancs_handle_line(const char* line) {
     ancs_request_dump();
     return true;
   }
-  if (strncmp(arg, "notelog", 7) == 0) {
-    const char* rest = arg + 7;
-    while (*rest == ' ' || *rest == '\t') rest++;
-    host->dumpNoteLog(strcmp(rest, "all") == 0);
-    return true;
-  }
-  if (strcmp(arg, "noteclear") == 0) {
-    host->clearNoteLog();
-    console("%s\r\n", "ANCS: nav log cleared");
-    return true;
-  }
   if (strcmp(arg, "dismiss") == 0) {
     ancs_dismiss();
     return true;
@@ -2650,7 +2964,7 @@ bool ancs_handle_line(const char* line) {
     console("ANCS: connect %s type=%s\r\n", clean, rnd ? "random" : "public");
     return true;
   }
-  // Симуляция уведомления без телефона: проверка экрана Nav и /nav.log.
+  // Симуляция уведомления без телефона: проверка экрана Nav.
   // Формат: nav note [uid=<n> ev=<0|1|2>] app=<str> title=<str> msg=<str>.
   // Без uid — новое уведомление (Added, свой UID); с uid — событие по
   // известному: ev=1 обновляет текст на месте, ev=2 убирает из шторки.
@@ -2704,7 +3018,12 @@ bool ancs_handle_line(const char* line) {
         break;
       }
     }
-    if (!ok || (!app[0] && !title[0] && !msg[0])) {
+    // Текст нужен только для Added/Modified: без него в шторку нечего класть.
+    // `Removed` (ev=2) адресуется одним UID — именно так навигатор (и скрипты)
+    // гасит уведомление, и требовать app/title/msg здесь значило бы отвечать
+    // «usage» на самую короткую и самую частую форму команды.
+    if (ok && ev == 2 && uid == 0) ok = false;
+    if (!ok || (ev != 2 && !app[0] && !title[0] && !msg[0])) {
       console("%s\r\n", "usage: nav note [uid=<n> ev=<0|1|2>] app=<str> title=<str> msg=<str>");
       return true;
     }

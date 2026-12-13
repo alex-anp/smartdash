@@ -1,19 +1,19 @@
 /*
  * Хранилище: NVS (адрес ELM, счётчик загрузок) и microSD (журналы и заезды).
  *
- * Вся файловая часть лежит на внешней карте (4-bit SDMMC), поэтому журналы
- * переживают поездку, выключение питания и перезагрузку, а внутренний флэш не
- * изнашивается. При достижении 1 МБ текущий журнал становится предыдущим, и
- * начинается новый. Каталог заездов ограничен последними 20 CSV: карта может
- * быть большой, но старые заезды всё равно не нужны.
+ * Вся файловая часть лежит на внешней карте (4-bit SDMMC), поэтому журнал и
+ * заезды переживают поездку, выключение питания и перезагрузку, а внутренний
+ * флэш не изнашивается. При достижении 1 МБ текущий журнал становится
+ * предыдущим, и начинается новый. Каталог заездов ограничен последними 20 CSV:
+ * карта может быть большой, но старые заезды всё равно не нужны.
  *
- * Без карты прибор работает, но ничего не пишет: все функции журналов и
+ * Без карты прибор работает, но ничего не пишет: все функции журнала и
  * заездов молча выходят, пока карта не появится. Пропажу карты на ходу
  * ловит сама запись (неудачный println), а перемонтирование делает
  * storage_loop() в UI-задаче. Доступ из BLE-задачи и Serial/HTTP защищён
  * мьютексом.
  *
- * Журналы пишутся асинхронно: задачи-источники кладут готовую строку в
+ * Журнал пишется асинхронно: задачи-источники кладут готовую строку в
  * FreeRTOS-очередь, а файл на карте трогает единственная loggerTask. Так
  * задача не ждёт ни мьютекса канала, ни FatFs на сбойной карте.
  */
@@ -23,7 +23,9 @@
 
 #include <FS.h>
 #include <SD_MMC.h>
+#include <esp_core_dump.h>
 #include <esp_heap_caps.h>
+#include <esp_system.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 #include <freertos/semphr.h>
@@ -49,11 +51,10 @@ static volatile bool sdMounted = false;
 // держат loggerTask и UI-задача (CSV заезда); писатель лишь закрывает свой
 // дескриптор и ставит флаг.
 static volatile bool sdLost = false;
-// Запись журналов разрешена. Флаги приходят из настроек (мастер + подканалы) и
-// читаются писателями из разных задач, поэтому они volatile, а файл при
-// выключении закрывает сам UI-задача: она же и меняет флаги.
+// Запись журнала разрешена. Флаг приходит из настроек и читается писателями из
+// разных задач, поэтому он volatile, а файл при выключении закрывает сама
+// UI-задача: она же и меняет флаг.
 static volatile bool logElmOn = true;
-static volatile bool logNavOn = true;
 // Следующая попытка монтирования (millis) и пауза между ними с ростом до
 // SD_RETRY_MAX_MS: без карты прибор не должен тратить на неудачный mount
 // каждый такт loop().
@@ -124,8 +125,7 @@ static void noteWrite(bool ok, int err = 0) {
   portEXIT_CRITICAL(&sdFailMux);
 }
 
-// Канал журнала: свой мьютекс, дескриптор и порог ротации. Механика у /elm.log
-// и /nav.log одна, отличаются путь, порог и размер буфера строки.
+// Канал журнала: свой мьютекс, дескриптор и порог ротации.
 //
 // Файл держим открытым: open/close на каждую строку стоит десятки мс и заметно
 // затягивает основной цикл (см. PERF period). Размер считаем сами: File::size()
@@ -145,15 +145,10 @@ struct LogChannel {
   volatile bool* enabled = nullptr;   // выключатель канала из настроек
 };
 
-// У каждого канала свой мьютекс: уведомления приходят из ancsTask, и запись
-// NAVS/NAVD не должна ждать выгрузки /elm.log в вебе.
-//
-// Порог ротации nav-журнала меньше, чем у elm: уведомления идут пачками, а
-// выгрузка «всего файла» в браузер должна оставаться быстрой.
+// Мьютекс канала отделяет писателя от выгрузки журнала: чтение в вебе не
+// должно ловить строку в момент дописывания.
 static LogChannel elmLog{nullptr, nullptr, File(), false, 0, 0, false,
                          "/elm.log", "/elm.prev.log", 1024 * 1024, &logElmOn};
-static LogChannel navLog{nullptr, nullptr, File(), false, 0, 0, false,
-                         "/nav.log", "/nav.prev.log", 512 * 1024, &logNavOn};
 
 static const char* NS = "smartdash";
 static const char* KEY_LAST_ELM = "last_elm";
@@ -230,7 +225,7 @@ static void rotateLogIfNeeded(LogChannel& ch) {
   ensureLogOpen(ch);
 }
 
-// --- Асинхронная запись журналов --------------------------------------------
+// --- Асинхронная запись журнала --------------------------------------------
 //
 // Задача-источник (elmTask, ancsTask, UI, веб, колбэки NimBLE) только
 // форматирует строку и кладёт её в очередь; файл на карте трогает одна
@@ -244,24 +239,16 @@ static void rotateLogIfNeeded(LogChannel& ch) {
 // снимается в момент постановки в очередь, а не при записи: иначе отложенная
 // запись соврала бы о времени события.
 //
-// Две очереди, а не одна: пачка длинных NAVD-строк (ANCS) не должна задерживать
-// протокольные строки /elm.log, и наоборот.
-static const uint8_t LOG_QUEUE_ELM_DEPTH = 32;
-static const uint8_t LOG_QUEUE_NAV_DEPTH = 24;
+static const uint8_t LOG_QUEUE_DEPTH = 32;
 // Пока задача спит, новая строка ждёт не дольше этого. Для журнала это
 // незаметно, а просыпаться 50 раз в секунду на пустой очереди почти бесплатно.
 static const uint32_t LOG_TASK_TICK_MS = 20;
 // Буфер полной строки: префикс "bN tS.mmm " (~20 байт) плюс текст и CRLF.
 static const size_t LOG_FULL_ELM = 224;
-static const size_t LOG_FULL_NAV = 560;
 
 struct LogMsgElm {
   uint32_t tMs;
   char text[168];
-};
-struct LogMsgNav {
-  uint32_t tMs;
-  char text[512];
 };
 
 // Счётчик отброшенных строк (переполнение очереди). Читается из perf.cpp.
@@ -271,16 +258,13 @@ static volatile uint32_t logDropped = 0;
 // записью и потерять последнюю строку.
 static volatile bool logWriterBusy = false;
 
-// Очереди и их хранилище. Память очереди — только внутренняя DRAM и никогда
+// Очередь и её хранилище. Память очереди — только внутренняя DRAM и никогда
 // PSRAM: во время записи во флеш (NVS, OTA) кэш отключается, и обращение к
-// PSRAM из другой задачи в этот момент роняет прибор. 17 КБ внутренней DRAM
+// PSRAM из другой задачи в этот момент роняет прибор. 6 КБ внутренней DRAM
 // при свободных сотнях килобайт на это не влияет.
 static StaticQueue_t elmQueueCtrl;
-static StaticQueue_t navQueueCtrl;
 static void* elmQueueStore = nullptr;
-static void* navQueueStore = nullptr;
 static QueueHandle_t elmQueue = nullptr;
-static QueueHandle_t navQueue = nullptr;
 
 static void* logAlloc(size_t n) {
   return heap_caps_malloc(n, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
@@ -327,8 +311,7 @@ static void writeLogLine(LogChannel& ch, const char* text, uint32_t tMs,
   xSemaphoreGive(ch.mutex);
 }
 
-// Форматирование и постановка в очередь. Обе ветки — в своих структурах,
-// поэтому у /elm.log и /nav.log разный предел длины текста (168 и 512 байт).
+// Форматирование и постановка в очередь.
 template <typename Msg>
 static void queueLog(LogChannel& ch, QueueHandle_t queue, const char* fmt, va_list ap) {
   if (!queue || !ch.mutex || !sdReady || sdLost || !*ch.enabled) return;
@@ -348,22 +331,16 @@ static void queueLog(LogChannel& ch, QueueHandle_t queue, const char* fmt, va_li
   }
 }
 
-// Единственный писатель журналов. Приоритет 0 — ниже elmTask/ancsTask (1):
+// Единственный писатель журнала. Приоритет 0 — ниже elmTask/ancsTask (1):
 // радио и опрос OBD вытесняют запись, а не наоборот. Раньше эту же запись
 // делал сам elmTask, и долгий fwrite замораживал BLE; теперь он лишь
 // задерживает строки в очереди, а при переполнении они отбрасываются (drop).
 static void loggerTask(void*) {
   LogMsgElm elm;
-  LogMsgNav nav;
-  char full[LOG_FULL_NAV];  // общий: у nav-строки префикс длиннее
+  char full[LOG_FULL_ELM];
   auto writeElm = [&]() {
     const uint32_t t = micros();
     writeLogLine(elmLog, elm.text, elm.tMs, full, LOG_FULL_ELM);
-    perf_add(PERF_LOGW, micros() - t);
-  };
-  auto writeNav = [&]() {
-    const uint32_t t = micros();
-    writeLogLine(navLog, nav.text, nav.tMs, full, LOG_FULL_NAV);
     perf_add(PERF_LOGW, micros() - t);
   };
   for (;;) {
@@ -375,15 +352,11 @@ static void loggerTask(void*) {
     // последней строки — ровно то, от чего флаг и заводился.
     logWriterBusy = true;
     bool wrote = false;
-    // Обе очереди дренажим до конца: за время записи одной строки могла
+    // Очередь дренажим до конца: за время записи одной строки могла
     // скопиться пачка (опрос OBD пишет сразу несколько строк при ошибке
-    // протокола). Обе создаются вместе, поэтому здесь они не nullptr.
+    // протокола).
     while (xQueueReceive(elmQueue, &elm, 0) == pdTRUE) {
       writeElm();
-      wrote = true;
-    }
-    while (xQueueReceive(navQueue, &nav, 0) == pdTRUE) {
-      writeNav();
       wrote = true;
     }
     logWriterBusy = false;
@@ -395,36 +368,26 @@ static void loggerTask(void*) {
 }
 
 static void initLogQueues() {
-  elmQueueStore = logAlloc(LOG_QUEUE_ELM_DEPTH * sizeof(LogMsgElm));
-  navQueueStore = logAlloc(LOG_QUEUE_NAV_DEPTH * sizeof(LogMsgNav));
-  if (!elmQueueStore || !navQueueStore) {
-    free(elmQueueStore);
-    free(navQueueStore);
-    elmQueueStore = navQueueStore = nullptr;
-    return;  // без очередей журнал просто молчит, а прибор работает как обычно
-  }
-  elmQueue = xQueueCreateStatic(LOG_QUEUE_ELM_DEPTH, sizeof(LogMsgElm),
+  elmQueueStore = logAlloc(LOG_QUEUE_DEPTH * sizeof(LogMsgElm));
+  if (!elmQueueStore) return;  // без очереди журнал просто молчит
+  elmQueue = xQueueCreateStatic(LOG_QUEUE_DEPTH, sizeof(LogMsgElm),
                                 (uint8_t*)elmQueueStore, &elmQueueCtrl);
-  navQueue = xQueueCreateStatic(LOG_QUEUE_NAV_DEPTH, sizeof(LogMsgNav),
-                                (uint8_t*)navQueueStore, &navQueueCtrl);
   // Стек 6144: не только snprintf префикса, но и FatFs-запись (f_write →
   // SDMMC-драйвер). Раньше эту же цепочку тянула elmTask с теми же 6144.
   // Приоритет 0: запись журнала — самая низкая работа в системе, она уступает
   // и elmTask/ancsTask, и UI-задаче. Очередь при переполнении теряет строки,
   // но опрос OBD и тач не ждут диск.
-  if (!elmQueue || !navQueue ||
+  if (!elmQueue ||
       xTaskCreatePinnedToCore(loggerTask, "logger", 6144, nullptr, 0, nullptr, 0) != pdPASS) {
     // Очередь без читателя — это утечка строк и 100 мс ожидания в каждой
     // выгрузке. Лучше молчать совсем: канал остаётся выключенным.
-    elmQueue = navQueue = nullptr;
-    elmLog.queue = navLog.queue = nullptr;
+    elmQueue = nullptr;
+    elmLog.queue = nullptr;
     free(elmQueueStore);
-    free(navQueueStore);
-    elmQueueStore = navQueueStore = nullptr;
+    elmQueueStore = nullptr;
     return;
   }
   elmLog.queue = elmQueue;
-  navLog.queue = navQueue;
 }
 
 // Дождаться, пока задача-писатель разберёт очередь, или истечь сроку. Нужно
@@ -501,16 +464,14 @@ static void initDragDir() {
 // дешёвых картах. 1-bit режим не включаем — у платы разведены все четыре линии.
 static bool mountCard() {
   if (!SD_MMC.setPins(SD_CLK, SD_CMD, SD_D0, SD_D1, SD_D2, SD_D3)) return false;
-  // maxOpenFiles: elm.log, nav.log, активный CSV заезда, плюс чтение для веба.
+  // maxOpenFiles: elm.log, активный CSV заезда, плюс чтение для веба.
   return SD_MMC.begin("/sdcard", false /*4-bit*/, false /*no format*/, SDMMC_FREQ_DEFAULT, 8);
 }
 
 static void closeFiles() {
-  for (LogChannel* ch : {&elmLog, &navLog}) {
-    if (ch->open) {
-      ch->file.close();
-      ch->open = false;
-    }
+  if (elmLog.open) {
+    elmLog.file.close();
+    elmLog.open = false;
   }
   if (dragFile) {
     dragFile.close();
@@ -518,8 +479,8 @@ static void closeFiles() {
   }
 }
 
-// Все три мьютекса (журналы и файл заезда) берутся неблокирующе в одном
-// порядке. Нужны обе операции: закрытие файлов при потере карты и открытие при
+// Оба мьютекса (журнал и файл заезда) берутся неблокирующе в одном порядке.
+// Нужны обе операции: закрытие файлов при потере карты и открытие при
 // монтировании. false — писатель занят, попытку повторяет следующий такт.
 static bool lockAllFiles() {
   if (xSemaphoreTake(dragMutex, 0) != pdTRUE) return false;
@@ -527,18 +488,10 @@ static bool lockAllFiles() {
     xSemaphoreGive(dragMutex);
     return false;
   }
-  if (xSemaphoreTake(navLog.mutex, 0) != pdTRUE) {
-    xSemaphoreGive(elmLog.mutex);
-    xSemaphoreGive(dragMutex);
-    return false;
-  }
   return true;
 }
 
-static void unlockLogMutexes() {
-  xSemaphoreGive(navLog.mutex);
-  xSemaphoreGive(elmLog.mutex);
-}
+static void unlockLogMutexes() { xSemaphoreGive(elmLog.mutex); }
 
 static void unlockAllFiles() {
   unlockLogMutexes();
@@ -578,10 +531,8 @@ static bool attachCard() {
   // Сброс перед открытием: иначе пауза неудачного open() из прошлого сеанса
   // отложит открытие журнала на SD_OPEN_RETRY_MS.
   elmLog.openRetryAt = 0;
-  navLog.openRetryAt = 0;
   resetWriteFails();
   ensureLogOpen(elmLog);
-  ensureLogOpen(navLog);
   // Неудачный open() во время самого монтирования ещё не значит, что карта
   // пропала (файл мог быть занят), — счёт начинаем после него.
   resetWriteFails();
@@ -622,17 +573,101 @@ static void sdMountTask(void*) {
 // загрузки всё равно попадёт в журнал (с текущим счётчиком попыток).
 static bool bootLogged = false;
 
+static const char* resetReasonText(esp_reset_reason_t r) {
+  switch (r) {
+  case ESP_RST_POWERON:   return "POWERON";
+  case ESP_RST_EXT:       return "EXT_PIN";
+  case ESP_RST_SW:        return "SW_RESTART";
+  case ESP_RST_PANIC:     return "PANIC";
+  case ESP_RST_INT_WDT:   return "INT_WDT";
+  case ESP_RST_TASK_WDT:  return "TASK_WDT";
+  case ESP_RST_WDT:       return "WDT";
+  case ESP_RST_DEEPSLEEP: return "DEEPSLEEP";
+  case ESP_RST_BROWNOUT:  return "BROWNOUT";
+  case ESP_RST_SDIO:      return "SDIO";
+  case ESP_RST_USB:       return "USB";
+  case ESP_RST_JTAG:      return "JTAG";
+  case ESP_RST_EFUSE:     return "EFUSE";
+  case ESP_RST_PWR_GLITCH:return "PWR_GLITCH";
+  case ESP_RST_CPU_LOCKUP:return "CPU_LOCKUP";
+  case ESP_RST_UNKNOWN:
+  default:                return "UNKNOWN";
+  }
+}
+
+// Почему перезагрузились — читается один раз и запоминается.
+//
+// Панику ESP-IDF печатает в UART0 (CONFIG_ESP_CONSOLE_UART_DEFAULT), а у
+// прибора консоль — USB CDC. Текст паники уходит в никуда, поэтому «прибор
+// перезагрузился» до этой строки нельзя было отличить от «прошивка упала»:
+// обе причины выглядели одинаково — экран гаснет и рисуется дашборд.
+//
+// esp_reset_reason() читается из RTC-регистра и переживает сброс, а coredump
+// (CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH) хранит имя упавшей задачи и адрес.
+// Вместе они делят причины на две группы:
+//   PANIC/INT_WDT/TASK_WDT/CPU_LOCKUP — виновата прошивка (assert, стек, WDT);
+//   BROWNOUT/PWR_GLITCH/POWERON      — виновато питание (просадка, контакт).
+static esp_reset_reason_t bootReason = ESP_RST_UNKNOWN;
+static bool bootReasonRead = false;
+
+static esp_reset_reason_t currentBootReason() {
+  if (!bootReasonRead) {
+    bootReason = esp_reset_reason();
+    bootReasonRead = true;
+  }
+  return bootReason;
+}
+
+const char* storage_reset_reason_text() { return resetReasonText(currentBootReason()); }
+int storage_reset_reason_code() { return (int)currentBootReason(); }
+
+// Паника оставляет в разделе coredump имя задачи и точку отказа. Проверять
+// целостность — отдельное чтение флеша (десятки мс), поэтому только когда
+// причина сброса действительно паническая: на штатной загрузке это лишнее.
+// Тип summary объявлен в esp_core_dump.h только при включённом coredump во
+// флеш в формате ELF — в этой сборке так и есть (sdkconfig), но условие
+// повторяем, чтобы выключение coredump не ломало сборку.
+#if CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH && CONFIG_ESP_COREDUMP_DATA_FORMAT_ELF
+static void logPanicDetail() {
+  size_t addr = 0, size = 0;
+  if (esp_core_dump_image_get(&addr, &size) != ESP_OK) return;
+  esp_core_dump_summary_t* sum =
+      (esp_core_dump_summary_t*)logAlloc(sizeof(esp_core_dump_summary_t));
+  if (!sum) return;
+  if (esp_core_dump_get_summary(sum) == ESP_OK) {
+    storage_log("PANIC task=%s pc=0x%08lx depth=%lu corrupt=%d",
+                sum->exc_task, (unsigned long)sum->exc_pc,
+                (unsigned long)sum->exc_bt_info.depth,
+                (int)sum->exc_bt_info.corrupted);
+    // Верхушка стека вызовов: по адресам из firmware.elf видно, кто упал.
+    for (uint32_t i = 0; i < sum->exc_bt_info.depth && i < 6; i++) {
+      storage_log("PANIC bt[%lu]=0x%08lx", (unsigned long)i,
+                  (unsigned long)sum->exc_bt_info.bt[i]);
+    }
+  }
+  free(sum);
+}
+#else
+static void logPanicDetail() {}
+#endif
+
 static void logBootOnce() {
   if (bootLogged) return;
   bootLogged = true;
-  storage_log("BOOT");
+  storage_log("BOOT reason=%s(%d) sd=%d", resetReasonText(currentBootReason()),
+              (int)currentBootReason(), sdReady ? 1 : 0);
+  const esp_reset_reason_t why = currentBootReason();
+  const bool crashy = why == ESP_RST_PANIC || why == ESP_RST_INT_WDT ||
+                      why == ESP_RST_TASK_WDT || why == ESP_RST_WDT ||
+                      why == ESP_RST_CPU_LOCKUP;
+  if (crashy) logPanicDetail();
 }
+
 
 void storage_init() {
   prefs.begin(NS, false);  // Namespace на чтение/запись
   if (!elmLog.mutex) elmLog.mutex = xSemaphoreCreateMutex();
   if (!dragMutex) dragMutex = xSemaphoreCreateMutex();
-  if (!navLog.mutex) navLog.mutex = xSemaphoreCreateMutex();
   // Очереди и loggerTask — до первого storage_log(): строка BOOT пишется уже
   // при монтировании карты. Задаче нужен уже созданный мьютекс канала.
   initLogQueues();
@@ -646,19 +681,17 @@ void storage_init() {
   sdRetryAt = millis();
 }
 
-// Закрывает файл канала, который выключили. Вызывается из storage_set_log_flags()
+// Закрывает файл канала, который выключили. Вызывается из storage_set_log_enabled()
 // и, если мьютекс был занят, повторно из storage_loop(): иначе дескриптор
 // остался бы на карте до перезагрузки. Мьютексы берём только если свободны:
 // вызов идёт из UI-задачи, и ждать залипшего писателя ей нельзя.
 static void closeDisabledLogFiles() {
-  for (LogChannel* ch : {&elmLog, &navLog}) {
-    if (*ch->enabled || !ch->open || !ch->mutex) continue;
-    if (xSemaphoreTake(ch->mutex, 0) != pdTRUE) continue;
-    ch->file.flush();
-    ch->file.close();
-    ch->open = false;
-    xSemaphoreGive(ch->mutex);
-  }
+  if (logElmOn || !elmLog.open || !elmLog.mutex) return;
+  if (xSemaphoreTake(elmLog.mutex, 0) != pdTRUE) return;
+  elmLog.file.flush();
+  elmLog.file.close();
+  elmLog.open = false;
+  xSemaphoreGive(elmLog.mutex);
 }
 
 // Раз в такт loop(): забрать результат фонового монтирования, заметить пропажу
@@ -748,23 +781,18 @@ void storage_loop() {
 
 bool storage_sd_ready() { return sdReady; }
 
-// Выключенный канал сразу отпускает свой файл: иначе дескриптор останется на
-// карте до перезагрузки, а при интенсивной записи (ANCS) данные продолжали бы
-// копиться в буфере FAT.
-void storage_set_log_flags(bool elm, bool nav) {
-  const bool elmChanged = (elm != logElmOn);
-  const bool navChanged = (nav != logNavOn);
-  logElmOn = elm;
-  logNavOn = nav;
+// Выключенный журнал сразу отпускает свой файл: иначе дескриптор останется на
+// карте до перезагрузки, а данные продолжали бы копиться в буфере FAT.
+void storage_set_log_enabled(bool on) {
+  const bool changed = (on != logElmOn);
+  logElmOn = on;
   // При включении время следующей попытки open() обнуляем: иначе пауза
   // SD_OPEN_RETRY_MS от прошлой неудачи отложит открытие файла.
-  if (elmChanged) elmLog.openRetryAt = 0;
-  if (navChanged) navLog.openRetryAt = 0;
+  if (changed) elmLog.openRetryAt = 0;
   closeDisabledLogFiles();
   // Маркер включения: строки BOOT в этом сеансе могло не быть (журнал был
   // выключен при монтировании), и без отметки непонятно, где началась запись.
-  if (elmChanged && elm) storage_log("LOGS elm on");
-  if (navChanged && nav) storage_nav_log("LOGS nav on");
+  if (changed && on) storage_log("LOGS on");
 }
 
 // Короткая подпись состояния карты для экрана About и веба: «32 GB» или
@@ -1043,27 +1071,6 @@ size_t storage_read_log(char* buf, size_t len, size_t offset) {
 void storage_hold_log_rotation(bool hold) { holdLogRotation(elmLog, hold); }
 size_t storage_log_tail_start(size_t tailBytes) { return logTailStart(elmLog, tailBytes); }
 void storage_clear_log() { clearLog(elmLog); }
-
-size_t storage_nav_log_size() { return logSize(navLog); }
-size_t storage_read_nav_log(char* buf, size_t len, size_t offset) {
-  return readLog(navLog, buf, len, offset);
-}
-void storage_hold_nav_rotation(bool hold) { holdLogRotation(navLog, hold); }
-size_t storage_nav_log_tail_start(size_t tailBytes) { return logTailStart(navLog, tailBytes); }
-void storage_clear_nav_log() { clearLog(navLog); }
-
-void storage_nav_log_v(const char* fmt, va_list ap) {
-  // 512 байт, а не 168 как у /elm.log: NAVD-строка несёт до ~250 байт текста
-  // уведомления, и меньший буфер рвёт многобайтовый UTF-8 посреди символа.
-  queueLog<LogMsgNav>(navLog, navQueue, fmt, ap);
-}
-
-void storage_nav_log(const char* fmt, ...) {
-  va_list ap;
-  va_start(ap, fmt);
-  storage_nav_log_v(fmt, ap);
-  va_end(ap);
-}
 
 // Мьютекс файла заезда с повторной проверкой готовности карты: mount мог быть
 // снят между проверкой флага и захватом мьютекса.
@@ -1390,13 +1397,7 @@ static bool dumpLogSerial(LogChannel& ch, const char* shortName, const char* lon
 void storage_dump_log_serial(bool all) {
   if (!dumpLogSerial(elmLog, "ELM", "ELM connection", all)) return;
   Serial.println("\n=== end of log ===");
-  Serial.println("Commands: log - tail, log all - full, log/nlog/logs on|off - recording, clear - reset, sim - test data, trip [reset] - trip counters, nav - ANCS, scr - screenshot, help - hint");
-}
-
-// 'nav notelog' (хвост 16 КБ) и 'nav notelog all'.
-void storage_dump_nav_log_serial(bool all) {
-  if (!dumpLogSerial(navLog, "NAV", "NAV notification", all)) return;
-  Serial.println("\n=== end of nav log ===");
+  Serial.println("Commands: log - tail, log all - full, log/logs on|off - recording, clear - reset, sim - test data, trip [reset] - trip counters, nav - ANCS, scr - screenshot, help - hint");
 }
 
 // Дополнительно для скриптов и скриншотов: `sd` печатает состояние карты и
@@ -1409,11 +1410,9 @@ void storage_dump_sd_state() {
   }
   // Открытые журналы держат данные в буфере FAT: без flush() листинг покажет
   // 0 байт у только что записанного файла, и это читается как «не пишется».
-  for (LogChannel* ch : {&elmLog, &navLog}) {
-    if (!ch->mutex) continue;
-    if (xSemaphoreTake(ch->mutex, pdMS_TO_TICKS(200)) != pdTRUE) continue;
-    if (ch->open) ch->file.flush();
-    xSemaphoreGive(ch->mutex);
+  if (elmLog.mutex && xSemaphoreTake(elmLog.mutex, pdMS_TO_TICKS(200)) == pdTRUE) {
+    if (elmLog.open) elmLog.file.flush();
+    xSemaphoreGive(elmLog.mutex);
   }
   if (dragMutex && xSemaphoreTake(dragMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
     if (dragFile) dragFile.flush();

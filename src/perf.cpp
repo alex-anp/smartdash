@@ -94,6 +94,18 @@ void report() {
   storage_log("PERF logwr n=%u avg=%u max=%u us | drop=%lu",
               snap[PERF_LOGW].count, avgUs(snap[PERF_LOGW]), snap[PERF_LOGW].maxUs,
               (unsigned long)storage_log_dropped());
+  // Остаток стека задач core 0. Task WDT включён с паникой и проверкой idle на
+  // core 0 (CONFIG_ESP_TASK_WDT_PANIC, 5 с), поэтому «прибор перезагрузился»
+  // без причины чаще всего означает, что одна из этих задач не отдала
+  // управление. Остаток ниже 512 байт — предупреждение: следующий вызов уронит
+  // кадр стека, а watchpoint в sdkconfig превратит это в панику.
+  TaskHandle_t hElm = xTaskGetHandle("elm");
+  TaskHandle_t hAncs = xTaskGetHandle("ancs");
+  TaskHandle_t hLog = xTaskGetHandle("logger");
+  storage_log("STACK elm=%u ancs=%u logger=%u B | wdt_core0=panic",
+              hElm ? (unsigned)uxTaskGetStackHighWaterMark(hElm) * sizeof(StackType_t) : 0,
+              hAncs ? (unsigned)uxTaskGetStackHighWaterMark(hAncs) * sizeof(StackType_t) : 0,
+              hLog ? (unsigned)uxTaskGetStackHighWaterMark(hLog) * sizeof(StackType_t) : 0);
   // Внутренняя DRAM: свободно сейчас и минимум с загрузки. Минимум показывает
   // настоящий пик (AP + HTTP + BLE), который по статике из отчёта сборки не
   // виден. PSRAM печатается отдельной строкой: спрайт и кольца ANCS живут там.

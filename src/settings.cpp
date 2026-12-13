@@ -8,8 +8,8 @@
  * чтобы произвольная комбинация из NVS не сломала рендер.
  *
  * Настройки пишутся и применяются только из UI-задачи (веб-форма, About,
- * Serial), поэтому флаги журналов сразу доезжают до писателей через
- * settings_apply_logs().
+ * Serial), поэтому флаг журнала сразу доезжает до писателя через
+ * settings_apply_log().
  */
 #include "settings.h"
 #include "storage.h"
@@ -62,9 +62,7 @@ void settings_normalize() {
 
   gSettings.bootAnim = gSettings.bootAnim ? true : false;
   gSettings.webEnabled = gSettings.webEnabled ? true : false;
-  gSettings.logsEnabled = gSettings.logsEnabled ? true : false;
   gSettings.logElm = gSettings.logElm ? true : false;
-  gSettings.logNav = gSettings.logNav ? true : false;
   gSettings.rotation = snapInt(gSettings.rotation, 0, 270, 90);
   gSettings.model[SETTINGS_MODEL_LEN - 1] = '\0';
 }
@@ -80,11 +78,7 @@ void settings_init() {
   gSettings.bootAnim = true;
   // По умолчанию AP выключен: радио и HTTP не тратят ресурсы, пока они не нужны.
   gSettings.webEnabled = false;
-  // Журналы включены по умолчанию. Подканалы сохранены раздельно, чтобы можно
-  // было выключить только личный nav-журнал.
-  gSettings.logsEnabled = true;
   gSettings.logElm = true;
-  gSettings.logNav = true;
   gSettings.rotation = DISPLAY_ROTATION;
   snprintf(gSettings.model, sizeof(gSettings.model), "%s", VEHICLE_NAME);
 
@@ -99,18 +93,25 @@ void settings_init() {
   gSettings.voltHigh = p.getUInt("cfg_volt_hi", (uint32_t)lroundf(gSettings.voltHigh * 10.0f)) / 10.0f;
   gSettings.bootAnim = p.getUInt("cfg_boot_anim", 1) != 0;
   gSettings.webEnabled = p.getUInt("cfg_web_enabled", 0) != 0;
-  // cfg_logs = мастер записи; отсутствие ключа даёт дефолт, а явный 0 —
-  // выключенный мастер.
-  gSettings.logsEnabled = p.getUInt("cfg_logs", 1) != 0;
   gSettings.logElm = p.getUInt("cfg_log_elm", 1) != 0;
-  gSettings.logNav = p.getUInt("cfg_log_nav", 1) != 0;
+  // Миграция с двухуровневого флага (мастер `cfg_logs` + канал `cfg_log_elm`)
+  // на один. Действовало «мастер И канал», поэтому так и пересчитываем — иначе
+  // у выключившего журнал мастера запись вернулась бы после обновления.
+  // Ключ мастера удаляем сразу: оставшись в NVS, он при следующей загрузке
+  // снова погасил бы канал, и кнопка START в вебе перестала бы работать.
+  if (p.isKey("cfg_logs")) {
+    const bool master = p.getUInt("cfg_logs", 1) != 0;
+    p.putUInt("cfg_log_elm", (master && gSettings.logElm) ? 1u : 0u);
+    p.remove("cfg_logs");
+    gSettings.logElm = master && gSettings.logElm;
+  }
   gSettings.rotation = (int)p.getUInt("cfg_rotation", (uint32_t)gSettings.rotation);
   String savedModel = p.getString("cfg_model", gSettings.model);
   p.end();
 
   snprintf(gSettings.model, sizeof(gSettings.model), "%s", savedModel.c_str());
   settings_normalize();
-  settings_apply_logs();  // применить сохранённые флаги до первой строки журнала
+  settings_apply_log();   // применить сохранённый флаг до первой строки журнала
 }
 
 void settings_save() {
@@ -125,30 +126,16 @@ void settings_save() {
   p.putUInt("cfg_volt_hi", (uint32_t)lroundf(gSettings.voltHigh * 10.0f));
   p.putUInt("cfg_boot_anim", gSettings.bootAnim ? 1u : 0u);
   p.putUInt("cfg_web_enabled", gSettings.webEnabled ? 1u : 0u);
-  p.putUInt("cfg_logs", gSettings.logsEnabled ? 1u : 0u);
   p.putUInt("cfg_log_elm", gSettings.logElm ? 1u : 0u);
-  p.putUInt("cfg_log_nav", gSettings.logNav ? 1u : 0u);
   p.putUInt("cfg_rotation", (uint32_t)gSettings.rotation);
   p.putString("cfg_model", gSettings.model);
   p.end();
-  settings_apply_logs();
+  settings_apply_log();
 }
 
-// Мастер выключает оба канала, не трогая их собственные флаги: при обратном
-// включении восстанавливается прежняя комбинация.
-void settings_apply_logs() {
-  const bool on = gSettings.logsEnabled;
-  storage_set_log_flags(on && gSettings.logElm, on && gSettings.logNav);
-}
+void settings_apply_log() { storage_set_log_enabled(gSettings.logElm); }
 
-void settings_set_logs_enabled(bool on) {
-  gSettings.logsEnabled = on;
-  settings_save();
-}
-
-void settings_set_log_channel(bool* flag, bool on) {
-  if (!flag) return;
-  *flag = on;
-  if (on) gSettings.logsEnabled = true;
+void settings_set_log_enabled(bool on) {
+  gSettings.logElm = on;
   settings_save();
 }

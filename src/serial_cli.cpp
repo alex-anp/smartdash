@@ -35,12 +35,9 @@
 #include "trip.h"
 #include "ui.h"
 
-// Ответ на `logs`/`log on|off`/`nlog on|off`: одно состояние на всех, чтобы
-// из терминала было видно и мастер, и подканалы.
+// Ответ на `logs`/`log on|off`: из терминала видно, пишется ли /elm.log.
 static void printLogFlags() {
-  Serial.printf("LOGS master=%s elm=%s nav=%s (drag always on)\r\n",
-                gSettings.logsEnabled ? "on" : "off", gSettings.logElm ? "on" : "off",
-                gSettings.logNav ? "on" : "off");
+  Serial.printf("LOGS elm=%s (drag always on)\r\n", gSettings.logElm ? "on" : "off");
 }
 
 // Печать расхода в строке `trip`: источник (измерение или модель), текущие
@@ -154,24 +151,16 @@ void serial_cli_loop() {
       }
 
       if (strcmp(verb, "log") == 0 || strcmp(verb, "l") == 0) {
-        // `log on|off` переключает канал, `log`/`log all` — выгрузка.
+        // `log on|off` переключает запись, `log`/`log all` — выгрузка.
         if (strcmp(arg, "on") == 0 || strcmp(arg, "off") == 0) {
-          settings_set_log_channel(&gSettings.logElm, strcmp(arg, "on") == 0);
+          settings_set_log_enabled(strcmp(arg, "on") == 0);
           printLogFlags();
         } else {
           storage_dump_log_serial(strcmp(arg, "all") == 0);
         }
-      } else if (strcmp(verb, "nlog") == 0) {
-        // Отдельный глагол, потому что `nav ...` целиком принадлежит ANCS.
-        if (strcmp(arg, "on") == 0 || strcmp(arg, "off") == 0) {
-          settings_set_log_channel(&gSettings.logNav, strcmp(arg, "on") == 0);
-          printLogFlags();
-        } else {
-          Serial.println("usage: nlog on|off");
-        }
       } else if (strcmp(verb, "logs") == 0) {
         if (strcmp(arg, "on") == 0 || strcmp(arg, "off") == 0) {
-          settings_set_logs_enabled(strcmp(arg, "on") == 0);
+          settings_set_log_enabled(strcmp(arg, "on") == 0);
           printLogFlags();
         } else {
           printLogFlags();
@@ -226,11 +215,17 @@ void serial_cli_loop() {
         } else {
           printFuelState();
         }
+      } else if (strcmp(verb, "boot") == 0) {
+        // Почему прибор перезагрузился. Печатается без карты: причина живёт в
+        // RTC-регистре, а не в журнале, и нужна ровно тогда, когда журнала нет.
+        Serial.printf("BOOT reason=%s (%d)\r\n", storage_reset_reason_text(),
+                      storage_reset_reason_code());
       } else if (strcmp(verb, "sd") == 0) {
         storage_dump_sd_state();
       } else if (strcmp(verb, "help") == 0 || strcmp(verb, "h") == 0) {
-        Serial.println("Commands: log, log all, log on|off, nlog on|off, logs [on|off], clear, "
-                       "sd - card state, sim (rpm/spd/coolant/volt), sim off, trip [reset], "
+        Serial.println("Commands: log, log all, log on|off, clear, "
+                       "sd - card state, boot - reset reason, "
+                       "sim (rpm/spd/coolant/volt), sim off, trip [reset], "
                        "fuel [k=1.34|reset], nav help, view <screen>, scr - screenshot");
       } else {
         Serial.println("Unknown command. Type 'help'.");
