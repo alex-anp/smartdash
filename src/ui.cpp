@@ -608,8 +608,8 @@ void draw_rpm_scale() {
   }
 }
 
-// Внешние зоны индикатора. Границы берутся из настроек: красная зона начинается
-// через SETTINGS_RPM_ZONE_SPAN об/мин после redline.
+// Внешние зоны индикатора. Границы берутся из настроек: красная зона задана
+// прямо (rpmRed), оранжевая начинается на SETTINGS_RPM_ZONE_SPAN раньше неё.
 // color  — активная заливка текущих оборотов;
 // bgColor — ещё более приглушённый цвет той же зоны для неактивной части дуги.
 struct RpmZone { int from; int to; uint16_t color; uint16_t bgColor; };
@@ -625,18 +625,22 @@ constexpr uint16_t rpmColor(uint16_t c, uint8_t percent) {
                     (((c & 0x001F) * percent / 100)));
 }
 
-// Граница оранжевой зоны: на столько об/мин красная начинается после redline.
+// Граница зелёной зоны: на столько об/мин раньше красной начинается оранжевая.
+// settings_normalize() держит красную внутри шкалы, но не гарантирует ей запас
+// в SETTINGS_RPM_ZONE_SPAN: при максимуме 8000 и красной 7000 оранжевая вышла бы
+// 5000–7000, а при красной 6000 граница 4000. Ниже нуля она не опускается —
+// поэтому max(0, ...), иначе зелёная зона получила бы отрицательную длину.
 int rpm_zone_mid() {
-  return min(gSettings.rpmRedline + SETTINGS_RPM_ZONE_SPAN, gSettings.rpmMax);
+  return max(0, gSettings.rpmRed - SETTINGS_RPM_ZONE_SPAN);
 }
 
 // Номер зоны тахометра для текущих оборотов: 0 — зелёная, 1 — оранжевая,
 // 2 — красная. Единственный источник порогов: и главный экран (через
-// getRpmZones), и сектор RPM на Diag берут их отсюда, поэтому смена redline
-// в настройках не может развести экраны.
+// getRpmZones), и сектор RPM на Diag берут их отсюда, поэтому смена красной
+// зоны в настройках не может развести экраны.
 int rpm_zone_index(int rpm) {
-  if (rpm <= gSettings.rpmRedline) return 0;
-  if (rpm < rpm_zone_mid()) return 1;
+  if (rpm < rpm_zone_mid()) return 0;
+  if (rpm < gSettings.rpmRed) return 1;
   return 2;
 }
 
@@ -646,12 +650,12 @@ uint16_t rpm_zone_color(int zone) {
 }
 
 void getRpmZones(RpmZone zones[3]) {
-  zones[0] = {0, gSettings.rpmRedline, rpmColor(rpm_zone_color(0), RPM_ACTIVE_BRIGHTNESS),
+  zones[0] = {0, rpm_zone_mid(), rpmColor(rpm_zone_color(0), RPM_ACTIVE_BRIGHTNESS),
               rpmColor(rpm_zone_color(0), RPM_IDLE_BRIGHTNESS)};
-  zones[1] = {gSettings.rpmRedline, rpm_zone_mid(),
+  zones[1] = {rpm_zone_mid(), gSettings.rpmRed,
               rpmColor(rpm_zone_color(1), RPM_ACTIVE_BRIGHTNESS),
               rpmColor(rpm_zone_color(1), RPM_IDLE_BRIGHTNESS)};
-  zones[2] = {rpm_zone_mid(), gSettings.rpmMax,
+  zones[2] = {gSettings.rpmRed, gSettings.rpmMax,
               rpmColor(rpm_zone_color(2), RPM_ACTIVE_BRIGHTNESS),
               rpmColor(rpm_zone_color(2), RPM_IDLE_BRIGHTNESS)};
 }

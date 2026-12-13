@@ -35,6 +35,17 @@ int snapInt(int v, int lo, int hi, int step) {
   return snapped > hi ? hi : snapped;
 }
 
+// Привести значение к ближайшему пункту фиксированного списка. Списки выросли
+// из свободного ввода: подбирать максимум шкалы и красную зону «на глаз»
+// бессмысленно — на скутере их всего несколько осмысленных вариантов, а промах
+// на 500 об/мин давал дугу, где красная зона занимает половину или не видна.
+int snapTo(const int* list, int count, int v) {
+  int best = list[0];
+  for (int i = 0; i < count; i++)
+    if (abs(list[i] - v) < abs(best - v)) best = list[i];
+  return best;
+}
+
 }  // namespace
 
 void settings_normalize() {
@@ -45,10 +56,22 @@ void settings_normalize() {
   const float voltMid = finite(gSettings.voltMid, 12.0f);
   const float voltHigh = finite(gSettings.voltHigh, 15.0f);
 
-  gSettings.rpmMax = snapInt(gSettings.rpmMax, 6000, 16000, 1000);
-  // Между redline и максимумом должна остаться зона SETTINGS_RPM_ZONE_SPAN.
-  gSettings.rpmRedline =
-      snapInt(gSettings.rpmRedline, 4000, gSettings.rpmMax - SETTINGS_RPM_ZONE_SPAN, 500);
+  gSettings.rpmMax = snapTo(SETTINGS_RPM_MAX, SETTINGS_RPM_MAX_COUNT, gSettings.rpmMax);
+  // Единственное ограничение — красная зона должна начинаться внутри шкалы.
+  // Если она совпала с максимумом, её ширина нулевая и на дуге её не видно.
+  // Ширину оранжевой это не ограничивает: при максимуме 10000 красная 9000
+  // даёт оранжевую 7000–9000 и красную 9000–10000 — нормальная картина.
+  // (Раньше здесь стояло `max - SETTINGS_RPM_ZONE_SPAN`, и выбор 9000 при
+  // максимуме 10000 молча откатывался на 8000: правило требовало, чтобы и
+  // красная зона была не уже 2000 об/мин, чего никто не просил.)
+  int red = snapTo(SETTINGS_RPM_RED, SETTINGS_RPM_RED_COUNT, gSettings.rpmRed);
+  if (red >= gSettings.rpmMax) {
+    // Берём наибольший пункт списка, который ещё помещается под шкалой.
+    red = SETTINGS_RPM_RED[0];
+    for (int i = 1; i < SETTINGS_RPM_RED_COUNT; i++)
+      if (SETTINGS_RPM_RED[i] < gSettings.rpmMax) red = SETTINGS_RPM_RED[i];
+  }
+  gSettings.rpmRed = red;
 
   gSettings.coolantLow = snapInt(gSettings.coolantLow, 40, 100, 5);
   gSettings.coolantHigh = snapInt(gSettings.coolantHigh, gSettings.coolantLow + 10, 140, 5);
@@ -69,7 +92,7 @@ void settings_normalize() {
 
 void settings_init() {
   gSettings.rpmMax = RPM_MAX;
-  gSettings.rpmRedline = RPM_REDLINE;
+  gSettings.rpmRed = RPM_RED;
   gSettings.coolantLow = 60;
   gSettings.coolantHigh = 90;
   gSettings.voltLow = 11.0f;
@@ -85,7 +108,18 @@ void settings_init() {
   Preferences p;
   p.begin(NS, false);
   gSettings.rpmMax = (int)p.getUInt("cfg_rpm_max", (uint32_t)gSettings.rpmMax);
-  gSettings.rpmRedline = (int)p.getUInt("cfg_rpm_redline", (uint32_t)gSettings.rpmRedline);
+  // Миграция: раньше хранилась граница зелёного/оранжевого (cfg_rpm_redline), и
+  // красная зона начиналась на SETTINGS_RPM_ZONE_SPAN позже. Читаем старый ключ
+  // как начало оранжевой и пересчитываем в начало красной; новый ключ пишется
+  // сразу, чтобы миграция не повторялась. Пользователь разницы не заметит:
+  // дуга остаётся той же.
+  gSettings.rpmRed = (int)p.getUInt("cfg_rpm_red", 0);
+  if (gSettings.rpmRed == 0) {
+    const int legacy = (int)p.getUInt("cfg_rpm_redline", 0);
+    gSettings.rpmRed = legacy ? legacy + SETTINGS_RPM_ZONE_SPAN : RPM_RED;
+    p.putUInt("cfg_rpm_red", (uint32_t)gSettings.rpmRed);
+    p.remove("cfg_rpm_redline");
+  }
   gSettings.coolantLow = (int)p.getUInt("cfg_cool_lo", (uint32_t)gSettings.coolantLow);
   gSettings.coolantHigh = (int)p.getUInt("cfg_cool_hi", (uint32_t)gSettings.coolantHigh);
   gSettings.voltLow = p.getUInt("cfg_volt_lo", (uint32_t)lroundf(gSettings.voltLow * 10.0f)) / 10.0f;
@@ -118,7 +152,7 @@ void settings_save() {
   Preferences p;
   p.begin(NS, false);
   p.putUInt("cfg_rpm_max", (uint32_t)gSettings.rpmMax);
-  p.putUInt("cfg_rpm_redline", (uint32_t)gSettings.rpmRedline);
+  p.putUInt("cfg_rpm_red", (uint32_t)gSettings.rpmRed);
   p.putUInt("cfg_cool_lo", (uint32_t)gSettings.coolantLow);
   p.putUInt("cfg_cool_hi", (uint32_t)gSettings.coolantHigh);
   p.putUInt("cfg_volt_lo", (uint32_t)lroundf(gSettings.voltLow * 10.0f));

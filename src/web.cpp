@@ -818,10 +818,38 @@ String settingsPage(bool saved) {
   if (saved) p += noticeBox("ok", "Saved.");
 
   p += "<form method='post' action='/settings'>" + csrfField();
+  // Тахометр — два селектора с фиксированными списками (SETTINGS_RPM_MAX /
+  // SETTINGS_RPM_RED в settings.h). Свободный ввод убран: подбирать максимум
+  // шкалы и красную зону «на глаз» нечего, а промах на 500 об/мин давал дугу,
+  // где красная зона занимает половину или не видна вовсе. Значения — в об/мин,
+  // как на шкале прибора.
   p += "<fieldset><legend>Tachometer</legend>";
-  p += numField("rpm_max", "RPM MAX", String(gSettings.rpmMax), "6000", "16000", "1000", "rpm");
-  p += numField("rpm_redline", "REDLINE", String(gSettings.rpmRedline), "4000",
-                String(gSettings.rpmMax - SETTINGS_RPM_ZONE_SPAN), "500", "rpm");
+  {
+    // Буферы живут до конца блока: selectField() читает opts[i].text сразу,
+    // поэтому держать их в String и аллоцировать кучу незачем.
+    SelectOption opts[SETTINGS_RPM_MAX_COUNT];
+    char text[SETTINGS_RPM_MAX_COUNT][8];
+    for (int i = 0; i < SETTINGS_RPM_MAX_COUNT; i++) {
+      snprintf(text[i], sizeof(text[i]), "%d", SETTINGS_RPM_MAX[i]);
+      opts[i] = {SETTINGS_RPM_MAX[i], text[i]};
+    }
+    p += selectField("rpm_max", "RPM MAX", opts, SETTINGS_RPM_MAX_COUNT, gSettings.rpmMax);
+  }
+  {
+    SelectOption opts[SETTINGS_RPM_RED_COUNT];
+    char text[SETTINGS_RPM_RED_COUNT][8];
+    for (int i = 0; i < SETTINGS_RPM_RED_COUNT; i++) {
+      snprintf(text[i], sizeof(text[i]), "%d", SETTINGS_RPM_RED[i]);
+      opts[i] = {SETTINGS_RPM_RED[i], text[i]};
+    }
+    p += selectField("rpm_red", "RED ZONE", opts, SETTINGS_RPM_RED_COUNT, gSettings.rpmRed);
+  }
+  // Порядок порогов считает сервер: списки независимы, и выбранная красная зона
+  // может оказаться на самом максимуме шкалы — тогда её ширина нулевая и на дуге
+  // её не видно. Такое значение сервер зажимает до ближайшего допустимого.
+  p += "<p class='hint'>Orange zone starts 2000 rpm before the red one. "
+       "The red zone must start below the scale maximum; a red zone equal to "
+       "the maximum is pulled back on save.</p>";
   p += "</fieldset>";
 
   p += "<fieldset><legend>Temperature</legend>";
@@ -852,28 +880,6 @@ String settingsPage(bool saved) {
        "already written data stays readable. Drag CSVs are always recorded.</p>";
   p += "</fieldset>";
 
-  p += "<fieldset><legend>Fuel</legend>";
-  // Только показ: множитель задаётся на отдельной странице по факту заправки
-  // (пробег и литры), потому что подбирать коэффициент «на глаз» неудобно и
-  // легко ошибиться в направлении. Значение живёт не в gSettings, а в
-  // fuel_model (ключ fuel_k NVS): его читает elmTask при сборке снимка.
-  p += "<p class='hint'>Calibration: <b>";
-  p += String(fuel_model_calib() / 1000.0f, 3);
-  p += "</b> x";
-  const String tier = trip_fuel_tier_name();
-  if (tier != "off") {
-    p += " &middot; now ";
-    p += String(trip_fuel_lph(), 2);
-    p += " l/h (";
-    p += tier;
-    p += ")";
-  }
-  p += "</p>";
-  p += "<p class='hint'>Set it from the trip distance and the litres filled at "
-       "the pump - no need to guess a multiplier.</p>";
-  p += btnLink("SET FUEL CALIBRATION", "/fuel");
-  p += "</fieldset>";
-
   p += "<fieldset><legend>Other</legend>";
   p += onOffField("boot_anim", "BOOT ANIM", gSettings.bootAnim);
   p += "<label><span>MODEL</span></label><input type='text' name='model' maxlength='";
@@ -884,8 +890,9 @@ String settingsPage(bool saved) {
   p += "</fieldset>";
 
   p += "<button type='submit'>SAVE</button></form>";
-  p += "<p class='hint'>Limits are clamped automatically (e.g. redline keeps "
-       "2000 rpm before the scale maximum).</p>";
+  p += "<p class='hint'>Limits are clamped automatically. The red zone must start "
+       "below the scale maximum; a choice equal to the maximum is pulled back to "
+       "the nearest one that does.</p>";
   p += btnLink("MAIN", "/", "btn alt");
   p += btnLink("DRAG LOG", "/drag", "btn alt");
   p += btnLink("ELM LOG", "/log", "btn alt");
@@ -927,7 +934,7 @@ void handle_settings_post() {
   };
 
   parseInt("rpm_max", next.rpmMax);
-  parseInt("rpm_redline", next.rpmRedline);
+  parseInt("rpm_red", next.rpmRed);
   parseInt("cool_lo", next.coolantLow);
   parseInt("cool_hi", next.coolantHigh);
   parseFloat("volt_lo", next.voltLow);
