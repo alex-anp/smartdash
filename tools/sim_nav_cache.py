@@ -73,8 +73,9 @@ def main():
         return out
 
     def note(fields):
-        # Повтор с ростом паузы: ancs_loop() потребляет буфер в своём такте и
-        # может быть занят, тогда команда отвечает "previous note not consumed".
+        # Повтор с ростом паузы: ancs_loop() забирает запрос в своём такте и
+        # может быть занят, тогда ancs_inject_note() отвечает отказом и команда
+        # печатает "previous note not consumed".
         # Повторять нужно именно ту же команду: она не была принята, поэтому
         # новый UID не выдавался и дубля в кольце не будет.
         for attempt in range(8):
@@ -94,7 +95,8 @@ def main():
         time.sleep(PAUSE)
 
     def uids():
-        # UID выдаёт simNoteSeq, и он НЕ сбрасывается между `nav on`/`nav off`:
+        # UID выдаёт injectSeq (ancs_inject_note()), и он НЕ сбрасывается
+        # между `nav on`/`nav off`:
         # после прошлого прогона первое уведомление получит вовсе не uid=1.
         # Поэтому адресуем по фактическому UID, прочитанному из дампа.
         dump = command("nav dump")

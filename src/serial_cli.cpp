@@ -11,9 +11,11 @@
  * trip, ui) — все ради этого файла, и любая правка UI тянула пересборку
  * хранилища. Теперь хранилищу нужны только config.h и perf.h.
  *
- * Глаголы `nav ...` намеренно разбираются в ancs_handle_line(), а не здесь:
- * этот поток читается одним обработчиком, иначе строки перехватывались бы
- * пополам между двумя читателями Serial.
+ * Глаголы `nav ...` разбирает src/ancs_cli.cpp (ancs_cli_handle_line()), а не
+ * этот файл и не lib/ancs: `nav` — часть консоли прибора, а библиотека должна
+ * знать только про BLE и кольцо уведомлений. Готовые ветки диспетчеризуются
+ * здесь, потому что поток Serial читается одним обработчиком — иначе строки
+ * перехватывались бы пополам между двумя читателями Serial.
  */
 #include "serial_cli.h"
 
@@ -25,7 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "ancs.h"
+#include "ancs_cli.h"
 #include "elm327.h"
 #include "fuel_model.h"
 #include "screenshot.h"
@@ -131,7 +133,7 @@ void serial_cli_loop() {
       // здесь, а не отдельным читателем Serial (иначе строки перехватывались
       // бы пополам между двумя обработчиками). ANCS-команды 'nav ...' — там же.
       if (sim_handle_line(line)) continue;
-      if (ancs_handle_line(line)) continue;
+      if (ancs_cli_handle_line(line)) continue;
       if (screenshot_handle_line(line)) continue;
 
       char verb[16] = {0};

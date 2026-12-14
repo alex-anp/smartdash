@@ -97,10 +97,11 @@ def main():
             print(out)
 
     def note(app, title, msg, uid=None, ev=None):
-        # Ретрай с ростом паузы: ancs_loop() потребляет буфер в своём такте, но
+        # Ретрай с ростом паузы: ancs_loop() забирает запрос в своём такте, но
         # может быть занят (GATT-discovery живого телефона, выгрузка журнала) —
-        # тогда команда отвечает "previous note not consumed yet". Без ретрая
-        # живой прогон 2026-12-02 терял 5 заметок из 7.
+        # тогда ancs_inject_note() отвечает отказом и команда печатает
+        # "previous note not consumed yet". Без ретрая часть заметок теряется
+        # (разбор потерь — docs/NAV_DEV.md).
         extra = ""
         if uid is not None:
             extra += f" uid={uid}"
@@ -127,7 +128,7 @@ def main():
 
     try:
         print(f"SIM nav on {port}")
-        # Режим должен быть включён: publish() симуляции живёт в ancs_loop().
+        # Режим должен быть включён: подача уведомления живёт в ancs_loop().
         command("nav on")
         command("nav info")
 
@@ -143,10 +144,10 @@ def main():
         note(app, title, "", uid=GUIDE_UID, ev=2)
         print("guide: removed (navigation stopped)")
 
-        # 2. Свободный текст. Экран его больше не показывает (решение
-        # 2026-12-13): в дороге нужен только манёвр, а чужие сообщения из
-        # шторки проскакивали на Nav вместо навигации. Шлём их, чтобы проверить
-        # именно это — кадр не должен меняться.
+        # 2. Свободный текст. Экран его не показывает: в дороге нужен только
+        # манёвр, а чужие сообщения из шторки проскакивали на Nav вместо
+        # навигации. Шлём их, чтобы проверить именно это — кадр не должен
+        # меняться.
         print("--- free text (ignored by the Nav screen)")
         for app, title, msg in NOTES:
             note(app, title, msg)

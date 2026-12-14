@@ -27,9 +27,10 @@
  *    на месте, Removed гасит её, новый линк очищает кольцо. Кольцо живёт в
  *    PSRAM; без неё режим не включается, и приложение работает как обычно.
  *
- * Управление — командами приложения (разбирает ancs_handle_line()):
- * on|off, adv, scan, phone, connect <MAC>, info, dump, dismiss, auto <0|1>,
- * note ... для симуляции без телефона.
+ * Управление — публичным API (ancs_set_enabled(), ancs_start_advertise(),
+ * ancs_connect(), ancs_request_info(), ...): разбор команд консоли и формат
+ * прикладных протоколов — на стороне приложения. Диагностика библиотеки
+ * печатается в host->console(), журнал идёт через host->log().
  */
 
 #include "ancs.h"
@@ -149,19 +150,17 @@ constexpr uint16_t ANCS_CONN_SUPERVISION_MIN = 400;
 constexpr uint32_t ANCS_PARAM_FIX_MS = 30000;
 // Сколько ждём после входящего линка, прежде чем просить 600. Звонок с просьбой
 // в первые полсекунды жизни линка — это смена параметров связи на ещё не
-// доказавшем жизнеспособность соединении: именно эта процедура один раз уронила
+// доказавшем жизнеспособность соединении: именно эта процедура способна уронить
 // контроллер (`INT_WDT`, `ll_connection_update_ind_handler_hack`), а на коротких
-// входящих линках она попадает в то же окно, где они и умирают (наблюдение
-// 2026-12-13: b452, шесть входящих линков по 1-2 с). Поэтому сначала даём
-// линку подняться и подписаться, а сверку делает reassertConnParams().
+// входящих линках она попадает в то же окно, где они и умирают. Поэтому сначала
+// даём линку подняться и подписаться, а сверку делает reassertConnParams().
 constexpr uint32_t ANCS_PARAM_LINK_GRACE_MS = 5000;
 // Повторное подключение после обрыва. Телефон подключается к прибору и сам, но
 // iOS делает это неохотно: после серии неудачных попыток перестаёт, и прибор
-// остаётся в рекламе навсегда (b452: шесть попыток телефона по 1-2 с, потом
-// 66 с тишины, пока не тапнули SmartDash в настройках Bluetooth). При этом
-// линк, который прибор поднимает САМ, живёт на порядок дольше: медиана 112 с
-// против 3.6 с у входящих (49 обрывов, 2026-12-13). Поэтому после обрыва зовём
-// connectTo() к сохранённому адресу сами, а реклама остаётся вторым путём.
+// остаётся в рекламе навсегда, пока не тапнуть SmartDash в настройках Bluetooth.
+// При этом линк, который прибор поднимает САМ, живёт на порядок дольше
+// входящего. Поэтому после обрыва зовём connectTo() к сохранённому адресу сами,
+// а реклама остаётся вторым путём.
 constexpr uint32_t ANCS_RECONNECT_DELAY_MS = 700;   // пауза перед первой попыткой
 constexpr uint32_t ANCS_RECONNECT_GAP_MS = 4000;    // пауза между попытками
 constexpr uint32_t ANCS_RECONNECT_CYCLE_MS = 30000; // пауза после серии неудач
@@ -213,6 +212,11 @@ bool capacityLocked = false;
 constexpr size_t ANCS_NS_RING = 128;  // событий Notification Source
 constexpr size_t ANCS_DS_RING = 16;   // чанков Data Source
 constexpr size_t ANCS_DS_MAX = 256;   // один notify при MTU 247 + служебные 8 байт
+// Максимальная длина префикса фильтра кольца в байтах, без завершающего нуля
+// (ancs_set_note_filter()). С запасом к любому префиксу формата приложения:
+// фильтр сравнивается побайтно, и длиннее строку держать незачем.
+constexpr size_t ANCS_NOTE_FILTER_MAX = 16;
+
 constexpr uint16_t ANCS_ATTR_LEN = 255;  // сколько просим у title/subtitle/message
 // Хвост короче одного UTF-8 символа не придёт никогда: iPhone объявляет длину
 // ровно запрошенную (255), но отдаёт значение, обрезанное по границе символа.
@@ -246,9 +250,10 @@ struct AncsRequests {
 };
 AncsRequests req;
 
-// Симуляция уведомления: UI кладёт тексты, ancs_loop() публикует его тем же
-// путём, что и живое (applyNote()).
-volatile bool simNoteReq = false;
+// Уведомление, поданное приложением: оно кладёт тексты, ancs_loop() публикует
+// его тем же путём, что и живое (applyNote()). Про команды консоли библиотека
+// не знает: их разбирает приложение и зовёт ancs_inject_note().
+volatile bool injectReq = false;
 struct {
   uint32_t uid;     // 0 — новое уведомление, иначе событие по известному UID
   uint8_t event;    // 0 added (по умолчанию), 1 modified, 2 removed
@@ -256,7 +261,7 @@ struct {
   char title[128];
   char subtitle[128];
   char message[256];
-} simNote;
+} injectNote;
 
 // Цель подключения. Копируется под stateMutex.
 // Таблицы и записи ANCS заметно больше DashData, поэтому здесь тоже мьютекс:
@@ -324,17 +329,35 @@ volatile uint32_t notesVersion = 0;  // для перерисовки UI без 
 size_t* noteOrder = nullptr;
 uint32_t noteOrderVersion = 0xFFFFFFFF;
 
+// Фильтр кольца по началу тела уведомления (см. ancs_set_note_filter()).
+// Пустая строка — хранить всё, что прислала шторка. iOS отдаёт события по всей
+// шторке, серверного фильтра в ANCS нет, поэтому состав кольца задаёт приемник.
+char noteFilter[ANCS_NOTE_FILTER_MAX + 1] = "";
+
 volatile uint32_t nsTotal = 0;
 volatile uint32_t dsTotal = 0;
 uint32_t nsDropped = 0;
 uint32_t dsDropped = 0;
 uint32_t cmdSent = 0;
 uint32_t noteTotal = 0;
+// Сколько раз событие пришло по УЖЕ известному UID (обновление на месте) и
+// сколько раз при этом на экран ушло прежнее тело, потому что новый текст не
+// доехал. Без этих двух счётчиков «экран не обновляется» не отличить от
+// «обновлений не было вовсе»: iOS может обновлять запись как `Modified`
+// (EventID=1), так и повторным `Added` по тому же UID.
+//
+// Считаются события по кольцу целиком, а не только по записям, прошедшим
+// фильтр: обновление чужого уведомления тоже приходит и тоже требует запроса
+// атрибутов. Поэтому `upd` растёт и тогда, когда кольцо подсказки не меняется,
+// а `stale` при этом остаётся нулём — тело чужой записи просто отбрасывается
+// фильтром в applyNote().
+uint32_t noteUpdates = 0;
+uint32_t noteStaleBody = 0;
 // Сквозной номер события Notification Source: порядок в шторке телефона.
 // Отдельно от noteTotal (счётчик опубликованных), потому что слот может
 // обновиться повторным Added по тому же UID — порядок при этом не меняется.
 uint32_t noteSeq = 0;
-uint32_t simNoteSeq = 1;  // UID для симулированных уведомлений
+uint32_t injectSeq = 1;  // UID для уведомлений, поданных приложением
 uint8_t cmdLogged = 0;
 // Таймстемпы пауз между повторными попытками. Все принадлежат ancs_loop() и
 // сбрасываются в 0, когда действие нужно выполнить немедленно; сгруппированы,
@@ -455,9 +478,21 @@ struct Pending {
   // с потерянным продолжением висел бы вечно и держал место в пуле.
   uint8_t attrWaits = 0;
   bool requested = false;
+  // По этому UID пришло обновление (Added/Modified) уже после того, как запрос
+  // в Control Point ушёл. Ответ на этот запрос — тело ДО обновления. Он всё
+  // равно публикуется (это та же запись в кольце, экран не мигает), но слот
+  // после публикации не освобождается, а сразу перечитывает тело
+  // (finishPending()). Пропустить публикацию ради «только свежего» нельзя:
+  // отправитель вправе обновлять чаще, чем проходит один запрос, и тогда
+  // прибор не опубликовал бы ничего.
+  bool refresh = false;
   // Хотя бы одна запись в Control Point прошла. Если нет — таймаут вызван
   // окном спаривания, а не порядком байт UID: переворачивать его нельзя.
   bool wroteOk = false;
+  // Запись подана приложением (ancs_inject_note()), а не получена от iPhone.
+  // Фильтр кольца её не трогает: диагностика должна уметь положить в кольцо
+  // любое тело, иначе проверка экрана зависела бы от настроенного префикса.
+  bool injected = false;
   uint32_t requestedAt = 0;
   uint8_t attempts = 0;
   size_t appLen = 0;
@@ -551,6 +586,9 @@ void putUid(uint8_t* dst, const Pending& p) {
 // Освобождение транспортного слота (определение ниже): обнуляет его целиком, а
 // не только `used`, иначе в слоте остаётся готовый ответ прошлого уведомления.
 void releasePending(Pending& p);
+// Публикация записи в кольцо (определение ниже).
+void applyNote(const Pending& p);
+void finishPending(Pending& p);
 
 Pending* allocPending() {
   for (size_t i = 0; i < ANCS_MAX_PENDING; i++) {
@@ -583,6 +621,60 @@ void releasePending(Pending& p) {
   resetPending(p);
 }
 
+// Начать сбор атрибутов заново, сохранив личность слота (UID, seq, atMs).
+//
+// Зачем это нужно. iOS обновляет уведомление на месте двумя способами: `Added`
+// по тому же UID или `Modified`. В обоих случаях новое тело приходит только по
+// запросу в Control Point — само событие Notification Source текста не несёт.
+// Поэтому слот, уже получивший `requested=true`, обязан отреагировать на
+// обновление новым запросом: иначе `checkPendingTimeouts()` опубликует запись с
+// прежним телом (got уже GOT_ALL), и экран покажет устаревшую подсказку.
+//
+// Сбрасываются именно собранные значения и состояние запроса, а `used`,
+// `uidRaw`, `uidKey`, `seq`, `atMs` остаются: запись в кольце обновится на
+// месте (applyNote() ищет слот по UID), порядок шторки не поедет, а `seq`
+// по-прежнему не даст экрану принять старую запись за свежую.
+void restartAttrs(Pending& p) {
+  if (dsContSlot == &p) dsContSlot = nullptr;
+  p.got = 0;
+  p.lastAttr = ATTR_NONE;
+  p.attrLeft = 0;
+  p.attrWaits = 0;
+  p.requested = false;
+  p.refresh = false;
+  p.wroteOk = false;
+  p.requestedAt = 0;
+  p.attempts = 0;
+  p.appLen = 0;
+  p.titleLen = 0;
+  p.subLen = 0;
+  p.msgLen = 0;
+  p.app[0] = '\0';
+  p.title[0] = '\0';
+  p.subtitle[0] = '\0';
+  p.message[0] = '\0';
+}
+
+// Слот собран: опубликовать запись в кольцо и освободить транспортный слот.
+//
+// Если за время сборки по тому же UID успело прийти обновление, собранное тело
+// может быть уже старым. Такое тело всё равно публикуется: в кольце лежит та же
+// запись, и повторный текст ничего не меняет на экране. Затем слот не
+// освобождается, а начинает новый круг — иначе при частых обновлениях прибор
+// мог бы вообще никогда не опубликовать запись. Пропускать публикацию ради
+// «только свежего тела» нельзя: отправитель вправе обновлять уведомление чаще,
+// чем успевает пройти один запрос атрибутов.
+void finishPending(Pending& p) {
+  const bool refresh = p.refresh;
+  applyNote(p);
+  if (refresh) {
+    alog("ANCS refresh uid=%lu (update during attrs)", (unsigned long)p.uidKey);
+    restartAttrs(p);  // снимает refresh; слот досылает requestMissingAttrs()
+    return;
+  }
+  releasePending(p);
+}
+
 // Слот по байтам UID из Data Source. *order: 0 — как прислали, 1 — реверсом.
 Pending* findPending(const uint8_t* uid4, int* order) {
   for (size_t i = 0; i < ANCS_MAX_PENDING; i++) {
@@ -604,7 +696,7 @@ Pending* findPending(const uint8_t* uid4, int* order) {
 // Диагностика собранного уведомления — без самих текстов. Текст уведомления
 // (в том числе личные сообщения) на карту не пишется вообще: журнал нужен,
 // чтобы отличить «атрибуты не дошли» от «дошли, но пакет битый», а для этого
-// достаточно длин. Полные строки видны только в `nav dump` по USB.
+// достаточно длин. Полные строки видны только в дампе host->console().
 void logNote(const Pending& p) {
   alog("ANCS NOTE uid=%lu ev=%u cat=%u cnt=%u flags=%02X got=%02X complete=%d "
        "len=%u/%u/%u/%u",
@@ -633,7 +725,7 @@ AncsNote* findNoteLocked(uint32_t uid) {
 //    изменение раньше, чем pre-existing Added;
 //  - Removed гасит запись по UID и не пишет дубль в кольцо.
 // Тексты уведомлений на карту не пишутся: в журнал уходят только счётчики и
-// длины, полный набор виден по `nav dump`.
+// длины, полный набор виден в дампе host->console().
 void applyNote(const Pending& p) {
   AncsNote n = {};
   n.uid = p.uidKey;
@@ -652,6 +744,31 @@ void applyNote(const Pending& p) {
 
   lockState();
   AncsNote* slot = findNoteLocked(p.uidKey);
+  // Фильтр по началу тела: в кольце остаются только те уведомления, которые
+  // нужны приемнику, и чужие записи шторки не вытесняют её из маленького кольца.
+  //
+  // Фильтр отсекает только НОВЫЕ записи. Уже принятую он не трогает даже при
+  // несовпадении: иначе обновление, сменившее тело, оставило бы в кольце прежний
+  // текст, и подсказка залипла бы (экран ищет запись по префиксу и нашёл бы
+  // устаревшую). Такая запись просто обновится и перестанет находиться.
+  //
+  // Пустое тело — это ещё не ответ: в него мог не доехать message (таймаут
+  // Control Point), и по нему нельзя судить, чужое уведомление или своё.
+  // Такую запись кладём в кольцо как раньше: обновление по тому же UID найдёт
+  // её на месте и пройдёт мимо фильтра, а Removed по UID погасит. Если отбросить
+  // её здесь, Removed попадёт в «неизвестный UID» и старая подсказка останется
+  // на экране.
+  //
+  // Removed сюда не попадает намеренно: событие удаления тела не несёт, а
+  // запись по UID гасить всё равно нужно — иначе подсказка залипла бы на
+  // экране до конца поездки (навигатор закрывает уведомление при остановке).
+  const bool bodyKnown = n.message[0] || n.complete;
+  if (!slot && bodyKnown && noteFilter[0] && !p.injected &&
+      p.event != EVENT_REMOVED &&
+      strncmp(n.message, noteFilter, strlen(noteFilter)) != 0) {
+    unlockState();
+    return;
+  }
   if (slot) {
     // Свежие атрибуты могли не дойти (таймаут Control Point) — не затираем
     // уже собранный текст пустыми строками. Для Removed это тоже верно: у
@@ -661,7 +778,16 @@ void applyNote(const Pending& p) {
     if (keep) {
       if (!n.app[0]) copyText(n.app, sizeof(n.app), slot->app);
       if (!n.title[0]) copyText(n.title, sizeof(n.title), slot->title);
-      if (!n.message[0]) copyText(n.message, sizeof(n.message), slot->message);
+      if (!n.message[0]) {
+        // Тело не пришло: на экран уйдёт ПРЕЖНИЙ текст. Именно эта строка и
+        // отличает «обновление доехало» от «прибор молча оставил старое»: без
+        // неё оба случая выглядят одинаково. Removed сюда не попадает — у него
+        // нет своих атрибутов, и текст берётся штатно.
+        alog("ANCS keep uid=%lu body (no new message, complete=%d)",
+                    (unsigned long)n.uid, (int)slot->complete);
+        noteStaleBody++;
+        copyText(n.message, sizeof(n.message), slot->message);
+      }
       if (n.count == 0) n.count = slot->count;
     }
     const bool wasActive = slot->active;
@@ -669,6 +795,11 @@ void applyNote(const Pending& p) {
     // Порядок тоже не должен меняться: повторный Added по тому же UID — это
     // обновление текста на месте, а не новое уведомление в шторке.
     n.seq = slot->seq;
+    // Прежний `complete` переносится намеренно, и это безопасно только потому,
+    // что тело обновления перечитывается заново (`restartAttrs()`) с чистых
+    // буферов: частичный ответ здесь означает «часть полей не дошла», и
+    // недостающие берутся из прежней записи выше. Без перечитывания этот OR
+    // скрывал бы, что текст остался старым.
     n.complete = slot->complete || n.complete;
     *slot = n;
     if (wasActive && !n.active) {
@@ -700,8 +831,17 @@ void applyNote(const Pending& p) {
     }
     noteActive++;
   }
-  // Removed по UID, которого мы не знаем, сюда не попадает в кольцо: на экране
-  // его и не было, остаётся только строка NAVS в журнале (записана выше).
+  // Removed по UID, которого мы не знаем, в кольцо не попадает: на экране его
+  // и не было. В журнале при этом остаются обе строки — `NAVS raw` из drainNs()
+  // и `ANCS NOTE` из logNote() выше: по ним видно, что событие дошло и было
+  // отброшено, а не потерялось.
+  // Версию тогда не трогаем: с фильтром таких событий большинство (чужие
+  // уведомления шторки), и каждый рост версии заставлял бы экран заново
+  // пересобирать подсказку и перерисовываться без единого изменения.
+  if (!slot && !n.active) {
+    unlockState();
+    return;
+  }
   noteTotal++;
   notesVersion++;
   unlockState();
@@ -1071,8 +1211,10 @@ bool writeCp(const uint8_t* bytes, size_t len, const char* what, uint8_t tag) {
 // «com.LazadaSEA.Lazadacom.LazadaSEA.Lazada».
 void requestAttrs(Pending& p) {
   // Новый цикл запросов: факт успешной записи нужен для решения о перевороте
-  // UID, накопленное значение предыдущего цикла не подходит.
+  // UID, накопленное значение предыдущего цикла не подходит. Заодно снимается
+  // `refresh`: запрос ниже и есть перечитывание тела после обновления.
   p.wroteOk = false;
+  p.refresh = false;
   // Продолжение, пришедшее от предыдущего цикла, не должно попасть в новый:
   // буферы ниже обнуляются, значит и «последний атрибут» теряет смысл.
   p.lastAttr = ATTR_NONE;
@@ -1144,6 +1286,7 @@ void resetCaptures() {
   // накопленное с загрузки.
   nsTotal = dsTotal = 0;
   nsDropped = dsDropped = cmdSent = noteTotal = 0;
+  noteUpdates = noteStaleBody = 0;
 }
 
 // Входящее подключение iPhone к нашей рекламе — штатный путь ANCS: прибор
@@ -1156,10 +1299,10 @@ int gapEvent(ble_gap_event* event, void*) {
     case BLE_GAP_EVENT_CONNECT: {
       // `connecting` здесь не повод отбрасывать событие: пока мы звоним
       // сохранённому телефону, он может подключиться к нашей рекламе первым, и
-      // это заведомо лучший линк (медиана 112 с против 3.6 с у входящих). Раньше
-      // такое событие терялось, и прибор продолжал звонить в уже подключённый
-      // телефон до таймаута, а линк оставался неразобранным. Попытку отменяет
-      // handlePeerUp(), увидев этот флаг.
+      // это заведомо лучший линк, чем входящий. Если событие потерять, прибор
+      // продолжит звонить в уже подключённый телефон до таймаута, а линк
+      // останется неразобранным. Попытку отменяет handlePeerUp(), увидев этот
+      // флаг.
       //
       // Роль обязательна: событие приходит и на наше собственное исходящее
       // соединение (role=master), а его разбирает NimBLEClient. Без проверки
@@ -1234,14 +1377,14 @@ int gapEvent(ble_gap_event* event, void*) {
         linkLost = true;
       }
       else if (connecting && cliFromServer && h == peerConn) {
-        // Входящий линк умер, не дожив до подписки. Раньше это событие не
-        // разбирал никто: `connected` ещё false, значит первая ветка мимо, а
-        // вторая (`!connecting`) тоже мимо. `pumpGatt()` в это время не
-        // работает (он требует `connected`), поэтому дедлайн discovery не
-        // срабатывал, а таймаут connect() просто возвращал рекламу без
-        // автодозвона — прибор висел в рекламе до ручного тапа в настройках
-        // телефона. Разбираем как обычный обрыв: handleLinkLost() сбросит
-        // состояние и запланирует переподключение.
+        // Входящий линк умер, не дожив до подписки. Эту ветку нельзя пропускать:
+        // `connected` ещё false, значит первая ветка мимо, а вторая
+        // (`!connecting`) тоже мимо. `pumpGatt()` в это время не работает (он
+        // требует `connected`), поэтому дедлайн discovery не срабатывает, а
+        // таймаут connect() просто возвращает рекламу без автодозвона — прибор
+        // висит в рекламе до ручного тапа в настройках телефона. Разбираем как
+        // обычный обрыв: handleLinkLost() сбросит состояние и запланирует
+        // переподключение.
         linkLostReason = event->disconnect.reason;
         linkLost = true;
       }
@@ -1653,8 +1796,8 @@ void pumpGatt() {
   // Базовый счётчик событий снимается ДО записи CCCD: iOS начинает отдавать
   // всплеск ещё во время синхронной записи, в задаче хоста. Если запомнить
   // `nsTotal` после subscribeAll(), эти события попадут в базовую величину, и
-  // checkReplay() решит, что всплеска не было (проверено на железе: лишняя
-  // переподписка с блокировкой задачи на 13 с).
+  // checkReplay() решит, что всплеска не было, а лишняя переподписка заблокирует
+  // задачу на секунды.
   const uint32_t nsBefore = nsTotal;
   if (subscribeAll()) {
     gattSubscribed = true;
@@ -1666,7 +1809,7 @@ void pumpGatt() {
     // Отсчёт идёт от ЗАВЕРШЕНИЯ подписки, а не от входа в pumpGatt(): запись
     // CCCD синхронная и на живом линке занимает секунды, поэтому срок,
     // отсчитанный от `now`, истекал бы раньше, чем телефон пришлёт всплеск, и
-    // переподписка срабатывала бы на исправном линке (проверено на железе).
+    // переподписка срабатывала бы на исправном линке.
     replayTries = 0;
     nsAtSubscribe = nsBefore;
     timer.replay = millis() + ANCS_REPLAY_WAIT_MS;
@@ -2031,15 +2174,40 @@ void drainNs() {
       p->uidKey = uidOf(uid4);
       p->atMs = millis();
       p->seq = ++noteSeq;
+    } else {
+      // Обновление уведомления, тело которого уже собирается или уже собрано:
+      // iOS присылает Modified (а на практике — повторный Added) по тому же UID,
+      // и новый текст приходит ТОЛЬКО в ответ на новый запрос в Control Point.
+      // Само событие Notification Source тела не несёт.
+      //
+      // Здесь нельзя оставлять «атрибуты уже запрошены, второй раз не просим»:
+      // слот с `requested == true` держится не доли секунды, потому что при
+      // недоборе атрибутов таймаут продлевается трижды (`ANCS_ATTR_TIMEOUT_MS` =
+      // 1.5 с), то есть до ~4.5 с. Всё это время обновления по этому UID
+      // игнорировались бы, а затем `keep` в applyNote() подставил бы прежний
+      // текст — на экране осталась бы первая подсказка.
+      alog("NAVS update uid=%lu ev=%u requested=%d (re-read attrs)",
+                  (unsigned long)p->uidKey, (unsigned)eventId, (int)p->requested);
+      noteUpdates++;
+      if (!p->requested) {
+        // Запроса в пути нет: собранное относится к прежнему телу, начинаем с
+        // чистых буферов. `requestAttrs()` ниже отправит запрос сразу.
+        restartAttrs(*p);
+      } else {
+        // Запрос уже ушёл — его ответ несёт тело ДО обновления. Публиковать его
+        // как окончательное нельзя, поэтому слот помечается `refresh`:
+        // finishPending() опубликует запись (она уже есть в кольце, экран не
+        // мигает) и сразу перечитает тело. Флаг снимает requestAttrs().
+        p->refresh = true;
+      }
     }
     p->event = eventId;
     p->category = category;
     p->count = categoryCount;
     p->flags = eventFlags;
-    // Атрибуты запрашиваем один раз на слот: повторный Added по тому же UID
-    // (так iOS обновляет подсказку) не должен заново дёргать Control Point.
-    // Если лимит запросов на такт исчерпан, слот остаётся с requested=false —
-    // его досылает requestMissingAttrs(), поэтому continue здесь безопасен.
+    // Атрибуты запрашиваем сразу, одним пакетом на все четыре. Если лимит
+    // запросов на такт исчерпан, слот остаётся с requested=false — его досылает
+    // requestMissingAttrs(), поэтому continue здесь безопасен.
     if (!p->requested && requests < ANCS_NS_REQ_PER_DRAIN) {
       requestAttrs(*p);
       requests++;
@@ -2126,8 +2294,7 @@ void drainDs() {
       alog("NAVD cont uid=%lu n=%u left=%u", (unsigned long)cont->uidKey, (unsigned)used,
                   (unsigned)cont->attrLeft);
       if ((cont->got & GOT_ALL) == GOT_ALL) {
-        applyNote(*cont);
-        releasePending(*cont);
+        finishPending(*cont);
       }
       continue;
     }
@@ -2203,8 +2370,7 @@ void drainDs() {
       }
     }
     if ((p->got & GOT_ALL) == GOT_ALL) {
-      applyNote(*p);
-      releasePending(*p);
+      finishPending(*p);
     }
   }
 }
@@ -2232,8 +2398,7 @@ void checkPendingTimeouts() {
     if (!p.used || !p.requested) continue;
     if ((int32_t)(now - p.requestedAt) < (int32_t)ANCS_ATTR_TIMEOUT_MS) continue;
     if ((p.got & GOT_ALL) == GOT_ALL) {
-      applyNote(p);
-      releasePending(p);
+      finishPending(p);
       continue;
     }
     // Значение ещё дособирается по частям (attrLeft > 0): таймаут тут не
@@ -2249,6 +2414,24 @@ void checkPendingTimeouts() {
       alog("ANCS ATTR partial uid=%lu left=%u", (unsigned long)p.uidKey,
                   (unsigned)p.attrLeft);
       p.attrLeft = 0;
+    }
+    // Обновление пришло, пока запрос был в пути, а ответ так и не пришёл:
+    // собранное относится к прежнему телу. Круг начинается с чистых буферов —
+    // «дособрать недостающее» здесь склеило бы старое и новое поля.
+    //
+    // Публикуем ровно как finishPending(): в кольце лежит та же запись, экран не
+    // мигает, а прибор ни при каком темпе обновлений не остаётся без публикации.
+    // Остаточный риск: если iOS ответит на прежний запрос уже после таймаута,
+    // ответ ляжет в перезапущенный слот и опубликует прежнее тело ещё раз. Это не
+    // залипание — следующий Modified по тому же UID снова заведёт слот. Не
+    // отвечать на запрос вовсе хуже: обновление потерялось бы насовсем.
+    if (p.refresh) {
+      alog("ANCS ATTR refresh uid=%lu got=%02X attempts=%u", (unsigned long)p.uidKey,
+                  (unsigned)p.got, (unsigned)p.attempts);
+      applyNote(p);
+      restartAttrs(p);   // снимает refresh и обнуляет счётчик попыток
+      requestAttrs(p);   // тело перечитывается сразу, а не на следующем такте
+      continue;
     }
     // Переворот порядка байт UID — только если Control Point принял запись.
     // Если все записи упали (окно спаривания, `write fail`), таймаут говорит
@@ -2316,8 +2499,8 @@ void printInfo() {
 
 // Пересобрать индекс активных записей по порядку прихода событий.
 // Вызывается под stateMutex. Сортировка вставками: активных записей не больше
-// 99, а изменения приходят пачками, так что O(n²) на 99 элементах дешевле
-// отдельного qsort с компаратором.
+// noteCapacity (кольцо маленькое, задаётся приложением), а изменения приходят
+// пачками, так что O(n²) дешевле отдельного qsort с компаратором.
 void rebuildOrderLocked() {
   if (noteOrderVersion == notesVersion) return;
   noteOrderVersion = notesVersion;
@@ -2347,7 +2530,7 @@ void rebuildOrderLocked() {
 // может блокироваться на сотни миллисекунд, и держать stateMutex столько
 // нельзя — BLE-задача всё это время ждала бы публикации заметок.
 void printNotes() {
-  // Без PSRAM-кольца печатать нечего: nav не запускался, массив не выделен.
+  // Без PSRAM-кольца печатать нечего: режим не запускался, массив не выделен.
   if (!notes) {
     console("ANCS notes: buffer unavailable\r\n");
     return;
@@ -2358,15 +2541,15 @@ void printNotes() {
   total = noteCount;
   active = noteActive;
   unlockState();
-  // В кольце лежат все разобранные записи, а на экране — только активные:
-  // погашенные печатаются отдельной строкой-счётчиком, чтобы дамп объяснял
-  // разницу.
+  // В кольце лежат все разобранные записи, прошедшие фильтр приемника, а на
+  // экране — только активные: погашенные печатаются отдельной строкой-счётчиком,
+  // чтобы дамп объяснял разницу.
   console("ANCS notes: %u (%u active)\r\n", (unsigned)total, (unsigned)active);
   // Порядок печати — как на экране: по номеру прихода события, а не в порядке
   // готовности атрибутов, в котором записи лежат в кольце.
   //
   // Копия — одна запись за шаг и под мьютексом: AncsNote весит
-  // ~470 байт, и массив из 99 штук в стек ancsTask (6 КБ) не влез бы.
+  // ~470 байт, и копировать всё кольцо в стек ancsTask (6 КБ) нельзя.
   const size_t ordered = [&] {
     lockState();
     rebuildOrderLocked();
@@ -2414,8 +2597,8 @@ void ancs_loop_once() {
   // подтвердила паузу, NimBLE-вызовов отсюда нет.
   if (enableReq != enabled) {
     // Страховка: без PSRAM-колец конвейер уведомлений не запускается. Обычный
-    // путь сюда не доходит — ancs_set_enabled() уже отказывает, — но 'nav on'
-    // приходит и из USB Serial напрямую через этот же флаг.
+    // путь сюда не доходит — ancs_set_enabled() уже отказывает, — но запрос
+    // включения приходит и мимо него, этим же флагом.
     if (enableReq && !ancs_available()) enableReq = false;
     enabled = enableReq;
     radioWaitLogged = false;
@@ -2450,12 +2633,12 @@ void ancs_loop_once() {
       teardownLink(nullptr);
       // Режим выключен — дозваниваться некуда и незачем. Запрет снимаем: он
       // относится к ручному Disconnect, а не к выключению режима, и после
-      // повторного включения 'nav on' прибор должен снова уметь звонить.
+      // повторного включения режима прибор должен снова уметь звонить.
       reconnectWanted = false;
       reconnectBlocked = false;
       timer.reconnectTries = 0;
       shortLinks = 0;
-      // Найденные телефоны тоже сбрасываем: иначе `nav info` при выключенном
+      // Найденные телефоны тоже сбрасываем: иначе диагностика при выключенном
       // режиме показывает старый список, будто скан ещё жив.
       lockState();
       foundCount = 0;
@@ -2468,7 +2651,7 @@ void ancs_loop_once() {
 
   // Диагностика работает и при выключенном режиме: именно она показывает, что радио
   // держит ELM и почему ANCS бездействует. Печать идёт из BLE-задачи, поэтому на
-  // время вывода `nav dump` обмен с телефоном встаёт — цикл UI это не задевает.
+  // время вывода обмен с телефоном встаёт — цикл UI это не задевает.
   if (req.info) {
     req.info = false;
     printInfo();
@@ -2479,32 +2662,34 @@ void ancs_loop_once() {
     printNotes();
   }
 
-  // Симуляция уведомления без телефона. Идёт тем же конвейером, что и живой
-  // ANCS: applyNote() пишет журналы и кольцо записей, поэтому проверяется всё
-  // сразу. Работает при включённом режиме — как живой путь.
-  if (simNoteReq) {
-    simNoteReq = false;
-    // Без PSRAM-памяти симуляция не публикуется: applyNote() пишет в кольцо,
-    // которого нет. Флаг уже снят, чтобы команда не повторялась вечно.
+  // Уведомление, поданное приложением через ancs_inject_note(): без телефона
+  // проверяются экран и кольцо. Идёт тем же конвейером, что и живой ANCS:
+  // applyNote() пишет журнал и кольцо записей, поэтому проверяется всё сразу.
+  // Разбора команд консоли здесь нет — им занимается приложение.
+  if (injectReq) {
+    injectReq = false;
+    // Без PSRAM-памяти уведомление не публикуется: applyNote() пишет в кольцо,
+    // которого нет. Флаг уже снят, чтобы запрос не повторялся вечно.
     if (!ancs_available()) {
-      alog("ANCS sim skipped: no PSRAM storage");
+      alog("ANCS inject skipped: no PSRAM storage");
     } else {
       Pending p;
       resetPending(p);
       p.used = true;
       p.atMs = millis();
       lockState();
-      // simNote.uid != 0 — повторное событие по известному UID (так проверяются
-      // update и remove); иначе новый UID, как у живого Added.
-      p.uidKey = simNote.uid ? simNote.uid : simNoteSeq++;
+      // injectNote.uid != 0 — событие по известному UID (так проверяются update
+      // и remove); иначе новый UID, как у живого Added.
+      p.uidKey = injectNote.uid ? injectNote.uid : injectSeq++;
       p.seq = ++noteSeq;
-      p.event = simNote.event;
+      p.event = injectNote.event;
       p.category = 0; // Other
       p.got = GOT_ALL;
-      copyText(p.app, sizeof(p.app), simNote.app);
-      copyText(p.title, sizeof(p.title), simNote.title);
-      copyText(p.subtitle, sizeof(p.subtitle), simNote.subtitle);
-      copyText(p.message, sizeof(p.message), simNote.message);
+      p.injected = true;
+      copyText(p.app, sizeof(p.app), injectNote.app);
+      copyText(p.title, sizeof(p.title), injectNote.title);
+      copyText(p.subtitle, sizeof(p.subtitle), injectNote.subtitle);
+      copyText(p.message, sizeof(p.message), injectNote.message);
       unlockState();
       applyNote(p);
     }
@@ -2625,7 +2810,7 @@ void ancs_loop_once() {
     // Основной путь — реклама с ANCS-solicitation: по ней iPhone показывает
     // прибор в Settings → Bluetooth, и пользователь запускает подключение сам.
     // Скан рядом не запускаем: он отбирает у рекламы окна и мешает телефону
-    // заметить прибор. Диагностический список телефонов — только по 'nav scan'.
+    // заметить прибор. Диагностический список телефонов — только явным запросом.
     if (ensureServer()) {
       if (!advertising) startAdvertise();
     }
@@ -2666,10 +2851,11 @@ void ancs_loop_once() {
 
   if (millis() - timer.stat >= ANCS_STAT_MS) {
     timer.stat = millis();
-    alog("ANCSSTAT state=%d ns=%lu ds=%lu drop=%lu/%lu cmd=%lu notes=%lu uid=%s",
+    alog("ANCSSTAT state=%d ns=%lu ds=%lu drop=%lu/%lu cmd=%lu notes=%lu upd=%lu stale=%lu uid=%s",
                 (int)status, (unsigned long)nsTotal, (unsigned long)dsTotal,
                 (unsigned long)nsDropped, (unsigned long)dsDropped, (unsigned long)cmdSent,
-                (unsigned long)noteTotal, uidFlip ? "reversed" : "as-sent");
+                (unsigned long)noteTotal, (unsigned long)noteUpdates,
+                (unsigned long)noteStaleBody, uidFlip ? "reversed" : "as-sent");
     // Фактические параметры линка, а не запрошенные. Без этой строки нельзя
     // отличить «insecurity не дал обновить параметры» от «обновил, но телефон
     // вернул свои»: reason=520 означает истёкший supervision timeout, и важно
@@ -2702,6 +2888,15 @@ void ancs_set_capacity(size_t notes) {
   if (!capacityLocked) noteCapacity = notes;
 }
 
+void ancs_set_note_filter(const char* prefix) {
+  // Тоже только до инициализации: фильтр — часть политики хранения кольца, а
+  // менять её на ходу значило бы оставить в кольце записи, не проходящие новый
+  // префикс, и они вытесняли бы нужные до первого переподключения.
+  // Блокировка не нужна: BLE-задачи ещё нет, кольцо никто не читает.
+  if (capacityLocked) return;
+  copyText(noteFilter, sizeof(noteFilter), prefix ? prefix : "");
+}
+
 void ancs_init(AncsHost* h) {
   host = h;
   capacityLocked = true;
@@ -2713,7 +2908,7 @@ void ancs_init(AncsHost* h) {
 
   // Большие кольца — в PSRAM: кольцо уведомлений (~470 Б на запись) и слоты
   // сборки (16 × ~470 Б) вместе это десятки КБ, то есть заметная часть
-  // статической DRAM. Без PSRAM приложение остаётся работоспособным: режим nav
+  // статической DRAM. Без PSRAM приложение остаётся работоспособным: режим
   // просто не включится, ELM и UI не зависят от этих массивов.
   if (noteCapacity) {
     notes = static_cast<AncsNote*>(
@@ -2728,7 +2923,7 @@ void ancs_init(AncsHost* h) {
               (unsigned)(noteCapacity * sizeof(size_t)),
               (unsigned)(ANCS_MAX_PENDING * sizeof(Pending)));
   if (!notes || !noteOrder || !pend) {
-    // Свободим то, что успело выделиться: nav без массивов не работает, а
+    // Свободим то, что успело выделиться: режим без массивов не работает, а
     // половинчатое состояние хуже явного отказа.
     if (notes) { heap_caps_free(notes); notes = nullptr; }
     if (noteOrder) { heap_caps_free(noteOrder); noteOrder = nullptr; }
@@ -2838,27 +3033,26 @@ bool ancs_find_note(const char* bodyPrefix, AncsNote& out) {
   return found;
 }
 
-// Симуляция события без телефона: 'nav note [uid=<n> ev=<0|1|2>] app=...'.
-// Вызывается из задачи приложения, поэтому копирование в буфер симуляции идёт
-// под stateMutex: ancs_loop() читает его в BLE-задаче, и без блокировки тексты
-// могли бы зачитаться наполовину записанными. Очередь однолитровая: пока
-// ancs_loop() не разобрал предыдущее, новое отвергается. ev 1 — modified
-// (текст обновился на месте), ev 2 — removed (убрали из шторки); uid 0 с ev 0
-// — новое уведомление.
-bool ancs_sim_event(uint32_t uid, uint8_t ev, const char* app, const char* title,
-                    const char* msg) {
+// Подача уведомления без телефона: вызывается из задачи приложения, поэтому
+// копирование в буфер запроса идёт под stateMutex: ancs_loop() читает его в
+// BLE-задаче, и без блокировки тексты могли бы зачитаться наполовину
+// записанными. Очередь однолитровая: пока ancs_loop() не разобрал предыдущее,
+// новое отвергается. ev 1 — modified (текст обновился на месте), ev 2 —
+// removed (убрали из шторки); uid 0 с ev 0 — новое уведомление.
+bool ancs_inject_note(uint32_t uid, uint8_t ev, const char* app, const char* title,
+                      const char* msg) {
   lockState();
-  if (simNoteReq) {
+  if (injectReq) {
     unlockState();
     return false;  // предыдущее ещё не разобрано
   }
-  simNote.uid = uid;
-  simNote.event = ev;
-  copyText(simNote.app, sizeof(simNote.app), app ? app : "");
-  copyText(simNote.title, sizeof(simNote.title), title ? title : "");
-  copyText(simNote.message, sizeof(simNote.message), msg ? msg : "");
-  simNote.subtitle[0] = '\0';
-  simNoteReq = true;
+  injectNote.uid = uid;
+  injectNote.event = ev;
+  copyText(injectNote.app, sizeof(injectNote.app), app ? app : "");
+  copyText(injectNote.title, sizeof(injectNote.title), title ? title : "");
+  copyText(injectNote.message, sizeof(injectNote.message), msg ? msg : "");
+  injectNote.subtitle[0] = '\0';
+  injectReq = true;
   unlockState();
   return true;
 }
@@ -2879,161 +3073,9 @@ size_t ancs_note_count() {
 
 uint32_t ancs_notes_version() {
   // Без мьютекса: notesVersion — volatile uint32_t, пишется только под ним, а
-  // читается из чужой задачи на каждом такте UI (nav_track). Брать мьютекс
+  // читается из чужой задачи на каждом такте UI (разбор подсказки). Брать мьютекс
   // BLE-ядра ради одного 32-битного чтения значило бы ставить UI в очередь к
   // ancsTask по тысяче раз в секунду. Оторванное значение здесь безопасно:
   // хуже, чем «перерисую на такт позже», не бывает.
   return notesVersion;
-}
-
-// 'nav <команда>' — CLI приложения. Разбирается в задаче приложения, поэтому
-// здесь только флаги и копирование адреса.
-bool ancs_handle_line(const char* line) {
-  if (!line) return false;
-  while (*line == ' ') line++;
-  if (strncmp(line, "nav", 3) != 0) return false;
-  const char* arg = line + 3;
-  while (*arg == ' ' || *arg == '\t') arg++;
-
-  if (*arg == '\0' || strcmp(arg, "help") == 0) {
-    console("nav on|off | adv | scan | phone | connect <MAC> [r] | info | dump | dismiss | "
-            "note [uid=<n> ev=<0|1|2>] app=<s> title=<s> msg=<s> | auto <0|1>\r\n");
-    return true;
-  }
-  if (strcmp(arg, "on") == 0) {
-    ancs_set_enabled(true);
-    console("%s\r\n", "ANCS: mode on (waiting for radio)");
-    return true;
-  }
-  if (strcmp(arg, "off") == 0) {
-    ancs_set_enabled(false);
-    console("%s\r\n", "ANCS: mode off, radio back to ELM");
-    return true;
-  }
-  if (strcmp(arg, "adv") == 0) {
-    ancs_start_advertise();
-    console("%s\r\n", "ANCS: advertising requested");
-    return true;
-  }
-  if (strcmp(arg, "scan") == 0) {
-    ancs_start_scan();
-    console("%s\r\n", "ANCS: scan requested");
-    return true;
-  }
-  if (strcmp(arg, "phone") == 0) {
-    ancs_connect_saved();
-    console("%s\r\n", "ANCS: connect to saved phone requested");
-    return true;
-  }
-  if (strcmp(arg, "info") == 0) {
-    ancs_request_info();
-    return true;
-  }
-  if (strcmp(arg, "dump") == 0) {
-    ancs_request_dump();
-    return true;
-  }
-  if (strcmp(arg, "dismiss") == 0) {
-    ancs_dismiss();
-    return true;
-  }
-  if (strncmp(arg, "auto", 4) == 0) {
-    const char* v = arg + 4;
-    while (*v == ' ' || *v == '\t') v++;
-    ancs_set_auto_connect(*v != '0');
-    console("ANCS: auto connect %d\r\n", ancs_auto_connect() ? 1 : 0);
-    return true;
-  }
-  if (strncmp(arg, "connect", 7) == 0) {
-    const char* mac = arg + 7;
-    while (*mac == ' ' || *mac == '\t') mac++;
-    char clean[24];
-    size_t j = 0;
-    for (size_t i = 0; mac[i] && j + 1 < sizeof(clean); i++) {
-      if (mac[i] == ' ' || mac[i] == '\t') break;
-      clean[j++] = (char)toupper((unsigned char)mac[i]);
-    }
-    clean[j] = '\0';
-    const bool rnd = j > 0 && (clean[j - 1] == 'R');
-    if (rnd) clean[j - 1] = '\0';
-    if (strlen(clean) < 12) {
-      console("%s\r\n", "usage: nav connect AA:BB:CC:DD:EE:FF [r]   (r = random address)");
-      return true;
-    }
-    ancs_connect(String(clean));
-    console("ANCS: connect %s type=%s\r\n", clean, rnd ? "random" : "public");
-    return true;
-  }
-  // Симуляция уведомления без телефона: проверка экрана Nav.
-  // Формат: nav note [uid=<n> ev=<0|1|2>] app=<str> title=<str> msg=<str>.
-  // Без uid — новое уведомление (Added, свой UID); с uid — событие по
-  // известному: ev=1 обновляет текст на месте, ev=2 убирает из шторки.
-  // Проверяет, что экран ведёт себя как кэш активных уведомлений, а не журнал.
-  if (strncmp(arg, "note", 4) == 0 && (arg[4] == '\0' || arg[4] == ' ' || arg[4] == '\t')) {
-    const char* p = arg + 4;
-    char app[64] = "";
-    char title[128] = "";
-    char msg[256] = "";
-    uint32_t uid = 0;
-    uint8_t ev = 0;
-    bool ok = true;
-    while (*p) {
-      while (*p == ' ' || *p == '\t') p++;
-      if (!*p) break;
-      const char* eq = strchr(p, '=');
-      if (!eq) { ok = false; break; }
-      const size_t klen = (size_t)(eq - p);
-      const char* key = p;
-      const char* v = eq + 1;
-      char val[256];
-      if (*v == '"') {
-        const char* end = strchr(v + 1, '"');
-        if (!end) { ok = false; break; }
-        const size_t vlen = (size_t)(end - v - 1);
-        if (vlen >= sizeof(val)) { ok = false; break; }
-        memcpy(val, v + 1, vlen);
-        val[vlen] = '\0';
-        p = end + 1;
-      } else {
-        const char* end = v;
-        while (*end && *end != ' ' && *end != '\t') end++;
-        const size_t vlen = (size_t)(end - v);
-        if (vlen >= sizeof(val)) { ok = false; break; }
-        memcpy(val, v, vlen);
-        val[vlen] = '\0';
-        p = end;
-      }
-      if (klen == 3 && strncmp(key, "app", 3) == 0) {
-        copyText(app, sizeof(app), val);
-      } else if (klen == 5 && strncmp(key, "title", 5) == 0) {
-        copyText(title, sizeof(title), val);
-      } else if (klen == 3 && strncmp(key, "msg", 3) == 0) {
-        copyText(msg, sizeof(msg), val);
-      } else if (klen == 3 && strncmp(key, "uid", 3) == 0) {
-        uid = (uint32_t)strtoul(val, nullptr, 10);
-      } else if (klen == 2 && strncmp(key, "ev", 2) == 0) {
-        ev = (uint8_t)strtoul(val, nullptr, 10);
-      } else {
-        ok = false;
-        break;
-      }
-    }
-    // Текст нужен только для Added/Modified: без него в шторку нечего класть.
-    // `Removed` (ev=2) адресуется одним UID — именно так навигатор (и скрипты)
-    // гасит уведомление, и требовать app/title/msg здесь значило бы отвечать
-    // «usage» на самую короткую и самую частую форму команды.
-    if (ok && ev == 2 && uid == 0) ok = false;
-    if (!ok || (ev != 2 && !app[0] && !title[0] && !msg[0])) {
-      console("%s\r\n", "usage: nav note [uid=<n> ev=<0|1|2>] app=<str> title=<str> msg=<str>");
-      return true;
-    }
-    if (!ancs_sim_event(uid, ev, app, title, msg)) {
-      console("%s\r\n", "ANCS: previous note not consumed yet");
-    } else {
-      console("%s\r\n", "ANCS: note queued");
-    }
-    return true;
-  }
-  console("%s\r\n", "Unknown nav command. Type 'nav help'.");
-  return true;
 }

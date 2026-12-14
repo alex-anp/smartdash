@@ -16,7 +16,7 @@
 //    UI-задачи через публичный API;
 //  - log() — только из ancsTask;
 //  - save*/last*Phone* — из ancsTask;
-//  - console() — из ancsTask (по команде 'nav info'/'nav dump').
+//  - console() — из ancsTask (по ancs_request_info()/ancs_request_dump()).
 // Реализация обязана быть потокобезопасной там, где это нужно её хранилищу.
 class AncsHost {
  public:
