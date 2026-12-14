@@ -274,9 +274,9 @@ if (!hasPrev || prev.coolant != cur.coolant || prev.voltTenths != cur.voltTenths
 |---|---|
 | `include/ui_compositor.h` | контракт: `compositor_init`, `begin_frame`, `dirty`, `end_frame`, `carousel_blit`, `swap_canvases` |
 | `src/ui_compositor.cpp` | два спрайта в PSRAM, список областей, полный/частичный вывод, карусель |
-| `src/ui.cpp` | обёртки `flush()`/`addDirtyRect()`/`flushDirty()` под прежние имена + оркестратор |
+| `src/ui_common.cpp` | обёртки `flush()`/`addDirtyRect()`/`flushDirty()` и `g()` под прежние имена, рядом с примитивами отрисовки |
 
-Прямых обращений к спрайтам в `ui.cpp` больше нет: `g()` — это
+Прямых обращений к спрайтам в экранах больше нет: `g()` — это
 `ui::target()`, `ui_framebuffer()` берёт буфер через `ui::front_canvas()`.
 
 Контракт (фактический, `include/ui_compositor.h`):
@@ -316,9 +316,9 @@ void swap_canvases();         // после анимации перехода
   `Screen::allowsPartial()`; сейчас единственный, кто возвращает false, — Dash
   во время стартовой анимации.
 - **Вывод — вне экрана.** Решает композитор: экран только красит и помечает
-  `ui::dirty(...)`, а `flush()`/`flushDirty()` в `ui.cpp` остались тонкими
-  обёртками (`request_full_frame()`/`set_partial_allowed()` + `end_frame()`),
-  чтобы сами draw_* не пришлось переписывать в один заход.
+  `ui::dirty(...)`, а `flush()`/`flushDirty()` в `ui_common.cpp` остались
+  тонкими обёртками (`request_full_frame()`/`set_partial_allowed()` +
+  `end_frame()`), чтобы сами draw_* не пришлось переписывать в один заход.
 - **`g()`** — это `ui::target()`: спрайт текущего кадра, а вне кадра — передний.
 
 Не делалось (вынесено в «Открытые вопросы»): differ-состояние на каждый спрайт
@@ -444,21 +444,50 @@ class TripScreen final : public ui::Screen {
 | **Nav** | только `NV|`-подсказка: `nav_view()` собирает `NavGuidance` (`nav_get()`, версия `nav_version()`) либо пустое состояние; differ сравнивает поля, `frame()` — полный кадр, сброс кэша — в `leave()` |
 | **Dash** | делался последним: дуга (инкрементальный `update_rpm`), сегменты скорости, нижний блок, sweep, сглаживание; `allowsPartial()` = false, пока идёт sweep |
 
-## Что остаётся в `ui.cpp`
+## Где что живёт
 
-Оркестратор UI-задачи и сами экраны:
+`src/ui.cpp` — только оркестратор UI-задачи, около 750 строк. Каждый экран целиком
+(view, differ, paint, класс, кнопки своего экрана) лежит в своём файле, общие
+примитивы отрисовки — в `ui_common.cpp`. Внутренний контракт этих файлов —
+`include/ui_internal.h`, публичный остаётся `include/ui.h`.
 
-1. `ui_init()` — композитор, начальное состояние, сброс всех экранов.
-2. `ui_loop()` — по шагам: `perf` → флаги настроек (`invalidate` всем) →
-   забрать снимок → `trip_feed` → `trip_tick` → ввод → разрывы (link lost,
-   радио у телефона, `radioHeldByPhone`) → `tick()` активного экрана →
-   анимация карусели или `frame()` → вывод.
-3. `poll_touch()`/`poll_button()` — распознавание жестов и `tap()`/`hold()`/
-   `doubleTap()` на экран; глобальными остаются только карусель, вертикальные
-   переходы и защита от дребезга.
-4. `carouselBegin/Step` и `switchScreen()` → `enter`/`leave` + композитор.
-5. `ui_show_screen()` (команда `view`) — таблица «имя → `ui::Id`».
-6. `ui_framebuffer()` — для скриншота.
+| Файл | Что |
+|---|---|
+| `src/ui.cpp` | такт UI: `initUi`/`loopUi`, ввод, карусель, `switchScreen`, таблица `kScreens` |
+| `src/ui_common.cpp` | дуга RPM и шкала, сегментные цифры и маски, табло скорости, нижний блок, busy-строка, заголовки, подписи, цвета ANCS |
+| `src/ui_dash.cpp` | Dash: дуга, табло, нижний блок, сглаживание оборотов, стартовая анимация (`boot_sweep_*`) |
+| `src/ui_trip.cpp` | Trip: view счётчиков, differ, удержание для сброса (`trip_hold_reset_gesture`, `trip_reset_run`) |
+| `src/ui_drag.cpp` | Drag: подача сэмплов в автомат, CSV, таблица отметок, сброс (`drag_reset_run`, `drag_screen_init`) |
+| `src/ui_diag.cpp` | Diag: кольцо секторов, дуги, коды DTC |
+| `src/ui_nav.cpp` | Nav: подсказка `NV|`, табло скорости навигатора |
+| `src/ui_elm.cpp` | ELM Monitor: список найденных, данные линка, тап по Scan и строке (`elm_tap`) |
+| `src/ui_phone.cpp` | Phone Monitor: режим ANCS и кнопка Connect/Disconnect (`phone_tap`) |
+| `src/ui_about.cpp` | About: данные устройства, карта, кнопка WEB (`about_tap`) |
+
+Правила разделения:
+
+- Экраны не знают друг о друге. Общее состояние (`cur`, `touch`) объявлено в
+  `ui::internal` и берётся из `include/ui_internal.h`; писать его по-прежнему
+  имеет право только UI-задача.
+- Геометрия и побочные эффекты кнопок принадлежат экрану: `ui.cpp` лишь
+  выбирает, кому передать тап (`handle_tap`), и не держит чужих констант.
+  Поэтому кнопка и её тап-зона не могут разъехаться при правке геометрии.
+- Экраны не решают, выводить кадр целиком или кусками: `flush()`/`flushDirty()`
+  — обёртки над композитором, решение принимает `allowsPartial()` экрана.
+- Аксессоры `dash_screen()`…`phone_screen()` возвращают статические объекты;
+  таблица `kScreens` строится из них и проверяется `static_assert` по `ui::Id`.
+
+Публичный фасад `include/ui.h` (`ui_init`, `ui_loop`, `ui_settings_changed`,
+`ui_web_state_changed`, `ui_show_screen`, `ui_framebuffer`) — тонкие обёртки над
+`ui::internal`: тела живут внутри namespace, потому что обращаются к общему
+состоянию такта без квалификации.
+
+## Что делает `ui_loop()`
+
+По шагам: `perf` → флаги настроек (`invalidate` всем) → забрать снимок →
+`trip_feed` → `trip_tick` → `nav_track` → ввод (`poll_touch`/`poll_button`) →
+разрывы (link lost, радио у телефона) → `boot_sweep_tick` → `tick()` активного
+экрана → анимация карусели или `frame()` → вывод.
 
 `ui_show_dash()` из `include/ui.h` удалён: он вызывался только внутри `ui.cpp`,
 а кадр Dash теперь собирает `DashScreen::frame()`.
@@ -472,11 +501,14 @@ class TripScreen final : public ui::Screen {
 3. Класс-наследник `ui::Screen` держит `view_`, `drawn_` и `drawnValid_`;
    `frame()` делает ранний выход при равенстве, иначе красит разницу.
 4. Побочные эффекты входа — `enter()`, подача данных — `tick()`.
-5. Добавить `Id` в `ui::Id` и объект в `kScreens` (компилятор проверит размер).
+5. Завести файл `src/ui_<имя>.cpp`: класс в `namespace ui::internal`, рядом
+   аксессор `Screen& <имя>_screen()` со статическим объектом. Добавить `Id` в
+   `ui::Id`, прототип аксессора в `include/ui_internal.h` и строку в `kScreens`
+   (компилятор проверит размер через `static_assert`).
 6. Если экран в карусели — дописать переход в `carouselMainScreen()`; если
    модальный (не в карусели) — `inCarousel()` вернуть `false`, и проверить
    вертикальные свайпы в `poll_touch()` (откуда и куда).
-7. Имя для `view <name>` — строка в таблице `ui_show_screen()`.
+7. Имя для `view <name>` — строка в таблице `showScreenByName()` (ui.cpp).
 8. Если экран тяжёлый (мьютексы, `String`, `SD_MMC`) — собирать view по
    дешёвому ключу в `tick()`, а не каждый такт.
 9. Проверка: скриншот + `PERF` (см. ниже).
@@ -531,7 +563,7 @@ class TripScreen final : public ui::Screen {
       подачи сэмпла. Раньше `due()` оставлял 100-мс ограничение для `Running`
       (таблица и сегментная строка дороже differ по полям); в Ф7 оно переехало
       внутрь `frame()` и стало `static constexpr repaintMs()`.
-      `resetDragRun()` теперь зовёт `invalidate()`, а `enter()`/`leave()`
+      `drag_reset_run()` теперь зовёт `invalidate()`, а `enter()`/`leave()`
       сбрасывают нарисованную копию; `dragScreenDirty` удалён.
 - [x] **Ф6. Dash.** Сделано: `DashView` (сглаженные обороты, ограниченная
       скорость, температура, десятые вольта, уровень линка), `dash_view()`
@@ -563,6 +595,17 @@ class TripScreen final : public ui::Screen {
       `resetDrawCaches()` остался, но теперь означает ровно то, что делает:
       «нарисованное в этом спрайте больше не нарисовано» — при обмене буферов
       карусели и при кадре в задний спрайт.
+- [x] **Ф8. Файлы по экранам.** Механический перенос без изменения поведения:
+      `ui.cpp` остался оркестратором (около 750 строк), каждый экран уехал в свой
+      `src/ui_<экран>.cpp`, общие примитивы отрисовки — в `src/ui_common.cpp`,
+      контракт между ними — `include/ui_internal.h`. Публичный `include/ui.h`
+      не менялся: `ui_*()` стали тонкими обёртками над `ui::internal`.
+      Ввод раздан экранам через хуки: `elm_tap`, `phone_tap`, `about_tap`
+      (кнопки своего экрана), `trip_hold_reset_gesture`/`trip_reset_run`,
+      `drag_reset_run`; `handle_tap()` в `ui.cpp` остался диспетчером по экранам.
+      Стартовая анимация приборов переехала в `ui_dash.cpp` под API
+      `boot_sweep_init/done/finish/tick`: это анимация Dash, а не такта UI.
+      Сборка после переноса — SUCCESS, RAM 21.8 %, Flash 22.8 %.
 
 На каждой фазе обязательной была сборка `~/.platformio/penv/bin/pio run -e
 jc3636w518c` (в конце — SUCCESS, RAM 22.2 %, Flash 22.5 %). Проверок на железе
@@ -647,8 +690,5 @@ jc3636w518c` (в конце — SUCCESS, RAM 22.2 %, Flash 22.5 %). Провер
   обмена буферов `resetDrawCaches()` инвалидирует все экраны. Если `PERF` по
   `draw` покажет заметную цену повторного входа в карусель, понадобится второй
   экземпляр view на спрайт.
-- Разносить ли экраны по `src/screens/*.cpp` (`ui.cpp` — около 4550 строк).
-  Механика готова: `ui::Screen` + `kScreens` избавляют от if-цепочек, поэтому
-  перенос файла стал чисто механическим.
 - Оставлять ли `ui::g()` или передавать цель явно в каждую paint-функцию (много
   мелких правок, выигрыш — ясность).

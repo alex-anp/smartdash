@@ -22,7 +22,7 @@ SOURCE = ROOT / "src" / "nav_arrows.cpp"
 
 # Код манёвра из пакета NV| -> файл маски. Имена констант попадают в
 # include/nav_arrows.h как NAV_ARROW_<имя>; UI сопоставляет их с NavManeuver
-# в nav_arrow_rows() (src/ui.cpp), поэтому порядок здесь ни на что не влияет.
+# в nav_arrow_rows() (src/ui_nav.cpp), поэтому порядок здесь ни на что не влияет.
 ARROWS = [
     ("RIGHT", "nav-arrow-right.txt"),
     ("LEFT", "nav-arrow-left.txt"),

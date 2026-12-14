@@ -8,7 +8,7 @@
 получаем пересобранные include/battery_icon.h и src/battery_icon.cpp.
 `python3 tools/generate_battery.py --preview` показывает маску без пересборки.
 
-Иконка рисуется в ui.cpp построчно через drawFastHLine(); во время работы
+Иконка рисуется в src/ui_common.cpp построчно через drawFastHLine(); во время работы
 устройства текстовый файл не читается — в прошивке лежит сгенерированный массив.
 """
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Проверка компоновки кольца экрана Diag без платы.
 
-Скрипт читает константы из `src/ui.cpp` (DIAG_* и DIAG_BLOCK_W), повторяет
+Скрипт читает константы из `src/ui_diag.cpp` (DIAG_* и DIAG_BLOCK_W), повторяет
 арифметику `diagSectorFrom()`/`diagSectorTo()` и проверяет раскладку:
 
   * сумма девяти секторов и нижнего слота равна 360°;
@@ -24,7 +24,7 @@ import re
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-UI_CPP = os.path.join(ROOT, "src", "ui.cpp")
+UI_CPP = os.path.join(ROOT, "src", "ui_diag.cpp")
 
 # Ширины глифов LovyanGFX, нужные для проверки: Font4 (значения) и Font0
 # (подписи, 6 px на символ). Берутся из widtbl_f32 в Font32rle.h.
@@ -51,7 +51,7 @@ def read_constants():
     for name in want:
         m = re.search(rf"constexpr\s+(?:int|float)\s+{name}\s*=\s*([^;]+);", src)
         if not m:
-            sys.exit(f"не найдено объявление {name} в src/ui.cpp")
+            sys.exit(f"не найдено объявление {name} в src/ui_diag.cpp")
         expr = m.group(1).strip()
         # DIAG_RING_START задан выражением — считаем его безопасно.
         expr = expr.replace("f", "")  # суффикс float
