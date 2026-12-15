@@ -14,7 +14,6 @@
 #include <math.h>
 #include <string.h>
 
-#include "ancs.h"
 #include "battery_icon.h"
 #include "config.h"
 #include "elm327.h"
@@ -895,35 +894,28 @@ void fit_text(lgfx::LGFX_Device& d, const char* src, char* dst, size_t cap,
   }
 }
 
-// Цвет строки статуса ANCS: зелёный при линке, серый при выключенном режиме,
-// оранжевый во всех промежуточных состояниях.
-uint16_t ancs_link_color(bool linked, AncsStatus st) {
+// Цвет строки статуса телефона: зелёный при линке, серый при выключенном
+// режиме, оранжевый во всех промежуточных состояниях.
+uint16_t link_status_color(bool linked, LinkStatus st) {
   if (linked) return TFT_GREEN;
-  return st == AncsStatus::Off ? UI_LABEL : TFT_ORANGE;
+  return st == LinkStatus::Off ? UI_LABEL : TFT_ORANGE;
 }
 
 // Идёт попытка поднять линк: рядом со статусом телефона крутятся точки.
-bool ancs_busy(AncsStatus st) {
-  return st == AncsStatus::Scanning || st == AncsStatus::Connecting ||
-         st == AncsStatus::WaitRadio;
+bool link_busy(LinkStatus st) {
+  return st == LinkStatus::WaitRadio || st == LinkStatus::Advertising;
 }
 
-const char *ancs_status_text(AncsStatus st)
-{
-  switch (st)
-  {
-  case AncsStatus::WaitRadio:
-    return "WAITING FOR RADIO";
-  case AncsStatus::Advertising:
-    return "ADVERTISING";
-  case AncsStatus::Scanning:
-    return "SEARCHING PHONE";
-  case AncsStatus::Connecting:
-    return "CONNECTING";
-  case AncsStatus::Linked:
-    return "ANCS LINKED";
-  default:
-    return "PHONE OFF";
+const char* link_status_text(LinkStatus st) {
+  switch (st) {
+    case LinkStatus::WaitRadio:
+      return "WAITING FOR RADIO";
+    case LinkStatus::Advertising:
+      return "ADVERTISING";
+    case LinkStatus::Connected:
+      return "PHONE LINKED";
+    default:
+      return "PHONE OFF";
   }
 }
 

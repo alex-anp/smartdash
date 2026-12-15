@@ -13,7 +13,7 @@
 
 #include <string.h>
 
-#include "ancs.h"
+#include "blelink.h"
 #include "config.h"
 #include "elm327.h"
 #include "ui_compositor.h"
@@ -111,7 +111,7 @@ void draw_connected_info(lgfx::LGFX_Device& d, const ElmConnectedInfo& info,
 struct ElmView {
   uint8_t status = 0;       // ElmStatus числом
   bool linked = false;
-  bool phoneHolds = false;  // радио у ANCS
+  bool phoneHolds = false;  // радио у канала с телефоном
   bool busy = false;        // идёт попытка: вместо текста мигают точки
   int8_t dotPhase = -1;
   uint32_t upSec = 0;       // время линка: меняется раз в секунду
@@ -211,7 +211,7 @@ void draw_elm_screen(const ElmView* prev, const ElmView& v) {
   else if (phoneHolds)
   {
     d.setTextColor(UI_SUBTLE, TFT_BLACK);
-    d.drawString("ANCS owns the radio", SCREEN_CENTER_X, 150, 2);
+    d.drawString("PHONE owns the radio", SCREEN_CENTER_X, 150, 2);
     d.drawString("OBD polling is stopped while", SCREEN_CENTER_X, 182, 1);
     d.drawString("the phone holds the radio", SCREEN_CENTER_X, 200, 1);
     d.setTextColor(UI_LABEL, TFT_BLACK);
@@ -355,8 +355,10 @@ class ElmScreen final : public ui::Screen {
 void elm_tap(int32_t x, int32_t y) {
   if (ELM_SCAN_BTN.contains(x, y)) {
     if (elm_is_paused()) {
-      // Радио держит телефон: тап по Scan переключает обратно на ELM327.
-      ancs_set_enabled(false);
+      // Радио держит телефон (канал `link`): тап по Scan возвращает его
+      // адаптеру. Канал снимается целиком — выключение уже выключенного ничего
+      // не делает.
+      blelink_set_enabled(false);
       ui::screen_for(ui::Id::ElmConnect).invalidate();
       return;
     }

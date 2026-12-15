@@ -43,7 +43,7 @@ struct Settings {
   bool webEnabled;      // держать Wi-Fi AP / веб-интерфейс включённым
   // Запись журнала /elm.log. Выключение останавливает запись, но не мешает
   // читать и чистить уже записанное.
-  bool logElm;          // /elm.log (диагностика ELM и ANCS)
+  bool logElm;          // /elm.log (диагностика ELM и канала с телефоном)
   int rotation;         // поворот экрана, градусы: 0 / 90 / 180 / 270
   char model[SETTINGS_MODEL_LEN];  // подпись на экране About
 };

@@ -17,6 +17,7 @@
 #include "display.h"
 #include "dragrace.h"
 #include "elm327.h"
+#include "link_cmds.h"
 #include "nav.h"
 #include "perf.h"
 #include "settings.h"
@@ -603,10 +604,11 @@ static void loopUi() {
   // Раз в 30 с счётчики уходят в NVS: писать пробег в флеш чаще нельзя.
   trip_tick(now);
 
-  // Подсказка навигатора собирается из кольца уведомлений ANCS здесь же, в
-  // UI-задаче: разбор идёт только при смене версии кольца, поэтому в тихие
-  // такты это одно сравнение. lib/ancs о формате пакета ничего не знает.
-  nav_track(now);
+  // Команды канала с телефоном разбираются здесь же, в UI-задаче: кольцо
+  // отдаёт строку копией, а подсказка навигатора живёт в этой же задаче.
+  // Пакет `NV|` обновляет подсказку, `nav end` её гасит, остальное — в журнал.
+  link_cmds_poll();
+  nav_track();
 
   t = micros();
   const ui::Id screenBeforeInput = screen();

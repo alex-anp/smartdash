@@ -68,8 +68,8 @@
   обязана сохраниться: «рисовать каждый такт» не вариант;
 - источник данных. `VehicleSample` остаётся почтой (`vehicle_publish()` /
   `vehicle_take()`), накопители `trip`/`drag` и фасад ELM не меняются;
-- потоки. Вся отрисовка — только в UI-задаче; `elmTask` и ANCS не получают
-  новых обязанностей;
+- потоки. Вся отрисовка — только в UI-задаче; `elmTask` и канал с телефоном не
+  получают новых обязанностей;
 - карусель и анимацию перехода — механика двух спрайтов остаётся, меняется
   способ подготовки кадра;
 - формат экранов визуально. Рефакторинг не должен двигать ни один пиксель
@@ -82,7 +82,7 @@
 ──────                          ─────                                  ─────
 VehicleSample (почта)  ──┐
 trip_stats()            ├──> build view ──> V (POD) ──> differ(prev, cur) ──> paint()
-ancs_*(), elm_*(),      │                    ▲                 │
+blelink_*(), elm_*(),   │                    ▲                 │
 drag_*(), settings      │                    │                 └──> ui::dirty(rect)
 gSettings, millis()  ───┘              prev = V (нарисовано)              │
                                                                           v
@@ -220,7 +220,7 @@ View — обычная структура без поведения, `POD`, ф�
    `drawn_`, плюс `bool drawnValid_`. Differ их сравнивает.
 6. **Размер — под контроль.** Два экземпляра V на экран. Ориентир: `DiagView`
    ~200 байт, `TripView` — 24 байта, `ElmView` — около 300 (список скана),
-   `NavView` — около 40 (только поля подсказки: тексты уведомлений экран не хранит).
+   `NavView` — около 40 (только поля подсказки: строк команд экран не хранит).
 
 ## Differ и paint-протокол
 
@@ -233,7 +233,7 @@ View — обычная структура без поведения, `POD`, ф�
 2. **`drawn_` обновляется в конце `frame()` только по факту отрисовки.**
    Ошибка-образец, от которой ушли: `draw_trip_screen()` писал `drawnTripKey` в
    конце себя; если бы она возвращалась раньше (как когда-то `draw_nav_screen()`
-   при пустом кольце уведомлений), кэш врал бы.
+   при пустой подсказке), кэш врал бы.
 
 Три шаблона, покрывающие все виджеты:
 
@@ -454,14 +454,14 @@ class TripScreen final : public ui::Screen {
 | Файл | Что |
 |---|---|
 | `src/ui.cpp` | такт UI: `initUi`/`loopUi`, ввод, карусель, `switchScreen`, таблица `kScreens` |
-| `src/ui_common.cpp` | дуга RPM и шкала, сегментные цифры и маски, табло скорости, нижний блок, busy-строка, заголовки, подписи, цвета ANCS |
+| `src/ui_common.cpp` | дуга RPM и шкала, сегментные цифры и маски, табло скорости, нижний блок, busy-строка, заголовки, подписи, цвета и текст статуса канала с телефоном |
 | `src/ui_dash.cpp` | Dash: дуга, табло, нижний блок, сглаживание оборотов, стартовая анимация (`boot_sweep_*`) |
 | `src/ui_trip.cpp` | Trip: view счётчиков, differ, удержание для сброса (`trip_hold_reset_gesture`, `trip_reset_run`) |
 | `src/ui_drag.cpp` | Drag: подача сэмплов в автомат, CSV, таблица отметок, сброс (`drag_reset_run`, `drag_screen_init`) |
 | `src/ui_diag.cpp` | Diag: кольцо секторов, дуги, коды DTC |
 | `src/ui_nav.cpp` | Nav: подсказка `NV|`, табло скорости навигатора |
 | `src/ui_elm.cpp` | ELM Monitor: список найденных, данные линка, тап по Scan и строке (`elm_tap`) |
-| `src/ui_phone.cpp` | Phone Monitor: режим ANCS и кнопка Connect/Disconnect (`phone_tap`) |
+| `src/ui_phone.cpp` | Phone Monitor: канал с телефоном и кнопка Connect/Disconnect (`phone_tap`) |
 | `src/ui_about.cpp` | About: данные устройства, карта, кнопка WEB (`about_tap`) |
 
 Правила разделения:
@@ -485,8 +485,9 @@ class TripScreen final : public ui::Screen {
 ## Что делает `ui_loop()`
 
 По шагам: `perf` → флаги настроек (`invalidate` всем) → забрать снимок →
-`trip_feed` → `trip_tick` → `nav_track` → ввод (`poll_touch`/`poll_button`) →
-разрывы (link lost, радио у телефона) → `boot_sweep_tick` → `tick()` активного
+`trip_feed` → `trip_tick` → `link_cmds_poll` → `nav_track` → ввод
+(`poll_touch`/`poll_button`) → разрывы (link lost, радио у телефона) →
+`boot_sweep_tick` → `tick()` активного
 экрана → анимация карусели или `frame()` → вывод.
 
 `ui_show_dash()` из `include/ui.h` удалён: он вызывался только внутри `ui.cpp`,
@@ -552,7 +553,7 @@ class TripScreen final : public ui::Screen {
 - [x] **Ф4. Nav.** Сделано: `NavView` (статус, линк, подсказка `NV|` — манёвр,
       расстояние, скорость, прогресс, остаток, признак `stale`), `nav_view()`
       собирается в `tick()` по дешёвому ключу (версия подсказки, линк, статус,
-      `NAV_STALE_MS/8`); текстов уведомлений во view нет — экран их не показывает. `navScreenDirty`,
+      `NAV_STALE_MS/8`); строк команд во view нет — экран их не показывает. `navScreenDirty`,
       `last_nav_draw` и 600-мс таймер удалены, `handle_tap`/
       `handle_nav_double_tap` больше не ставят флаги. **Историческая запись:**
       сначала экран показывал кольцо уведомлений с листанием (`nav.sel`/`nav.uid`/
@@ -577,8 +578,8 @@ class TripScreen final : public ui::Screen {
 - [x] **Ф7. Уборка.** Сделано: Elm, Phone и About переведены на view
       (`ElmView`, `PhoneView`, `AboutView`), глобальные флаги
       `elm_screen_dirty`, `phoneScreenDirty`, `aboutRedrawPending`,
-      `aboutSdShown`, `last_elm_draw`, `last_phone_draw` и счётчики ANCS-событий
-      удалены. `due()` и `repaintMs()` убраны из контракта: `ui_loop()` зовёт
+      `aboutSdShown`, `last_elm_draw`, `last_phone_draw` и счётчики событий
+      телефона удалены. `due()` и `repaintMs()` убраны из контракта: `ui_loop()` зовёт
       `tick()` → `frame()`, а экран сам делает ранний выход, если view не
       изменилась.
       Мигающие точки стали полем view (`int8_t dotPhase`: Dash, Nav, Elm,
@@ -588,7 +589,7 @@ class TripScreen final : public ui::Screen {
       привязана к экрану.
       Тяжёлые экраны собирают view по дешёвому ключу, а не каждый такт:
       `ElmScreen` (статус/линк/фаза/время + 600 мс на RSSI и список скана),
-      `PhoneScreen` (статус/линк/режим/версия уведомлений + секунда),
+      `PhoneScreen` (режим/статус/линк/счётчики + секунда),
       `AboutScreen` (WEB/карта + секунда), `NavScreen` дополнен фазой точек.
       Без этого `tick()` раз в 2 мс тянул бы мьютексы, `String` и
       `SD_MMC.cardSize()` сотни раз в секунду.
@@ -663,7 +664,7 @@ jc3636w518c` (в конце — SUCCESS, RAM 22.2 %, Flash 22.5 %). Провер
   два спрайта).
 - **View тяжёлых экранов собирается по ключу, а не каждый такт.** `tick()`
   зовётся каждые ~2 мс; `ElmView` тянет список под `portENTER_CRITICAL`,
-  `PhoneView` — `latinSafe`, `AboutView` — `storage_sd_label()` и
+  `PhoneView` — снимок канала под мьютексом, `AboutView` — `storage_sd_label()` и
   `SD_MMC.cardSize()`. Собирать их каждый такт — это сотни `String` и
   мьютексов в секунду. Ключ (статус/линк/фаза/секунда, 600 мс на RSSI и скан)
   сохраняет прежнюю частоту обновления, а differ по-прежнему решает про кадр.

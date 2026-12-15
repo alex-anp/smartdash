@@ -34,7 +34,7 @@ struct Stat {
 //           это время целиком;
 //   link  — сколько времени жил линк, и сколько из этого реально ушло в эфир:
 //           пакеты и байты, которые транспорт отправил и принял;
-//   ancs  — сколько времени радио было отпущено ANCS (режим телефона).
+//   phone — сколько времени радио было отпущено телефону (канал `lib/blelink`).
 //
 // Время пакета считается по 1M PHY: 8 мкс на байт плюс ~250 мкс на преамбулу,
 // заголовок, CRC и межкадровый интервал с ACK. Это оценка снизу, без ретрансляций.
@@ -47,7 +47,7 @@ struct Radio {
   uint32_t scanUs = 0;      // из него шла сессия скана
   uint32_t linkUs = 0;      // из него жил линк
   uint32_t linkAirUs = 0;   // оценка эфира на обмен по линку
-  uint32_t ancsUs = 0;      // из него радио было отпущено ANCS
+  uint32_t phoneUs = 0;     // из него радио было отпущено телефону
   uint32_t txPkts = 0;
   uint32_t rxPkts = 0;
   uint32_t txBytes = 0;
@@ -100,15 +100,15 @@ void report() {
   // управление. Остаток ниже 512 байт — предупреждение: следующий вызов уронит
   // кадр стека, а watchpoint в sdkconfig превратит это в панику.
   TaskHandle_t hElm = xTaskGetHandle("elm");
-  TaskHandle_t hAncs = xTaskGetHandle("ancs");
+  TaskHandle_t hLink = xTaskGetHandle("blelink");
   TaskHandle_t hLog = xTaskGetHandle("logger");
-  storage_log("STACK elm=%u ancs=%u logger=%u B | wdt_core0=panic",
+  storage_log("STACK elm=%u link=%u logger=%u B | wdt_core0=panic",
               hElm ? (unsigned)uxTaskGetStackHighWaterMark(hElm) * sizeof(StackType_t) : 0,
-              hAncs ? (unsigned)uxTaskGetStackHighWaterMark(hAncs) * sizeof(StackType_t) : 0,
+              hLink ? (unsigned)uxTaskGetStackHighWaterMark(hLink) * sizeof(StackType_t) : 0,
               hLog ? (unsigned)uxTaskGetStackHighWaterMark(hLog) * sizeof(StackType_t) : 0);
   // Внутренняя DRAM: свободно сейчас и минимум с загрузки. Минимум показывает
   // настоящий пик (AP + HTTP + BLE), который по статике из отчёта сборки не
-  // виден. PSRAM печатается отдельной строкой: спрайт и кольца ANCS живут там.
+  // виден. PSRAM печатается отдельной строкой: полноэкранные спрайты живут там.
   // Две строки, а не одна: storage_log() обрезает сообщение на 168 байтах.
   storage_log("HEAP int free=%u min=%u B",
               (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
@@ -119,9 +119,9 @@ void report() {
 
   // Занятость радио. `scan`/`link` — доля времени, когда шёл скан и когда жил
   // линк; `airscan`/`airlink` — сколько из этого реально занято эфиром; `idle` —
-  // остаток, то есть время, свободное для Wi-Fi; `ancs` — радио отпущено ANCS
-  // (режим телефона), драйвер его не касается. Значения за 5 с, а не с загрузки:
-  // так видно переключение режимов.
+  // остаток, то есть время, свободное для Wi-Fi; `phone` — радио отпущено
+  // телефону (канал `lib/blelink`), драйвер его не касается. Значения за
+  // 5 с, а не с загрузки: так видно переключение режимов.
   //
   // Честная оговорка: это BLE-сторона. Саму Wi-Fi-сторону в этой сборке IDF
   // измерить нечем — esp_coex_statistics() выпилен, а coex_status_get() отдаёт
@@ -134,7 +134,7 @@ void report() {
   radio.scanUs = 0;
   radio.linkUs = 0;
   radio.linkAirUs = 0;
-  radio.ancsUs = 0;
+  radio.phoneUs = 0;
   radio.txPkts = radio.rxPkts = 0;
   radio.txBytes = radio.rxBytes = 0;
   portEXIT_CRITICAL(&perfMux);
@@ -147,15 +147,15 @@ void report() {
   // Оценка эфира по пакетам может превысить 100%, если за период ушло больше
   // байт, чем позволяет нижняя граница: тогда показываем 100, а не 130.
   const uint32_t linkPct = linkPctRaw < 100 ? linkPctRaw : 100;
-  const uint32_t ancsPct = pct(r.ancsUs, r.wallUs);
+  const uint32_t phonePct = pct(r.phoneUs, r.wallUs);
   // Свободное радио — это остаток после нашего скана, нашего линка и времени,
-  // отданного ANCS. Время ANCS считается занятым намеренно: в этом режиме
+  // отданного телефону. Это время считается занятым намеренно: в этих режимах
   // сканер и клиент принадлежат телефону, и что там происходит, нам не видно —
   // записывать его в «свободно для Wi-Fi» было бы враньём в другую сторону.
   // Складывать без ограничения нельзя: компоненты пересекаются по смыслу.
-  const uint32_t busyPct = scanPct + linkPct + ancsPct < 100 ? scanPct + linkPct + ancsPct : 100;
-  storage_log("RADIO scan=%u%% link=%u%% ancs=%u%% | airscan=%u%% airlink=%u%% bleidle=%u%%",
-              pct(r.scanUs, r.wallUs), pct(r.linkUs, r.wallUs), ancsPct, scanPct, linkPct,
+  const uint32_t busyPct = scanPct + linkPct + phonePct < 100 ? scanPct + linkPct + phonePct : 100;
+  storage_log("RADIO scan=%u%% link=%u%% phone=%u%% | airscan=%u%% airlink=%u%% bleidle=%u%%",
+              pct(r.scanUs, r.wallUs), pct(r.linkUs, r.wallUs), phonePct, scanPct, linkPct,
               100 - busyPct);
   storage_log("RADIO pkt tx=%lu/%luB rx=%lu/%luB | ap=%d/%d",
               (unsigned long)r.txPkts, (unsigned long)r.txBytes,
@@ -194,8 +194,8 @@ void perf_cycle(uint32_t nowUs) {
 
 // Учёт эфирного времени. Вызывается из elmTask каждый такт (~2 мс), поэтому
 // здесь только сложение двух чисел: никаких аллокаций и вызовов в стек BLE.
-// `paused` — радио отпущено ANCS (режим телефона): наш драйвер к нему не
-// прикасается, но радио при этом занято телефоном, а не свободно.
+// `paused` — радио отпущено телефону (канал `lib/blelink`): наш драйвер
+// к нему не прикасается, но радио при этом занято телефоном, а не свободно.
 void perf_radio(uint32_t nowUs, bool scanning, bool linked, bool paused) {
   portENTER_CRITICAL(&perfMux);
   if (radio.lastUs != 0) {
@@ -203,7 +203,7 @@ void perf_radio(uint32_t nowUs, bool scanning, bool linked, bool paused) {
     radio.wallUs += dt;
     if (scanning) radio.scanUs += dt;
     if (linked) radio.linkUs += dt;
-    if (paused) radio.ancsUs += dt;
+    if (paused) radio.phoneUs += dt;
   }
   radio.lastUs = nowUs;
   portEXIT_CRITICAL(&perfMux);

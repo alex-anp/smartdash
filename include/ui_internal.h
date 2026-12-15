@@ -19,7 +19,7 @@
 
 #include <LovyanGFX.hpp>
 
-#include "ancs.h"
+#include "blelink.h"
 #include "ui_screen.h"
 #include "vehicle_state.h"
 
@@ -207,12 +207,13 @@ const char* addrTypeText(bool typeKnown, uint8_t addrType);
 // Время соединения в формате «м:сс».
 void formatUptimeSec(uint32_t sec, char* buf, size_t len);
 
-// --- Статус ANCS ---
+// --- Статус телефона ---
 // Один набор строк и цветов на экраны навигации и подключения к телефону, чтобы
-// «линк есть/нет/ждём» выглядело одинаково в обоих местах.
-uint16_t ancs_link_color(bool linked, AncsStatus st);
-bool ancs_busy(AncsStatus st);
-const char* ancs_status_text(AncsStatus st);
+// «линк есть/нет/ждём» выглядело одинаково в обоих местах. Состояние приходит
+// из канала с телефоном (lib/blelink): режим включён, реклама идёт, линк жив.
+uint16_t link_status_color(bool linked, LinkStatus st);
+bool link_busy(LinkStatus st);
+const char* link_status_text(LinkStatus st);
 
 // --- Стартовая анимация Dash ---
 // Идёт только пока ELM не подключён: 40 шагов × 100 мс, затем все значения

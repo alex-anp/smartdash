@@ -28,15 +28,6 @@ void storage_save_last_elm_type(uint8_t type);
 String storage_get_last_elm_name();
 void storage_save_last_elm_name(const String &name);
 
-// Телефон, к которому ANCS подключался успешнее всего. Ключи — зеркало
-// last_elm*: адрес, тип адреса и имя для окна Phone Monitor после перезагрузки.
-String storage_get_last_phone();
-void storage_save_last_phone(const String& addr);
-int storage_get_last_phone_type();
-void storage_save_last_phone_type(uint8_t type);
-String storage_get_last_phone_name();
-void storage_save_last_phone_name(const String& name);
-
 // Адаптер, для которого подтверждено, что 010C0D не поддерживается. После
 // отката на раздельные PID он сохраняется, чтобы следующая загрузка не тратила
 // несколько секунд на повторное зондирование multi-PID.
@@ -78,7 +69,7 @@ void storage_save_drag_best(uint16_t target, const String& line);
 // отдельная loggerTask (core 0, приоритет 0). Никаких ожиданий диска и
 // мьютексов из задачи-источника; при переполнении очереди строка отбрасывается.
 void storage_log(const char* fmt, ...);
-// То же для обёрток с va_list (мост к библиотеке ANCS).
+// То же для обёрток с va_list (мост к библиотеке канала с телефоном).
 void storage_log_v(const char* fmt, va_list args);
 // Сколько строк отброшено из-за переполнения очереди (для строки PERF).
 uint32_t storage_log_dropped();

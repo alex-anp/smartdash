@@ -53,14 +53,15 @@ volatile bool profileDiag = false;    // новое значение diag-про
 // флага сброс начинал действовать только после переподключения адаптера.
 volatile bool fuelPollResetReq = false;
 
-// Пауза радио для ANCS: elm_set_paused() только пишет запрос, освобождением
-// занимается elm_loop(). Пока радио на паузе, здесь не создаются клиенты, не
-// планируются повторы и не трогается объект сканирования — его владелец ANCS.
+// Пауза радио для телефона (канал `lib/blelink`):
+// elm_set_paused() только пишет запрос, освобождением занимается elm_loop().
+// Пока радио на паузе, здесь не создаются клиенты, не планируются повторы и не
+// трогается объект сканирования — его владельцем становится телефон.
 volatile bool radioPaused = false;
 volatile bool radioPauseReq = false;
 
-// Придержать скан, пока поднята точка доступа WEB. В отличие от паузы ANCS,
-// линк и опрос OBD продолжаются: останавливается только поиск в эфире.
+// Придержать скан, пока поднята точка доступа WEB. В отличие от паузы радио
+// под телефоном, линк и опрос OBD продолжаются: останавливается только поиск в эфире.
 // Активный скан с окном 100% делит единственное радио с Wi-Fi, и телефон видит
 // AP через десятки секунд вместо секунд.
 volatile bool scanHeld = false;
@@ -502,7 +503,8 @@ void handleLinkLost() {
 // профиля -> опрос OBD -> пауза переподключения.
 void elm_loop() {
   // Смена владельца радио. NimBLE-клиент и объект сканирования на устройстве
-  // одни, поэтому ANCS получает их только после того, как здесь всё сброшено.
+  // одни, поэтому канал с телефоном получает их только после того, как здесь
+  // всё сброшено.
   if (radioPauseReq != radioPaused) {
     const bool toPause = radioPauseReq;
     radioPaused = toPause;
@@ -512,9 +514,9 @@ void elm_loop() {
       if (connecting && client && !client->isConnected()) client->cancelConnect();
       cleanupLink();
       setStatus(ElmStatus::Idle);
-      storage_log("ELM radio -> ANCS (paused)");
+      storage_log("ELM radio -> phone (paused)");
     } else {
-      storage_log("ELM radio <- ANCS (resumed)");
+      storage_log("ELM radio <- phone (resumed)");
       const String saved = storage_get_last_elm();
       if (saved.length()) {
         requestConnectSaved(saved);
@@ -526,7 +528,7 @@ void elm_loop() {
   }
 
   // На паузе здесь не создаются клиенты, не планируются повторы и не трогается
-  // сканер — его владелец ANCS. Флаги запросов сохраняются и разбираются после
+  // сканер — им владеет телефон. Флаги запросов сохраняются и разбираются после
   // снятия паузы.
   if (radioPaused) return;
 
@@ -709,8 +711,8 @@ void elmTask(void*) {
     perf_add(PERF_ELM, micros() - t);
     // Состояния радио знает только эта задача: скан идёт, если объект сканера
     // активен, линк — если GATT поднят (инициализация здесь ни при чём: эфир
-    // занят уже с момента соединения). На паузе сканер принадлежит ANCS, поэтому
-    // его скан нашему не приписываем — он попадает в счётчик ancs.
+    // занят уже с момента соединения). На паузе сканер принадлежит телефону,
+    // поэтому его скан нашему не приписываем — он попадает в счётчик phone.
     const bool scanning = !radioPaused && NimBLEDevice::getScan()->isScanning();
     perf_radio(micros(), scanning, connected, radioPaused);
     vTaskDelay(pdMS_TO_TICKS(2));

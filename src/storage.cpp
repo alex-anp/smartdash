@@ -108,7 +108,7 @@ static void resetWriteFails() {
 // записи. errno нужно читать до close(): закрытие файла само обращается к
 // карте и может перезаписать errno (например, ENOSPC → EIO), из-за чего
 // заполненная карта выглядела бы вынутой, и mount снимался бы зря.
-// Ни FAT, ни мьютексы здесь не трогаем — писатель живёт в elmTask/ancsTask,
+// Ни FAT, ни мьютексы здесь не трогаем — писатель живёт в elmTask,
 // и любое ожидание тома на сбойной карте стоит до таймаута FatFs (10 с).
 // Три сбоя подряд — флаг sdLost, а разбирается с ним UI-задача.
 static void noteWrite(bool ok, int err = 0) {
@@ -154,11 +154,6 @@ static const char* NS = "smartdash";
 static const char* KEY_LAST_ELM = "last_elm";
 static const char* KEY_LAST_ELM_TYPE = "last_elm_type";
 static const char* KEY_LAST_ELM_NAME = "last_elm_name";
-// Зеркало last_elm* для ANCS: адрес, тип адреса и имя iPhone. Ключи ровно по
-// 15 символов — длиннее NVS не позволяет.
-static const char* KEY_LAST_PHONE = "last_phone";
-static const char* KEY_LAST_PHONE_TYPE = "last_phone_type";
-static const char* KEY_LAST_PHONE_NAME = "last_phone_name";
 static const char* KEY_ELM_NO_MULTI = "elm_no_multi";  // MAC адаптера без поддержки 010C0D
 static const char* KEY_ELM_NO_MULTI_PROTO = "elm_no_multi_p";  // протокол, на котором это выяснено
 // Адаптер/протокол, для которых подтверждено, что нет ни 015E, ни 0110. Тогда
@@ -227,7 +222,7 @@ static void rotateLogIfNeeded(LogChannel& ch) {
 
 // --- Асинхронная запись журнала --------------------------------------------
 //
-// Задача-источник (elmTask, ancsTask, UI, веб, колбэки NimBLE) только
+// Задача-источник (elmTask, задача канала, UI, веб, колбэки NimBLE) только
 // форматирует строку и кладёт её в очередь; файл на карте трогает одна
 // loggerTask. Писать прямо в источнике нельзя: мьютекс канала ждался бы до
 // portMAX_DELAY, а сбойная карта держала бы fwrite до таймаута FatFs (10 с) —
@@ -331,7 +326,7 @@ static void queueLog(LogChannel& ch, QueueHandle_t queue, const char* fmt, va_li
   }
 }
 
-// Единственный писатель журнала. Приоритет 0 — ниже elmTask/ancsTask (1):
+// Единственный писатель журнала. Приоритет 0 — ниже elmTask (1):
 // радио и опрос OBD вытесняют запись, а не наоборот. Долгий fwrite поэтому
 // замораживает только loggerTask, а источники лишь теряют строки в очереди при
 // переполнении (drop).
@@ -375,7 +370,7 @@ static void initLogQueues() {
   // Стек 6144: не только snprintf префикса, но и FatFs-запись (f_write →
   // SDMMC-драйвер), та же цепочка, что была у elmTask.
   // Приоритет 0: запись журнала — самая низкая работа в системе, она уступает
-  // и elmTask/ancsTask, и UI-задаче. Очередь при переполнении теряет строки,
+  // и elmTask, и UI-задаче. Очередь при переполнении теряет строки,
   // но опрос OBD и тач не ждут диск.
   if (!elmQueue ||
       xTaskCreatePinnedToCore(loggerTask, "logger", 6144, nullptr, 0, nullptr, 0) != pdPASS) {
@@ -837,29 +832,6 @@ String storage_get_last_elm_name() {
 
 void storage_save_last_elm_name(const String &name) {
   if (name.length()) prefs.putString(KEY_LAST_ELM_NAME, name);
-}
-
-// ANCS: тот же набор, что у адаптера. Пустой адрес = к телефону ещё не
-// подключались, тип -1 = сохранён без типа (старая запись).
-String storage_get_last_phone() { return prefs.getString(KEY_LAST_PHONE, ""); }
-
-void storage_save_last_phone(const String &addr) {
-  if (addr.length()) prefs.putString(KEY_LAST_PHONE, addr);
-}
-
-int storage_get_last_phone_type() {
-  uint32_t v = prefs.getUInt(KEY_LAST_PHONE_TYPE, 0xFFFFFFFFu);
-  return v <= 1u ? (int)v : -1;
-}
-
-void storage_save_last_phone_type(uint8_t type) {
-  prefs.putUInt(KEY_LAST_PHONE_TYPE, type);
-}
-
-String storage_get_last_phone_name() { return prefs.getString(KEY_LAST_PHONE_NAME, ""); }
-
-void storage_save_last_phone_name(const String &name) {
-  if (name.length()) prefs.putString(KEY_LAST_PHONE_NAME, name);
 }
 
 String storage_get_no_multi_elm() { return prefs.getString(KEY_ELM_NO_MULTI, ""); }
@@ -1397,7 +1369,7 @@ static bool dumpLogSerial(LogChannel& ch, const char* shortName, const char* lon
 void storage_dump_log_serial(bool all) {
   if (!dumpLogSerial(elmLog, "ELM", "ELM connection", all)) return;
   Serial.println("\n=== end of log ===");
-  Serial.println("Commands: log - tail, log all - full, log/logs on|off - recording, clear - reset, sim - test data, trip [reset] - trip counters, nav - ANCS, scr - screenshot, help - hint");
+  Serial.println("Commands: log - tail, log all - full, log/logs on|off - recording, clear - reset, sim - test data, trip [reset] - trip counters, link - phone channel, scr - screenshot, help - hint");
 }
 
 // Дополнительно для скриптов и скриншотов: `sd` печатает состояние карты и

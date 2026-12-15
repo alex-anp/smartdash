@@ -1,9 +1,9 @@
 /*
  * Экран навигации (Nav): подсказка навигатора и статус телефона.
  *
- * Единственный источник подсказки — пакет NV| от ScooterNav (docs/ancs.md);
+ * Единственный источник подсказки — пакет NV| от ScooterNav (docs/LINK_DEV.md);
  * разбор живёт в src/nav.cpp, экран только копирует готовые поля в NavView и
- * сравнивает их. Уведомления шторки здесь не показываются: экран отвечает на
+ * сравнивает их. Чужие команды канала здесь не показываются: экран отвечает на
  * один вопрос — куда и сколько.
  * Архитектура и контракт экрана — docs/UI_DEV.md; общие имена экранов берут
  * из include/ui_internal.h.
@@ -22,17 +22,17 @@ namespace internal {
 namespace {
 
 // Что видно на экране навигации. Единственный источник — пакет NV| от
-// ScooterNav (docs/ancs.md): манёвр, расстояние до него, скорость, прогресс и
+// ScooterNav (docs/LINK_DEV.md): манёвр, расстояние до него, скорость, прогресс и
 // остаток маршрута приходят готовыми, разбор делает src/nav.cpp. Всё, что
 // рисуется, лежит здесь — differ сравнивает те же поля, которые попадут на
 // панель.
 //
-// Остальные уведомления шторки экран не показывает вовсе: прибор в дороге
-// отвечает на один вопрос — куда и сколько, а текст чужого сообщения только
-// сбивает. Пока пакета нет (навигация не запущена), экран остаётся пустым с
-// подсказкой, что делать.
+// Чужие команды канала экран не показывает вовсе: прибор в дороге отвечает на
+// один вопрос — куда и сколько, а посторонняя строка только сбивает. Пока
+// пакета нет (навигация не запущена), экран остаётся пустым с подсказкой, что
+// делать.
 struct NavView {
-  uint8_t status = 0;   // AncsStatus числом
+  uint8_t status = 0;   // LinkStatus числом
   bool linked = false;
   int8_t dotPhase = -1; // фаза точек внизу, -1 — без точек
   bool haveGuide = false;
@@ -62,28 +62,27 @@ bool sameNavView(const NavView& a, const NavView& b) {
 // Сколько подсказка терпит молчание навигатора, прежде чем погаснуть.
 //
 // Порог заведомо большой, и не только потому, что пакеты идут не чаще 1 Гц.
-// Навигатор не отправляет пакет, если он не изменился (docs/ancs.md, F-45),
+// Навигатор не отправляет пакет, если он не изменился (docs/LINK_DEV.md),
 // поэтому на светофоре или в пробке поток замолкает на минуты при живом
 // маршруте: расстояние не меняется — пакета нет. Короткий порог гасил бы
 // подсказку ровно тогда, когда она нужнее всего. Реальный признак конца
-// навигации — `Removed` от навигатора, он гасит подсказку сразу (applyNote());
+// навигации — команда `nav end`, она гасит подсказку сразу (nav_end());
 // серый цвет здесь страхует только от «приложение умерло молча».
 constexpr uint32_t NAV_STALE_MS = 45000;
 
 // Собрать view экрана навигации. Разбор NV|-пакета живёт в src/nav.cpp: экран
 // только копирует готовые поля. Нет пакета — нет подсказки: показывать вместо
-// неё текст последнего уведомления из шторки нельзя, иначе чужие сообщения
-// проскакивают на экран вместо навигации.
+// неё произвольную строку канала нельзя, иначе чужие команды проскакивают на
+// экран вместо навигации.
 NavView nav_view(uint32_t now) {
   NavView v;
-  const AncsStatus st = ancs_status();
+  const LinkStatus st = blelink_status();
   v.status = (uint8_t)st;
-  AncsPhoneInfo info;
-  v.linked = ancs_get_connected(info);
-  (void)info;  // имя телефона в статусе не нужно: там PHONE ON
-  // Индикатор PHONE внизу мигает, пока линк не поднялся и ANCS не выключен:
+  BleLinkInfo info;
+  v.linked = blelink_get_info(info) && info.connected;
+  // Индикатор PHONE внизу мигает, пока линк не поднялся и канал не выключен:
   // точки рисуются во всех промежуточных состояниях, включая рекламу.
-  v.dotPhase = (!v.linked && st != AncsStatus::Off) ? busyDotPhase(now) : -1;
+  v.dotPhase = (!v.linked && st != LinkStatus::Off) ? busyDotPhase(now) : -1;
 
   NavGuidance g = {};
   if (nav_get(g)) {
@@ -292,7 +291,7 @@ void draw_nav_screen(const NavView* prev, const NavView& v)
     return;
   }
 
-  const AncsStatus st = (AncsStatus)v.status;
+  const LinkStatus st = (LinkStatus)v.status;
   const bool linked = v.linked;
   char buf[48];
 
@@ -353,7 +352,7 @@ void draw_nav_screen(const NavView* prev, const NavView& v)
   else
   {
     // Пакета NV| нет: навигация в ScooterNav не запущена либо пакет ещё не
-    // дошёл. Уведомления шторки здесь не показываются — см. комментарий к
+    // дошёл. Чужие команды канала здесь не показываются — см. комментарий к
     // NavView. Подсказка зависит от линка: без телефона идти в PHONE, с
     // телефоном — запускать маршрут.
     d.setTextColor(UI_DIM, TFT_BLACK);
@@ -367,14 +366,14 @@ void draw_nav_screen(const NavView* prev, const NavView& v)
 
   // Статус телефона внизу: два состояния — отключён и подключён. Промежуточные
   // (реклама, подключение) показываются точками, пока линк не поднялся.
-  const uint16_t statusColor = ancs_link_color(linked, st);
+  const uint16_t statusColor = link_status_color(linked, st);
   d.setTextColor(statusColor, TFT_BLACK);
   if (linked)
   {
     hideBusyLine();
     d.drawString("PHONE ON", SCREEN_CENTER_X, NAV_STATUS_Y, 2);
   }
-  else if (st == AncsStatus::Off)
+  else if (st == LinkStatus::Off)
   {
     hideBusyLine();
     d.drawString("PHONE OFF", SCREEN_CENTER_X, NAV_STATUS_Y, 2);
@@ -404,15 +403,15 @@ class NavScreen final : public ui::Screen {
     // View строится не каждый такт: tick() зовётся сотни раз в секунду, а
     // подсказка меняется не чаще раза в секунду. Дешёвый ключ — версия
     // подсказки (растёт на каждый принятый пакет и на её сброс) и состояние линка.
-    const AncsStatus st = ancs_status();
-    AncsPhoneInfo info;
-    const bool linked = ancs_get_connected(info);
+    const LinkStatus st = blelink_status();
+    BleLinkInfo info;
+    const bool linked = blelink_get_info(info) && info.connected;
     const uint32_t gver = nav_version();
     // Фаза точек меняется сама по времени, поэтому её тоже надо заметить, иначе
     // полоса «PHONE» замрёт. Сама фаза — дешёвое поле: если изменилась только
     // она, копировать поля подсказки заново незачем.
     const int8_t phase =
-        (!linked && st != AncsStatus::Off) ? busyDotPhase(f.now) : -1;
+        (!linked && st != LinkStatus::Off) ? busyDotPhase(f.now) : -1;
     // Возраст подсказки — тоже часть картинки (цифры гаснут), поэтому раз в
     // NAV_STALE_MS/8 view пересобирается даже без новых пакетов: сравнение с
     // drawn_ тогда само заметит переход «живое → устаревшее».
@@ -445,7 +444,7 @@ class NavScreen final : public ui::Screen {
   bool drawnValid_ = false;
   bool built_ = false;  // view_ собран хотя бы раз
   uint32_t guideVer_ = 0;
-  AncsStatus status_ = AncsStatus::Off;
+  LinkStatus status_ = LinkStatus::Off;
   bool linked_ = false;
   uint32_t staleCheckedAt_ = 0;
   int8_t dotPhase_ = -1;

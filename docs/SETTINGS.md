@@ -75,8 +75,8 @@
 | NVS: `cfg_rpm_max`, `cfg_rpm_red`, `cfg_cool_*`, `cfg_volt_*`, `cfg_rotation`, `cfg_boot_anim`, `cfg_model` | пользовательские настройки | сделано | Пишутся `src/settings.cpp` по вызову из веб-формы; дефолты — из `config.h`. Старый ключ `cfg_rpm_redline` (граница зелёного) мигрирует в `cfg_rpm_red` = старое + 2000 и удаляется при загрузке |
 | NVS: `cfg_web_enabled` | включён ли Wi-Fi AP | сделано | Переключается кнопкой на экране About, дефолт `false`; применяется `web_set_enabled()` |
 | NVS: `cfg_log_elm` | запись журнала `/elm.log` | сделано | Блок `LOG` в `/settings`, кнопка START/STOP на `/log`, команды `logs`/`log`; дефолт — включено; CSV заездов не зависят. Мастер `cfg_logs` и подканал `cfg_log_nav` убраны вместе с `/nav.log` (2026-12-13); при первом запуске старой прошивки значение мастера пересчитывается в `cfg_log_elm`, а ключ `cfg_logs` удаляется |
-| NVS: `last_phone`, `last_phone_type`, `last_phone_name` | адрес/тип/имя iPhone | нет | Состояние ANCS-подключения, не настройка; сброса нет |
-| ~~`/nav.log`, `/nav`, `/nav-log`~~ | отменены (2026-12-13) | нет | Тексты уведомлений на карту не пишутся: в `/elm.log` остались только длины (`ANCS NOTE ... len=…`), полный набор — `nav dump` по USB |
+| NVS: `last_phone`, `last_phone_type`, `last_phone_name` | остались от ANCS | нет | Код их не читает: канал с телефоном не требует адреса (линк входящий). Ключи можно удалить при следующей миграции |
+| ~~`/nav.log`, `/nav`, `/nav-log`~~ | отменены (2026-12-13) | нет | Строки с телефона на карту целиком не пишутся: в `/elm.log` остались `NAVX ...` и `LINK cmd unknown len=…` |
 | NVS: `log_boot` | счётчик загрузок | нет | Внутреннее |
 | `LOG_ROTATE_BYTES` / хвосты 16 КБ (Serial) и 32 КБ (HTTP) | 1 МБ | нет | Внутренняя работа журнала |
 | HTTP-порт / страницы `/`, `/settings`, `/drag`, `/log` | 80 / корень с кнопками SETTINGS, FUEL CALIBRATION, DRAG LOG и ELM LOG | нет | Работают только пока включён AP; заезды — `/drag-view`, `/drag-csv`, `/drag-delete`, текст журнала — `/elm-log` |
@@ -128,7 +128,7 @@
 `/log` (в том же стиле, строка `Recording: ON/OFF`, кнопка `START/STOP RECORDING`,
 кнопки `VIEW TAIL`, `VIEW FULL LOG`, `DOWNLOAD TAIL`,
 `DOWNLOAD FULL`, `CLEAR LOG`; текст — `/elm-log`, скачивание добавляет `?dl=1`).
-Отдельной страницы журнала навигации больше нет: тексты уведомлений на карту не пишутся.
+Отдельной страницы журнала навигации нет: подсказка приходит командой канала и целиком на карту не пишется — только `NAVX ...` и `LINK cmd unknown len=N` в `/elm.log`.
 Форма отдаётся по адресу `http://192.168.4.1/settings`; поля крупные, с `min`/`max`/`step`,
 удобно тыкать с телефона. POST сохраняет значения, вызывает `settings_normalize()` и
 `ui_settings_changed()`, затем делает редирект на `/settings?saved=1` (PRG, чтобы обновление

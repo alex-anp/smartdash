@@ -2,20 +2,20 @@
  * USB Serial: разбор команд и их печать.
  *
  * Здесь только «человеческая» часть консоли — глаголы `log`, `trip`, `fuel`,
- * `view`, `sd`, подсказка и диспетчеризация в чужие обработчики (`sim`, `nav`,
+ * `view`, `sd`, подсказка и диспетчеризация в чужие обработчики (`sim`, `link`,
  * `scr`). Политика хранения (когда открывать журнал, что считать пропажей
  * карты, как ротировать) осталась в storage.cpp: консоль её только вызывает.
  *
  * Разрез сделан ради зависимостей. До него storage.cpp включал восемь
- * заголовков проекта (ancs, elm327, fuel_model, screenshot, settings, sim,
- * trip, ui) — все ради этого файла, и любая правка UI тянула пересборку
- * хранилища. Теперь хранилищу нужны только config.h и perf.h.
+ * заголовков проекта (elm327, fuel_model, screenshot, settings, sim, trip,
+ * ui) — все ради этого файла, и любая правка UI тянула пересборку хранилища.
+ * Теперь хранилищу нужны только config.h и perf.h.
  *
- * Глаголы `nav ...` разбирает src/ancs_cli.cpp (ancs_cli_handle_line()), а не
- * этот файл и не lib/ancs: `nav` — часть консоли прибора, а библиотека должна
- * знать только про BLE и кольцо уведомлений. Готовые ветки диспетчеризуются
- * здесь, потому что поток Serial читается одним обработчиком — иначе строки
- * перехватывались бы пополам между двумя читателями Serial.
+ * Глагол `link ...` разбирает src/blelink_cli.cpp (blelink_cli_handle_line()), а
+ * не этот файл и не lib/blelink: `link` — часть консоли прибора, а библиотека
+ * должна знать только про BLE, кольца и характеристики. Готовые ветки
+ * диспетчеризуются здесь, потому что поток Serial читается одним обработчиком —
+ * иначе строки перехватывались бы пополам между двумя читателями Serial.
  */
 #include "serial_cli.h"
 
@@ -27,7 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "ancs_cli.h"
+#include "blelink_cli.h"
 #include "elm327.h"
 #include "fuel_model.h"
 #include "screenshot.h"
@@ -109,9 +109,9 @@ static void printTripStats() {
 
 // Неблокирующий разбор команд из USB Serial: verb [arg].
 void serial_cli_loop() {
-  // 512 байт: команды 'nav note' несут кириллицу в UTF-8 (2 байта на символ),
-  // и 128-байтового буфера не хватало — строка отбрасывалась молча, как
-  // «Unknown command».
+  // 512 байт: строка `sim` и будущие команды с UTF-8 (2 байта на символ)
+  // укладываются с запасом, а 128-байтового буфера не хватало — строка
+  // отбрасывалась молча, как «Unknown command».
   static char line[512];
   static size_t len = 0;
 
@@ -131,9 +131,9 @@ void serial_cli_loop() {
 
       // Тестовый режим читает тот же поток, поэтому 'sim ...' разбирается
       // здесь, а не отдельным читателем Serial (иначе строки перехватывались
-      // бы пополам между двумя обработчиками). ANCS-команды 'nav ...' — там же.
+      // бы пополам между двумя обработчиками). Команды канала 'link ...' — там же.
       if (sim_handle_line(line)) continue;
-      if (ancs_cli_handle_line(line)) continue;
+      if (blelink_cli_handle_line(line)) continue;
       if (screenshot_handle_line(line)) continue;
 
       char verb[16] = {0};
@@ -228,7 +228,8 @@ void serial_cli_loop() {
         Serial.println("Commands: log, log all, log on|off, clear, "
                        "sd - card state, boot - reset reason, "
                        "sim (rpm/spd/coolant/volt), sim off, trip [reset], "
-                       "fuel [k=1.34|reset], nav help, view <screen>, scr - screenshot");
+                       "fuel [k=1.34|reset], link help, view <screen>, "
+                       "scr - screenshot");
       } else {
         Serial.println("Unknown command. Type 'help'.");
       }
