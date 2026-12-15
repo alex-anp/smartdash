@@ -60,7 +60,7 @@ uint16_t elm_link_color(bool linked, ElmStatus st) {
   return st == ElmStatus::Idle ? UI_LABEL : TFT_ORANGE;
 }
 
-// Идёт попытка поднять линк: в этот момент рядом со статусом крутятся точки.
+// Идёт попытка поднять линк: в этот момент рядом со статусом горят сегменты.
 bool elm_busy(ElmStatus st) {
   return st == ElmStatus::Scanning || st == ElmStatus::Connecting ||
          st == ElmStatus::Initializing;
@@ -112,8 +112,8 @@ struct ElmView {
   uint8_t status = 0;       // ElmStatus числом
   bool linked = false;
   bool phoneHolds = false;  // радио у канала с телефоном
-  bool busy = false;        // идёт попытка: вместо текста мигают точки
-  int8_t dotPhase = -1;
+  bool busy = false;        // идёт попытка: рядом с текстом горят сегменты
+  int8_t busyPhase = -1;
   uint32_t upSec = 0;       // время линка: меняется раз в секунду
   char statusText[48] = {};
   ElmConnectedInfo info{};
@@ -121,9 +121,9 @@ struct ElmView {
   ElmScanEntry entries[ELM_LIST_COUNT] = {};
 };
 
-// Сравнение без фазы точек: по нему видно, что кадр отличается только
-// миганием, и тогда перерисовывается одна полоса, а не весь экран (~50 мс).
-bool sameElmViewExceptDots(const ElmView& a, const ElmView& b) {
+// Сравнение без фазы: по нему видно, что кадр отличается только зажиганием
+// сегментов, и тогда перерисовывается их группа, а не весь экран (~50 мс).
+bool sameElmViewExceptBusy(const ElmView& a, const ElmView& b) {
   if (a.status != b.status || a.linked != b.linked ||
       a.phoneHolds != b.phoneHolds || a.busy != b.busy || a.upSec != b.upSec ||
       strcmp(a.statusText, b.statusText) != 0 || a.count != b.count)
@@ -145,7 +145,7 @@ bool sameElmViewExceptDots(const ElmView& a, const ElmView& b) {
 }
 
 bool sameElmView(const ElmView& a, const ElmView& b) {
-  return a.dotPhase == b.dotPhase && sameElmViewExceptDots(a, b);
+  return a.busyPhase == b.busyPhase && sameElmViewExceptBusy(a, b);
 }
 
 // Собрать view. Статусный текст склеивается здесь, а не в рисовании: address
@@ -162,7 +162,7 @@ ElmView elm_view(uint32_t now) {
                                                : elm_status_text(st));
   snprintf(v.statusText, sizeof(v.statusText), "%s", text.c_str());
   v.busy = !v.linked && !v.phoneHolds && elm_busy(st);
-  v.dotPhase = v.busy ? busyDotPhase(now) : -1;
+  v.busyPhase = v.busy ? busyPhaseAt(now) : -1;
   if (v.linked)
     v.upSec = (now - v.info.sinceMs) / 1000;
   else
@@ -177,10 +177,10 @@ ElmView elm_view(uint32_t now) {
 void draw_elm_screen(const ElmView* prev, const ElmView& v) {
   auto& d = g();
 
-  // Изменилась только фаза точек — перерисовываем полосу, текст не трогаем.
-  if (prev && prev->dotPhase >= 0 && v.dotPhase >= 0 &&
-      prev->dotPhase != v.dotPhase && sameElmViewExceptDots(*prev, v)) {
-    drawBusyDotsOnly(v.dotPhase);
+  // Изменилась только фаза — перерисовываем сегменты, текст не трогаем.
+  if (prev && prev->busyPhase >= 0 && v.busyPhase >= 0 &&
+      prev->busyPhase != v.busyPhase && sameElmViewExceptBusy(*prev, v)) {
+    drawBusySegmentsOnly(v.busyPhase);
     flushDirty();
     return;
   }
@@ -195,7 +195,7 @@ void draw_elm_screen(const ElmView* prev, const ElmView& v) {
   const bool phoneHolds = v.phoneHolds;
   const uint16_t statusColor = elm_link_color(linked, st);
   if (v.busy) {
-    drawBusyLine(d, v.statusText, 62, statusColor, v.dotPhase);
+    drawBusyLine(d, v.statusText, 62, statusColor, v.busyPhase);
   } else {
     hideBusyLine();
     d.setTextDatum(lgfx::middle_center);
@@ -268,7 +268,7 @@ void draw_elm_screen(const ElmView* prev, const ElmView& v) {
 }
 
 // Экраны телефона и ELM Monitor обновляются при изменении view, а не по
-// таймеру: точки «идёт попытка» стали полем view, а полный кадр здесь стоит
+// таймеру: сегменты «идёт попытка» стали полем view, а полный кадр здесь стоит
 // ~50 мс, поэтому по расписанию его собирать незачем. Период ниже — частота
 // пересборки view (RSSI и список скана), а не кадра: кадр по-прежнему только
 // когда картинка изменилась.
@@ -309,13 +309,13 @@ class ElmScreen final : public ui::Screen {
     const bool linked = elm_is_connected();
     const bool holds = elm_is_paused();
     const int8_t phase =
-        (!linked && !holds && elm_busy(st)) ? busyDotPhase(f.now) : -1;
+        (!linked && !holds && elm_busy(st)) ? busyPhaseAt(f.now) : -1;
     const uint32_t upSec = linked ? f.now / 1000 : 0;
     if (built_ && st == status_ && linked == linked_ && holds == holds_ &&
         upSec == upSec_ && f.now - builtAt_ < ELM_REFRESH_MS) {
-      // Изменилась только фаза точек: список скана и данные линка не трогаем.
-      view_.dotPhase = phase;
-      dotPhase_ = phase;
+      // Изменилась только фаза: список скана и данные линка не трогаем.
+      view_.busyPhase = phase;
+      busyPhase_ = phase;
       return;
     }
     view_ = elm_view(f.now);
@@ -324,7 +324,7 @@ class ElmScreen final : public ui::Screen {
     status_ = st;
     linked_ = linked;
     holds_ = holds;
-    dotPhase_ = phase;
+    busyPhase_ = phase;
     upSec_ = upSec;
   }
   void frame(const ui::Frame&) override {
@@ -343,7 +343,7 @@ class ElmScreen final : public ui::Screen {
   ElmStatus status_ = ElmStatus::Idle;
   bool linked_ = false;
   bool holds_ = false;
-  int8_t dotPhase_ = -1;
+  int8_t busyPhase_ = -1;
   uint32_t upSec_ = 0;
 };
 

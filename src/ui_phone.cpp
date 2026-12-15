@@ -24,14 +24,14 @@ namespace {
 constexpr UiRect PHONE_BTN = {90, 94, 180, 28};
 
 // Что видно в окне подключения к телефону: режим канала, состояние линка и
-// данные подключения. Точки мигают только пока идёт попытка — их фаза тоже
+// данные подключения. Сегменты горят только пока идёт попытка — их фаза тоже
 // часть view.
 struct PhoneView {
   bool on = false;        // режим канала включён
   uint8_t status = 0;     // LinkStatus числом
   bool linked = false;
   bool busy = false;
-  int8_t dotPhase = -1;
+  int8_t busyPhase = -1;
   uint32_t upSec = 0;     // время линка
   uint32_t rx = 0;        // принято команд
   uint32_t tx = 0;        // отправлено событий
@@ -43,7 +43,7 @@ struct PhoneView {
   char state[BLELINK_STATE_MAX] = {};
 };
 
-bool samePhoneViewExceptDots(const PhoneView& a, const PhoneView& b) {
+bool samePhoneViewExceptBusy(const PhoneView& a, const PhoneView& b) {
   return a.on == b.on && a.status == b.status && a.linked == b.linked &&
          a.busy == b.busy && a.upSec == b.upSec && a.rx == b.rx &&
          a.tx == b.tx && a.drop == b.drop && a.mtu == b.mtu &&
@@ -52,7 +52,7 @@ bool samePhoneViewExceptDots(const PhoneView& a, const PhoneView& b) {
 }
 
 bool samePhoneView(const PhoneView& a, const PhoneView& b) {
-  return a.dotPhase == b.dotPhase && samePhoneViewExceptDots(a, b);
+  return a.busyPhase == b.busyPhase && samePhoneViewExceptBusy(a, b);
 }
 
 PhoneView phone_view(uint32_t now) {
@@ -64,7 +64,7 @@ PhoneView phone_view(uint32_t now) {
   v.status = (uint8_t)st;
   v.linked = info.connected;
   v.busy = v.on && !v.linked && link_busy(st);
-  v.dotPhase = v.busy ? busyDotPhase(now) : -1;
+  v.busyPhase = v.busy ? busyPhaseAt(now) : -1;
   v.rx = info.rxCount;
   v.tx = info.txCount;
   v.drop = info.txDropped;
@@ -97,11 +97,11 @@ void draw_phone_screen(const PhoneView* prev, const PhoneView& v)
 {
   auto &d = g();
 
-  // Изменились только мигающие точки — перерисовываем их полосу, а не весь
-  // экран: полный кадр здесь стоит ~50 мс, а фаза меняется каждые 260 мс.
-  if (prev && prev->dotPhase >= 0 && v.dotPhase >= 0 &&
-      prev->dotPhase != v.dotPhase && samePhoneViewExceptDots(*prev, v)) {
-    drawBusyDotsOnly(v.dotPhase);
+  // Изменились только сегменты — перерисовываем их группу, а не весь экран:
+  // полный кадр здесь стоит ~50 мс, а фаза меняется каждые 260 мс.
+  if (prev && prev->busyPhase >= 0 && v.busyPhase >= 0 &&
+      prev->busyPhase != v.busyPhase && samePhoneViewExceptBusy(*prev, v)) {
+    drawBusySegmentsOnly(v.busyPhase);
     flushDirty();
     return;
   }
@@ -116,8 +116,8 @@ void draw_phone_screen(const PhoneView* prev, const PhoneView& v)
   if (v.busy)
   {
     // Единственный признак «процесс жив» на этом экране: текст меняется редко,
-    // а точки идут по общему индикатору.
-    drawBusyLine(d, link_status_text(st), 74, statusColor, v.dotPhase);
+    // а сегменты идут по общему индикатору.
+    drawBusyLine(d, link_status_text(st), 74, statusColor, v.busyPhase);
   }
   else
   {
@@ -207,20 +207,20 @@ class PhoneScreen final : public ui::Screen {
     const LinkStatus st = blelink_status();
     const bool on = blelink_is_enabled();
     const int8_t phase = (on && st != LinkStatus::Connected && link_busy(st))
-                             ? busyDotPhase(f.now)
+                             ? busyPhaseAt(f.now)
                              : -1;
     const uint32_t upSec = f.now / 1000;
     if (built_ && st == status_ && on == on_ && upSec == upSec_) {
-      // Изменилась только фаза точек: снимок канала переспрашивать не надо.
-      view_.dotPhase = phase;
-      dotPhase_ = phase;
+      // Изменилась только фаза: снимок канала переспрашивать не надо.
+      view_.busyPhase = phase;
+      busyPhase_ = phase;
       return;
     }
     view_ = phone_view(f.now);
     built_ = true;
     status_ = st;
     on_ = on;
-    dotPhase_ = phase;
+    busyPhase_ = phase;
     upSec_ = upSec;
   }
   void frame(const ui::Frame&) override {
@@ -237,7 +237,7 @@ class PhoneScreen final : public ui::Screen {
   bool built_ = false;
   LinkStatus status_ = LinkStatus::Off;
   bool on_ = false;
-  int8_t dotPhase_ = -1;
+  int8_t busyPhase_ = -1;
   uint32_t upSec_ = 0;
 };
 

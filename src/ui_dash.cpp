@@ -67,14 +67,14 @@ struct DashView {
   int coolant_c = COOLANT_NO_DATA;
   uint16_t volt_dv = 0;   // десятые вольта: цифра показывает именно их
   uint8_t link = 0;       // LinkIndicator числом
-  int8_t dotPhase = -1;   // фаза точек статуса, -1 — точек нет
+  int8_t busyPhase = -1;   // сколько сегментов статуса зажжено, -1 — нет
   bool sweep = false;     // идёт стартовая анимация: кадр выводится целиком
 };
 
 bool sameDashView(const DashView& a, const DashView& b) {
   return a.rpm == b.rpm && a.speed == b.speed && a.coolant_c == b.coolant_c &&
          a.volt_dv == b.volt_dv && a.link == b.link &&
-         a.dotPhase == b.dotPhase && a.sweep == b.sweep;
+         a.busyPhase == b.busyPhase && a.sweep == b.sweep;
 }
 
 // Сглаживание оборотов живёт здесь, а не в рисовании: стрелка должна двигаться
@@ -100,10 +100,10 @@ DashView dash_view(uint32_t now, bool freshStatic) {
   v.coolant_c = cur.coolant_c;
   v.volt_dv = (uint16_t)constrain((int)lroundf(cur.volt * 10.0f), 0, 199);
   v.link = (uint8_t)linkIndicator();
-  // Точки мигают только пока идёт попытка поднять линк, поэтому фаза — часть
-  // view: differ перерисует полосу, а не весь нижний блок.
-  v.dotPhase = linkIndicator() == LinkIndicator::Busy
-                   ? busyDotPhase(now)
+  // Сегменты горят только пока идёт попытка поднять линк, поэтому фаза — часть
+  // view: differ перерисует группу, а не весь нижний блок.
+  v.busyPhase = linkIndicator() == LinkIndicator::Busy
+                   ? busyPhaseAt(now)
                    : -1;
   v.sweep = !sweep_done;
   return v;
@@ -130,12 +130,12 @@ void draw_dash_screen(const DashView* prev, const DashView& v) {
       prev->link != v.link;
   if (bottomChanged)
     draw_bottom(v.coolant_c, (float)v.volt_dv / 10.0f, (LinkIndicator)v.link,
-                v.dotPhase < 0 ? 0 : v.dotPhase);
-  // Смена фазы точек — только полоса точек: текст «ELM» не перерисовывается,
+                v.busyPhase < 0 ? 0 : v.busyPhase);
+  // Смена фазы — только группа сегментов: текст «ELM» не перерисовывается,
   // иначе он мигал бы на каждой смене.
-  else if (prev && prev->dotPhase >= 0 && v.dotPhase >= 0 &&
-           prev->dotPhase != v.dotPhase)
-    drawBusyDotsOnly(v.dotPhase);
+  else if (prev && prev->busyPhase >= 0 && v.busyPhase >= 0 &&
+           prev->busyPhase != v.busyPhase)
+    drawBusySegmentsOnly(v.busyPhase);
 
   flushDirty();
 }
@@ -154,7 +154,7 @@ class DashScreen final : public ui::Screen {
   }
   void frame(const ui::Frame&) override {
     // Ничего не изменилось — кадр не выводится вовсе. Разница по одному полю
-    // (например, точке статуса) уже перерисовывается кусками внутри.
+    // (например, сегментам статуса) уже перерисовывается кусками внутри.
     if (drawnValid_ && sameDashView(drawn_, view_)) return;
     draw_dash_screen(drawnValid_ ? &drawn_ : nullptr, view_);
     drawn_ = view_;

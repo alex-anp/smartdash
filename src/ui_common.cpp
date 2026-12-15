@@ -15,6 +15,7 @@
 #include <string.h>
 
 #include "battery_icon.h"
+#include "busy_dots.h"
 #include "config.h"
 #include "elm327.h"
 #include "font_digits.h"
@@ -132,95 +133,90 @@ void flushDirty() {
   ui::end_frame();
 }
 
-// Индикатор «идёт попытка»: строка статуса и три точки справа от неё. Активная
-// точка считается от millis(), а не от перерисовки экрана, поэтому на Dash, ELM
-// Monitor, Nav и Phone индикатор мигает одинаково. У промежуточных состояний
-// (скан, подключение, инициализация) текст один и тот же, а точки показывают,
-// что процесс жив.
-constexpr uint32_t DOT_PERIOD_MS = 260;
-constexpr int DOT_STEP = 14;   // шаг между центрами точек
-constexpr int DOT_R = 4;       // радиус активной точки
-constexpr int DOT_GAP = 10;    // от правого края текста до первой точки
-// Полоса стирания под точки: от левого края первой до правого края третьей.
-constexpr int DOTS_W = DOT_STEP * 2 + DOT_R * 2;
-constexpr int DOTS_H = DOT_R * 2 + 2;
+// Индикатор «идёт попытка»: строка статуса и три сегмента справа от неё.
+// Сегменты зажигаются по одному слева направо — погашены все, горит первый,
+// первый со вторым, все три, — и цикл начинается заново. Фаза считается от
+// millis(), а не от перерисовки экрана, поэтому на Dash, ELM Monitor, Nav и
+// Phone индикатор идёт одинаково. У промежуточных состояний (скан, подключение,
+// инициализация) текст один и тот же, а сегменты показывают, что процесс жив.
+constexpr uint32_t BUSY_STEP_MS = 260;
+constexpr int BUSY_GAP = 9;    // от правого края текста до группы сегментов
+// Фаза — это число зажжённых сегментов: 0 (все погашены), 1, 2, 3.
+constexpr int BUSY_PHASES = BUSY_DOTS_COUNT + 1;
 
-// Фаза точек — часть view, а не скрытое состояние: экран считает её из времени
-// такта (Frame::now), поэтому differ видит смену фазы как обычное поле картинки.
-// -1 — точек нет.
-int8_t busyDotPhase(uint32_t now) {
-  return (int8_t)((now / DOT_PERIOD_MS) % 3);
+// Фаза сегментов — часть view, а не скрытое состояние: экран считает её из
+// времени такта (Frame::now), поэтому differ видит смену фазы как обычное поле
+// картинки. -1 — индикатора нет.
+int8_t busyPhaseAt(uint32_t now) {
+  return (int8_t)((now / BUSY_STEP_MS) % BUSY_PHASES);
 }
 
-// Что уже выведено на панель: по этой записи экран перерисовывает только полосу
-// с точками при смене фазы, не собирая кадр целиком (полный кадр ELM Monitor
+// Что уже выведено на панель: по этой записи экран перерисовывает только группу
+// сегментов при смене фазы, не собирая кадр целиком (полный кадр ELM Monitor
 // стоит ~50 мс). Геометрия запоминается, а не пересчитывается: текст к этому
-// моменту может быть уже другим. Экрана здесь нет намеренно: точки трогает
+// моменту может быть уже другим. Экрана здесь нет намеренно: сегменты трогает
 // только тот экран, который их нарисовал, а чужие экраны зовут hideBusyLine().
 struct BusyLine {
   bool shown = false;
+  int x = 0;          // левый верхний угол группы сегментов
   int y = 0;
   uint16_t color = 0;
-  int cx = 0;      // центр средней точки
   int8_t phase = -1;  // фаза, выведенная на панель
 };
 static BusyLine busyLine;
 
-// Центр средней из трёх точек: группа стоит вплотную к правому краю текста
-// шириной textW. Ширина меряется Font2, поэтому точки не уезжают от строки.
-static int busyDotsCenter(int textW) {
-  return SCREEN_CENTER_X + textW / 2 + DOT_GAP + DOT_R + DOT_STEP;
-}
+// Текстовая маска определена ниже, в блоке иконок.
+static void draw_mask(lgfx::LGFX_Device& d, int x0, int y0, int w, int h,
+                      const char* const* rows, uint16_t color);
 
-// Три точки вокруг центра cx: активна одна, по фазе.
-// Один примитив на все экраны, поэтому мигание везде одинаковое.
-static void drawBusyDots(lgfx::LGFX_Device& d, int cx, int y, uint16_t color, int phase) {
-  for (int i = 0; i < 3; i++) {
-    const bool lit = i == phase;
-    d.fillCircle(cx + (i - 1) * DOT_STEP, y, lit ? DOT_R : DOT_R - 1,
-                 lit ? color : UI_DIM);
+// Группа сегментов в левом верхнем углу (x, y): погашенная основа, поверх неё —
+// зажжённые по фазе. Основа из той же маски, поэтому контуры сегментов не
+// сдвигаются, когда они гаснут.
+static void drawBusySegments(lgfx::LGFX_Device& d, int x, int y, uint16_t color,
+                             int phase) {
+  draw_mask(d, x, y, BUSY_DOTS_W, BUSY_DOTS_H, BUSY_DOTS_ROWS, UI_DIM);
+  for (int i = 0; i < phase && i < BUSY_DOTS_COUNT; i++) {
+    draw_mask(d, x, y, BUSY_DOTS_W, BUSY_DOTS_H, BUSY_DOTS_SEGMENT_ROWS[i], color);
   }
 }
 
 // Единственная функция индикатора «идёт попытка»: текст по центру экрана и три
-// точки сразу за его правым краем. Фаза приходит полем view, поэтому экран сам
-// решает, когда её менять, и перерисовка полосы тоже принадлежит ему.
+// сегмента сразу за его правым краем. Фаза приходит полем view, поэтому экран
+// сам решает, когда её менять, и перерисовка группы тоже принадлежит ему.
 //
 // Геометрия запоминается для частичной перерисовки: смену фазы делает
-// drawBusyDotsOnly(), и рисовать ради неё весь экран не нужно.
+// drawBusySegmentsOnly(), и рисовать ради неё весь экран не нужно.
 void drawBusyLine(lgfx::LGFX_Device& d, const char* text, int y, uint16_t color,
                   int phase) {
   const int textW = d.textWidth(text, &fonts::Font2);
-  const int cx = busyDotsCenter(textW);
+  const int x = SCREEN_CENTER_X + textW / 2 + BUSY_GAP;
   d.setTextDatum(lgfx::middle_center);
   d.setTextColor(color, TFT_BLACK);
   d.drawString(text, SCREEN_CENTER_X, y, 2);
-  drawBusyDots(d, cx, y, color, phase);
+  drawBusySegments(d, x, y - BUSY_DOTS_H / 2, color, phase);
   // Кадр для карусели рисуется в задний спрайт, но запись описывает экран,
-  // который в него нарисован. Пока кадр едет, точки не трогаются; после обмена
-  // спрайтов кэши сбрасываются и строка рисуется заново.
+  // который в него нарисован. Пока кадр едет, сегменты не трогаются; после
+  // обмена спрайтов кэши сбрасываются и строка рисуется заново.
   busyLine.shown = true;
-  busyLine.y = y;
+  busyLine.x = x;
+  busyLine.y = y - BUSY_DOTS_H / 2;
   busyLine.color = color;
-  busyLine.cx = cx;
   busyLine.phase = (int8_t)phase;
 }
 
-// Экран перерисован целиком или перешёл в состояние без точек: запись о
+// Экран перерисован целиком или перешёл в состояние без сегментов: запись о
 // нарисованной строке больше не описывает панель.
 void hideBusyLine() { busyLine.shown = false; }
 
-// Смена фазы: перерисовываем только полосу точек, текст не трогаем — иначе он
-// мигал бы на каждой смене. Вызывается экраном, который владеет строкой.
-void drawBusyDotsOnly(int phase) {
+// Смена фазы: перерисовываем только группу сегментов, текст не трогаем — иначе
+// он мигал бы на каждой смене. Вызывается экраном, который владеет строкой.
+void drawBusySegmentsOnly(int phase) {
   if (!busyLine.shown || busyLine.phase == phase) return;
   auto& d = g();
-  const int x0 = busyLine.cx - DOT_STEP - DOT_R;
-  const int y0 = busyLine.y - DOT_R - 1;
-  d.fillRect(x0, y0, DOTS_W, DOTS_H, TFT_BLACK);
-  drawBusyDots(d, busyLine.cx, busyLine.y, busyLine.color, phase);
+  d.fillRect(busyLine.x, busyLine.y, BUSY_DOTS_W, BUSY_DOTS_H, TFT_BLACK);
+  drawBusySegments(d, busyLine.x, busyLine.y, busyLine.color, phase);
   busyLine.phase = (int8_t)phase;
-  addDirtyRect(x0, y0, DOTS_W, DOTS_H);
+  addDirtyRect(busyLine.x, busyLine.y, BUSY_DOTS_W, BUSY_DOTS_H);
 }
 
 // Ограничивающий прямоугольник участка кольца rIn..rOut между двумя углами.
@@ -739,7 +735,7 @@ static void draw_bottom_content(lgfx::LGFX_Device& d, int coolant_c, float volt,
 // Состояние линка приходит из фасада ELM (linkIndicator()), а не из снимка
 // данных: связь с OBD и значения PID — разные вещи, и склеивать их в одно поле
 // снимка нельзя, иначе копия живёт своей жизнью.
-static void draw_elm_status(LinkIndicator link, int dotPhaseValue) {
+static void draw_elm_status(LinkIndicator link, int busyPhaseValue) {
   auto& d = g();
   if (link == LinkIndicator::Ok) {
     hideBusyLine();
@@ -757,7 +753,7 @@ static void draw_elm_status(LinkIndicator link, int dotPhaseValue) {
   }
   else
   {
-    drawBusyLine(d, "ELM", STATUS_Y, TFT_ORANGE, dotPhaseValue);
+    drawBusyLine(d, "ELM", STATUS_Y, TFT_ORANGE, busyPhaseValue);
   }
 }
 
@@ -795,9 +791,9 @@ uint16_t intake_status_color(int intake_c) {
 // Нижний блок: рамка/фон по варианту сборки и содержимое с цветами своего
 // варианта. Вариант 0 — LCD: чёрные сегменты на оранжевой подсветке; вариант 1 —
 // LED: оранжевые активные сегменты на чёрном фоне, иконки красятся по порогам.
-// Линк и фаза точек приходят параметрами: они часть view, а не читаются заново
-// в середине отрисовки.
-void draw_bottom(int coolant_c, float volt, LinkIndicator link, int dotPhaseValue) {
+// Линк и фаза сегментов приходят параметрами: они часть view, а не читаются
+// заново в середине отрисовки.
+void draw_bottom(int coolant_c, float volt, LinkIndicator link, int busyPhaseValue) {
   auto& d = g();
 #if SMARTDASH_BOTTOM_STYLE == 1
   d.fillRect(BOTTOM_X, BOTTOM_Y, BOTTOM_W, BOTTOM_H, TFT_BLACK);
@@ -805,7 +801,7 @@ void draw_bottom(int coolant_c, float volt, LinkIndicator link, int dotPhaseValu
   draw_lcd_frame(d);
 #endif
   addDirtyRect(BOTTOM_X, BOTTOM_Y, BOTTOM_W, BOTTOM_H);
-  // Полоса статуса ELM стирается целиком: в ней меняются и текст, и точки.
+  // Полоса статуса ELM стирается целиком: в ней меняются и текст, и сегменты.
   d.fillRect(STATUS_CLEAR_X, STATUS_CLEAR_Y, STATUS_CLEAR_W, STATUS_CLEAR_H, TFT_BLACK);
   addDirtyRect(STATUS_CLEAR_X, STATUS_CLEAR_Y, STATUS_CLEAR_W, STATUS_CLEAR_H);
 
@@ -817,12 +813,12 @@ void draw_bottom(int coolant_c, float volt, LinkIndicator link, int dotPhaseValu
   draw_bottom_content(d, coolant_c, volt, TFT_BLACK, LCD_SEG_OFF_COLOR,
                       TFT_BLACK, TFT_BLACK, TFT_BLACK);
 #endif
-  draw_elm_status(link, dotPhaseValue);
+  draw_elm_status(link, busyPhaseValue);
 }
 
 // Заголовок экрана: чёрный фон, белая надпись по центру. Так начинается
 // каждый полноэкранный вид, кроме Dash и Diag со своей графикой. Заливка
-// стирает и полосу точек, поэтому запись о ней больше не описывает панель.
+// стирает и группу сегментов, поэтому запись о ней больше не описывает панель.
 void screenHeader(lgfx::LGFX_Device& d, const char* title, int y, int scale) {
   d.fillScreen(TFT_BLACK);
   hideBusyLine();
@@ -901,7 +897,7 @@ uint16_t link_status_color(bool linked, LinkStatus st) {
   return st == LinkStatus::Off ? UI_LABEL : TFT_ORANGE;
 }
 
-// Идёт попытка поднять линк: рядом со статусом телефона крутятся точки.
+// Идёт попытка поднять линк: рядом со статусом телефона горят сегменты.
 bool link_busy(LinkStatus st) {
   return st == LinkStatus::WaitRadio || st == LinkStatus::Advertising;
 }

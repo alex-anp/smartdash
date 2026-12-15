@@ -27,11 +27,11 @@ namespace ui {
 namespace internal {
 
 // --- Общие цвета интерфейса ---
-// Подписи и неактивные элементы, линии-разделители, погашенные точки статуса.
+// Подписи и неактивные элементы, линии-разделители, погашенные сегменты статуса.
 // Одинаковы на всех экранах.
 constexpr uint16_t UI_LABEL = 0x8410;   // мелкие подписи и служебный текст
 constexpr uint16_t UI_SUBTLE = 0xC618;  // вторичный текст: адреса, счётчики, кнопки
-constexpr uint16_t UI_DIM = 0x4208;     // неактивные сегменты и точки
+constexpr uint16_t UI_DIM = 0x4208;     // неактивные сегменты
 constexpr uint16_t UI_RULE = 0x2104;    // линии-разделители
 constexpr uint16_t UI_FRAME = 0x1082;   // рамка экрана, фон неактивных строк
 constexpr uint16_t UI_OK_BG = 0x0420;   // тёмно-зелёный фон активного элемента
@@ -112,7 +112,7 @@ ui::Id screen();
 // connected, поэтому Dash не может показать «ELM OK», когда транспорта уже нет,
 // и наоборот. Тестовый режим `sim` имитирует подключённый адаптер.
 enum class LinkIndicator : uint8_t {
-  Busy,  // адаптера нет, идёт поиск: мигающие точки
+  Busy,  // адаптера нет, идёт поиск: зажигающиеся сегменты
   Ok,    // линк есть и инициализация завершена
   Off    // радио отдано телефону (elm_is_paused)
 };
@@ -132,14 +132,14 @@ void addDirtyRect(int x, int y, int w, int h);
 void flushDirty();
 
 // --- Индикатор «идёт попытка» ---
-// Фаза точек — часть view, а не скрытое состояние: экран считает её из времени
-// такта (Frame::now), поэтому differ видит смену фазы как обычное поле картинки.
-// -1 — точек нет.
-int8_t busyDotPhase(uint32_t now);
+// Фаза — поле view, а не скрытое состояние: экран считает её из времени такта
+// (Frame::now), поэтому differ видит смену фазы как обычное поле картинки.
+// Фаза — число зажжённых сегментов (0…3), -1 — индикатора нет.
+int8_t busyPhaseAt(uint32_t now);
 void drawBusyLine(lgfx::LGFX_Device& d, const char* text, int y, uint16_t color,
                   int phase);
 void hideBusyLine();
-void drawBusyDotsOnly(int phase);
+void drawBusySegmentsOnly(int phase);
 
 // --- Дуга RPM ---
 // Угол из оборотов и цвета зон: единственный источник порогов для главного
@@ -176,9 +176,9 @@ void draw_icon_mask_scaled(lgfx::LGFX_Device& d, int x, int y, int srcW, int src
                            int dst, const char* const* rows, uint16_t color);
 
 // --- Нижний блок Dash ---
-// Температура, напряжение и статус ELM. Линк и фаза точек приходят параметрами:
-// они часть view, а не читаются заново в середине отрисовки.
-void draw_bottom(int coolant_c, float volt, LinkIndicator link, int dotPhaseValue);
+// Температура, напряжение и статус ELM. Линк и фаза сегментов приходят
+// параметрами: они часть view, а не читаются заново в середине отрисовки.
+void draw_bottom(int coolant_c, float volt, LinkIndicator link, int busyPhaseValue);
 // Цвета иконок в LED-варианте — по порогам настроек.
 uint16_t temp_status_color(int coolant_c);
 uint16_t volt_status_color(float volt);
@@ -188,7 +188,7 @@ uint16_t intake_status_color(int intake_c);
 
 // --- Заголовки и текст экранов ---
 // Заголовок экрана: чёрный фон, белая надпись по центру. Заливка стирает и
-// полосу точек, поэтому запись о ней больше не описывает панель.
+// группу сегментов, поэтому запись о ней больше не описывает панель.
 void screenHeader(lgfx::LGFX_Device& d, const char* title, int y, int scale);
 // Декоративная линия-разделитель на экранах (цвет общий для всех).
 void drawRule(lgfx::LGFX_Device& d, int y, int x = 40, int w = 280);

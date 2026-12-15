@@ -34,7 +34,7 @@ namespace {
 struct NavView {
   uint8_t status = 0;   // LinkStatus числом
   bool linked = false;
-  int8_t dotPhase = -1; // фаза точек внизу, -1 — без точек
+  int8_t busyPhase = -1; // сколько сегментов внизу зажжено, -1 — нет
   bool haveGuide = false;
   uint8_t maneuver = 0;  // NavManeuver числом
   uint32_t dist_m = 0;
@@ -44,7 +44,7 @@ struct NavView {
   bool stale = false;  // пакет давно не обновлялся: цифры гаснут до серого
 };
 
-bool sameNavViewExceptDots(const NavView& a, const NavView& b) {
+bool sameNavViewExceptBusy(const NavView& a, const NavView& b) {
   if (a.status != b.status || a.linked != b.linked || a.haveGuide != b.haveGuide ||
       a.stale != b.stale)
     return false;
@@ -56,7 +56,7 @@ bool sameNavViewExceptDots(const NavView& a, const NavView& b) {
 }
 
 bool sameNavView(const NavView& a, const NavView& b) {
-  return a.dotPhase == b.dotPhase && sameNavViewExceptDots(a, b);
+  return a.busyPhase == b.busyPhase && sameNavViewExceptBusy(a, b);
 }
 
 // Сколько подсказка терпит молчание навигатора, прежде чем погаснуть.
@@ -80,9 +80,9 @@ NavView nav_view(uint32_t now) {
   v.status = (uint8_t)st;
   BleLinkInfo info;
   v.linked = blelink_get_info(info) && info.connected;
-  // Индикатор PHONE внизу мигает, пока линк не поднялся и канал не выключен:
-  // точки рисуются во всех промежуточных состояниях, включая рекламу.
-  v.dotPhase = (!v.linked && st != LinkStatus::Off) ? busyDotPhase(now) : -1;
+  // Индикатор PHONE внизу горит, пока линк не поднялся и канал не выключен:
+  // сегменты рисуются во всех промежуточных состояниях, включая рекламу.
+  v.busyPhase = (!v.linked && st != LinkStatus::Off) ? busyPhaseAt(now) : -1;
 
   NavGuidance g = {};
   if (nav_get(g)) {
@@ -283,10 +283,10 @@ void draw_nav_screen(const NavView* prev, const NavView& v)
 {
   auto &d = g();
 
-  // Изменилась только фаза точек внизу — перерисовываем полосу, а не кадр.
-  if (prev && prev->dotPhase >= 0 && v.dotPhase >= 0 &&
-      prev->dotPhase != v.dotPhase && sameNavViewExceptDots(*prev, v)) {
-    drawBusyDotsOnly(v.dotPhase);
+  // Изменилась только фаза внизу — перерисовываем сегменты, а не кадр.
+  if (prev && prev->busyPhase >= 0 && v.busyPhase >= 0 &&
+      prev->busyPhase != v.busyPhase && sameNavViewExceptBusy(*prev, v)) {
+    drawBusySegmentsOnly(v.busyPhase);
     flushDirty();
     return;
   }
@@ -365,7 +365,7 @@ void draw_nav_screen(const NavView* prev, const NavView& v)
   drawRule(d, NAV_RULE_BOTTOM, 60, 240);
 
   // Статус телефона внизу: два состояния — отключён и подключён. Промежуточные
-  // (реклама, подключение) показываются точками, пока линк не поднялся.
+  // (реклама, подключение) показываются сегментами, пока линк не поднялся.
   const uint16_t statusColor = link_status_color(linked, st);
   d.setTextColor(statusColor, TFT_BLACK);
   if (linked)
@@ -381,7 +381,7 @@ void draw_nav_screen(const NavView* prev, const NavView& v)
   else
   {
     drawBusyLine(d, "PHONE", NAV_STATUS_Y, TFT_ORANGE,
-                 v.dotPhase < 0 ? 0 : v.dotPhase);
+                 v.busyPhase < 0 ? 0 : v.busyPhase);
   }
 
   drawSwipeHint(d, "SWIPE UP - PHONE", NAV_HINT_Y);
@@ -407,18 +407,18 @@ class NavScreen final : public ui::Screen {
     BleLinkInfo info;
     const bool linked = blelink_get_info(info) && info.connected;
     const uint32_t gver = nav_version();
-    // Фаза точек меняется сама по времени, поэтому её тоже надо заметить, иначе
-    // полоса «PHONE» замрёт. Сама фаза — дешёвое поле: если изменилась только
+    // Фаза сегментов меняется сама по времени, поэтому её тоже надо заметить,
+    // иначе «PHONE» замрёт. Сама фаза — дешёвое поле: если изменилась только
     // она, копировать поля подсказки заново незачем.
     const int8_t phase =
-        (!linked && st != LinkStatus::Off) ? busyDotPhase(f.now) : -1;
+        (!linked && st != LinkStatus::Off) ? busyPhaseAt(f.now) : -1;
     // Возраст подсказки — тоже часть картинки (цифры гаснут), поэтому раз в
     // NAV_STALE_MS/8 view пересобирается даже без новых пакетов: сравнение с
     // drawn_ тогда само заметит переход «живое → устаревшее».
     const bool staleTick = (f.now - staleCheckedAt_) >= NAV_STALE_MS / 8;
     if (built_ && !staleTick && gver == guideVer_ && st == status_ && linked == linked_) {
-      view_.dotPhase = phase;
-      dotPhase_ = phase;
+      view_.busyPhase = phase;
+      busyPhase_ = phase;
       return;
     }
     staleCheckedAt_ = f.now;
@@ -427,7 +427,7 @@ class NavScreen final : public ui::Screen {
     guideVer_ = gver;
     status_ = st;
     linked_ = linked;
-    dotPhase_ = phase;
+    busyPhase_ = phase;
   }
   // Перерисовка по изменению изображения, а не по таймеру: подсказка и статус
   // входят в view, поэтому differ видит их сам.
@@ -447,7 +447,7 @@ class NavScreen final : public ui::Screen {
   LinkStatus status_ = LinkStatus::Off;
   bool linked_ = false;
   uint32_t staleCheckedAt_ = 0;
-  int8_t dotPhase_ = -1;
+  int8_t busyPhase_ = -1;
 };
 
 }  // namespace
