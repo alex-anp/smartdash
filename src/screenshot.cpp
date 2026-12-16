@@ -11,6 +11,7 @@
 
 #include <Arduino.h>
 #include <ctype.h>
+#include <esp_heap_caps.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -33,6 +34,7 @@ enum class State { Idle, Header, Payload, Footer };
 
 State state = State::Idle;
 const uint8_t* frame = nullptr;
+uint8_t* snapshot = nullptr;
 size_t frameLen = 0;
 size_t frameSent = 0;
 uint32_t crcState = 0;       // незавершённое состояние CRC-32
@@ -84,6 +86,10 @@ size_t writePart(const uint8_t* data, size_t len, size_t& sent) {
 void finish() {
   state = State::Idle;
   frame = nullptr;
+  if (snapshot) {
+    heap_caps_free(snapshot);
+    snapshot = nullptr;
+  }
   frameLen = 0;
   frameSent = 0;
   crcState = 0;
@@ -103,14 +109,25 @@ bool screenshot_handle_line(const char* line) {
   }
 
   int w = 0, h = 0;
-  frame = ui_framebuffer(&w, &h);
-  if (!frame || w <= 0 || h <= 0) {
-    frame = nullptr;
+  const uint8_t* front = ui_framebuffer(&w, &h);
+  if (!front || w <= 0 || h <= 0) {
     Serial.println("Screenshot: no framebuffer (PSRAM sprite unavailable)");
     return true;
   }
 
   frameLen = (size_t)w * (size_t)h * 2u;  // RGB565, по строкам, младший байт первым
+  // Передача порциями идёт отдельными тактами loop(), а UI-задача продолжает
+  // перерисовывать передний спрайт. Снимок в PSRAM замораживает кадр целиком:
+  // иначе скриншот ловил бы полустёртые кадры разных экранов.
+  snapshot = static_cast<uint8_t*>(
+      heap_caps_malloc(frameLen, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  if (!snapshot) {
+    Serial.println("Screenshot: no memory for frame snapshot");
+    frameLen = 0;
+    return true;
+  }
+  memcpy(snapshot, front, frameLen);
+  frame = snapshot;
   frameSent = 0;
   crcState = 0xFFFFFFFFu;
   int rot = gSettings.rotation % 360;

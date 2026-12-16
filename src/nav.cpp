@@ -65,7 +65,7 @@ void clearGuidance(const char* why) {
 
 bool nav_parse_packet(const char* msg, NavGuidance& out) {
   const size_t plen = strlen(NAV_BODY_PREFIX);
-  if (!msg || memcmp(msg, NAV_BODY_PREFIX, plen) != 0) return false;
+  if (!msg || strncmp(msg, NAV_BODY_PREFIX, plen) != 0) return false;
   const char* p = msg + plen;
 
   NavManeuver m;

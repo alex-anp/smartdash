@@ -32,6 +32,13 @@ void console(const char* fmt, ...) {
   Serial.print(line);
 }
 
+static bool wordPrefix(const char* s, const char* word) {
+  const size_t n = strlen(word);
+  if (strncmp(s, word, n) != 0) return false;
+  const char next = s[n];
+  return next == '\0' || next == ' ' || next == '\t';
+}
+
 const char* statusName(uint8_t status) {
   switch (static_cast<LinkStatus>(status)) {
     case LinkStatus::Off: return "off";
@@ -85,7 +92,7 @@ void drainCommands() {
 bool blelink_cli_handle_line(const char* line) {
   if (!line) return false;
   while (*line == ' ') line++;
-  if (strncmp(line, "link", 4) != 0) return false;
+  if (!wordPrefix(line, "link")) return false;
   const char* arg = line + 4;
   while (*arg == ' ' || *arg == '\t') arg++;
 
@@ -118,7 +125,7 @@ bool blelink_cli_handle_line(const char* line) {
     drainCommands();
     return true;
   }
-  if (strncmp(arg, "note", 4) == 0) {
+  if (wordPrefix(arg, "note")) {
     const char* text = arg + 4;
     while (*text == ' ' || *text == '\t') text++;
     // Событие телефону: так проверяется канал без приложения — строка уходит
@@ -130,14 +137,14 @@ bool blelink_cli_handle_line(const char* line) {
     }
     return true;
   }
-  if (strncmp(arg, "state", 5) == 0) {
+  if (wordPrefix(arg, "state")) {
     const char* text = arg + 5;
     while (*text == ' ' || *text == '\t') text++;
     blelink_state_post(text);
     console("LINK: state now \"%s\"\r\n", text);
     return true;
   }
-  if (strncmp(arg, "cmd", 3) == 0) {
+  if (wordPrefix(arg, "cmd")) {
     const char* text = arg + 3;
     while (*text == ' ' || *text == '\t') text++;
     if (!blelink_inject_command(text)) {

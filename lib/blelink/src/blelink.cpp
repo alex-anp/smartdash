@@ -414,6 +414,7 @@ void teardown(const char* why) {
   subConn = 0xFFFF;
   indicatePending = false;
   paramsAsked = false;
+  status = LinkStatus::Advertising;
 }
 
 void handleLinkLost(int reason) {
@@ -456,6 +457,7 @@ void handlePeerUp() {
   connected = true;
   connHandle = h;
   paramsAsked = false;
+  timer.paramFix = millis();
   // Подписка могла прийти раньше, чем задача разобрала CONNECT: iOS подписывается
   // сразу после discovery, а служба задачи просыпается раз в 4 мс. Сброс
   // подписки по любому поводу потерял бы её, и события уходили бы в никуда.
@@ -670,6 +672,7 @@ void applyEnable() {
     timer.serverTry = 0;
     timer.stat = 0;
     timer.alive = 0;
+    timer.paramFix = millis();
     // Флаги колбэков могли остаться от другого линка (ELM327 или прежнего
     // соединения телефона): новый режим начинается с чистого листа, иначе первый
     // такт принял бы мёртвый хендл за входящее подключение телефона.

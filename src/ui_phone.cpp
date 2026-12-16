@@ -202,15 +202,17 @@ class PhoneScreen final : public ui::Screen {
   }
   void tick(const ui::Frame& f) override {
     // Те же дешёвые ворота, что у Elm: phone_view() берёт снимок канала под
-    // мьютексом, а tick() зовётся сотни раз в секунду. Ключ — статус, режим и
-    // время линка раз в секунду; счётчики обновляются вместе с ними.
+    // мьютексом, а tick() зовётся сотни раз в секунду. Ключ — статус, режим,
+    // признак линка и время линка раз в секунду; счётчики обновляются вместе с ними.
     const LinkStatus st = blelink_status();
     const bool on = blelink_is_enabled();
-    const int8_t phase = (on && st != LinkStatus::Connected && link_busy(st))
+    BleLinkInfo info;
+    const bool linked = blelink_get_info(info) && info.connected;
+    const int8_t phase = (on && !linked && link_busy(st))
                              ? busyPhaseAt(f.now)
                              : -1;
     const uint32_t upSec = f.now / 1000;
-    if (built_ && st == status_ && on == on_ && upSec == upSec_) {
+    if (built_ && st == status_ && on == on_ && linked == linked_ && upSec == upSec_) {
       // Изменилась только фаза: снимок канала переспрашивать не надо.
       view_.busyPhase = phase;
       busyPhase_ = phase;
@@ -220,6 +222,7 @@ class PhoneScreen final : public ui::Screen {
     built_ = true;
     status_ = st;
     on_ = on;
+    linked_ = linked;
     busyPhase_ = phase;
     upSec_ = upSec;
   }
@@ -237,6 +240,7 @@ class PhoneScreen final : public ui::Screen {
   bool built_ = false;
   LinkStatus status_ = LinkStatus::Off;
   bool on_ = false;
+  bool linked_ = false;
   int8_t busyPhase_ = -1;
   uint32_t upSec_ = 0;
 };

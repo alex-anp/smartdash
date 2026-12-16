@@ -135,7 +135,7 @@ void handle_log_toggle(const char* redirectUri) {
 // Потоковая отдача журнала порциями: целиком (?all=1) или последние
 // HTTP_TAIL_BYTES. Чтение идёт с карты кусками, в памяти держится один буфер.
 struct LogStream {
-  size_t size;                                          // полный размер файла
+  size_t (*sizeFn)();                                   // полный размер файла
   size_t (*tailStart)(size_t tailBytes);                // начало хвоста
   size_t (*read)(char* dst, size_t len, size_t pos);    // чтение куска
   void (*hold)(bool on);                                // запрет ротации
@@ -179,9 +179,12 @@ void stream_log(const LogStream& log) {
                       String("attachment; filename=\"") + log.downName + "\"");
   }
   // Ротация во время выгрузки сдвинула бы границы prev/cur и оборвала чанки.
+  // Размер и начало хвоста читаются уже под запретом ротации, иначе между
+  // подсчётом и hold() файл успел бы перевернуться.
   log.hold(true);
+  const size_t size = log.sizeFn();
   const size_t start = boolArg("all") ? 0 : log.tailStart(HTTP_TAIL_BYTES);
-  streamChunks(&log, log.size, start, readLogChunk, "text/plain; charset=utf-8");
+  streamChunks(&log, size, start, readLogChunk, "text/plain; charset=utf-8");
   log.hold(false);
 }
 
@@ -1127,7 +1130,7 @@ void web_init() {
     prgRedirect("/log?cleared=1");
   });
   server.on("/elm-log", HTTP_GET, []() {
-    const LogStream log{storage_log_size(), storage_log_tail_start,
+    const LogStream log{storage_log_size, storage_log_tail_start,
                         storage_read_log, storage_hold_log_rotation,
                         boolArg("all") ? "elm-full.log" : "elm-tail.log"};
     stream_log(log);
