@@ -16,6 +16,7 @@
 
 #include "blelink.h"
 #include "nav.h"
+#include "nav_bg.h"
 #include "storage.h"
 
 namespace {
@@ -24,6 +25,15 @@ namespace {
 // не по равенству: за ним идут поля манёвра и чисел.
 bool hasNavPrefix(const char* cmd) {
   return strncmp(cmd, NAV_BODY_PREFIX, strlen(NAV_BODY_PREFIX)) == 0;
+}
+
+// Команда начала кадра фона-карты: `IMG <id> <w> <h> <bytes> <crc32>`.
+bool hasImgPrefix(const char* cmd) {
+  return strlen(cmd) >= 4 &&
+         (cmd[0] == 'I' || cmd[0] == 'i') &&
+         (cmd[1] == 'M' || cmd[1] == 'm') &&
+         (cmd[2] == 'G' || cmd[2] == 'g') &&
+         cmd[3] == ' ';
 }
 
 }  // namespace
@@ -40,7 +50,11 @@ const char* link_cmds_handle(const char* cmd, uint32_t now) {
   // означал бы другую команду.
   if (strcmp(cmd, NAV_END_COMMAND) == 0) {
     nav_end("phone");
+    nav_bg_clear("nav end");
     return "nav end";
+  }
+  if (hasImgPrefix(cmd)) {
+    return nav_bg_apply_command(cmd, now) ? "img start" : "img bad";
   }
   // Неизвестная команда видна в журнале только длиной: канал открыт
   // приложению, и писать чужие строки на карту целиком нельзя.

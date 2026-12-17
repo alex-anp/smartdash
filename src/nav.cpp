@@ -19,6 +19,7 @@
 #include <string.h>
 
 #include "blelink.h"
+#include "nav_bg.h"
 #include "storage.h"
 
 namespace {
@@ -191,10 +192,12 @@ void nav_track() {
   const bool linked = on && blelink_get_info(info) && info.connected;
   if (wasOn && !on) {
     clearGuidance("link off");
+    nav_bg_clear("link off");
   } else if (wasLinked && !linked) {
     // Обрыв линка тоже гасит подсказку сразу: после переподключения состояние
     // навигации неизвестно, а приложение пришлёт новый пакет само.
     clearGuidance("link lost");
+    nav_bg_clear("link lost");
   }
   wasOn = on;
   wasLinked = linked;

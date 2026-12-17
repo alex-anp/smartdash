@@ -70,6 +70,8 @@ void printInfo() {
           (unsigned long)info.rxCount, (unsigned long)info.rxRejected, (unsigned long)info.txCount,
           (unsigned long)info.txDropped, (unsigned long)info.txFailed, (unsigned long)info.txTrunc,
           (unsigned long)info.stateReads);
+  console("LINK img chunks=%lu dropped=%lu\r\n",
+          (unsigned long)info.imgChunks, (unsigned long)info.imgDropped);
   console("LINK state text: %s\r\n", info.state[0] ? info.state : "-");
   // Принятые команды печатает drainCommands(), куда `link info` заходит сразу
   // после этого: текстов на карте нет вовсе, поэтому консоль — единственное

@@ -15,6 +15,7 @@
 #include "config.h"
 #include "nav.h"
 #include "nav_arrows.h"
+#include "nav_bg.h"
 #include "ui_compositor.h"
 
 namespace ui {
@@ -42,11 +43,13 @@ struct NavView {
   uint8_t progress = 0;
   uint32_t remain_m = 0;
   bool stale = false;  // пакет давно не обновлялся: цифры гаснут до серого
+  bool hasBg = false;  // есть фон-карта с телефона
+  uint32_t bgVersion = 0;  // версия фона: меняется — кадр перерисовывается целиком
 };
 
 bool sameNavViewExceptBusy(const NavView& a, const NavView& b) {
   if (a.status != b.status || a.linked != b.linked || a.haveGuide != b.haveGuide ||
-      a.stale != b.stale)
+      a.stale != b.stale || a.hasBg != b.hasBg || a.bgVersion != b.bgVersion)
     return false;
   if (a.haveGuide &&
       (a.maneuver != b.maneuver || a.dist_m != b.dist_m || a.speed != b.speed ||
@@ -83,6 +86,8 @@ NavView nav_view(uint32_t now) {
   // Индикатор PHONE внизу горит, пока линк не поднялся и канал не выключен:
   // сегменты рисуются во всех промежуточных состояниях, включая рекламу.
   v.busyPhase = (!v.linked && st != LinkStatus::Off) ? busyPhaseAt(now) : -1;
+  v.hasBg = nav_bg_available();
+  v.bgVersion = nav_bg_version();
 
   NavGuidance g = {};
   if (nav_get(g)) {
@@ -279,7 +284,7 @@ void draw_nav_badge(lgfx::LGFX_Device& d, int cx, int cy, const char* const* row
 // «полоса + проценты». Проценты рисуются следом справа и на центр не влияют:
 // иначе при смене разрядности (37% -> 100%) полоса уезжала бы с оси.
 void draw_nav_progress(lgfx::LGFX_Device& d, uint8_t progress, bool dim,
-                       const char* pct)
+                       const char* pct, bool overBackground)
 {
   const int barX = SCREEN_CENTER_X - NAV_BAR_W / 2;
   d.drawRoundRect(barX, NAV_BAR_Y, NAV_BAR_W, NAV_BAR_H, NAV_BAR_H / 2, UI_DIM);
@@ -292,7 +297,8 @@ void draw_nav_progress(lgfx::LGFX_Device& d, uint8_t progress, bool dim,
   // Проценты — Font2 без масштаба: их ширина уже посчитана textWidth(), а
   // третий аргумент drawString() — индекс шрифта, а не масштаб (см. расстояние).
   const int pctW = d.textWidth(pct, &fonts::Font2);
-  d.setTextColor(dim ? UI_DIM : UI_SUBTLE, TFT_BLACK);
+  if (overBackground) d.setTextColor(dim ? UI_DIM : UI_SUBTLE);
+  else d.setTextColor(dim ? UI_DIM : UI_SUBTLE, TFT_BLACK);
   d.drawString(pct, barX + NAV_BAR_W + NAV_PCT_GAP + pctW / 2,
                NAV_BAR_Y + NAV_BAR_H / 2, &fonts::Font2);
 }
@@ -300,6 +306,10 @@ void draw_nav_progress(lgfx::LGFX_Device& d, uint8_t progress, bool dim,
 // Экран навигации пассивен: ни подключение, ни отключение телефона отсюда не
 // делаются — только показ подсказки навигатора и статус радио внизу. Управление
 // радио — в окне Phone Monitor.
+//
+// Если телефон прислал фон-карту, она копируется в кадр первой, а весь UI
+// рисуется прозрачным текстом и без чёрных заливок; без фона экран, как и
+// раньше, заливается чёрным.
 void draw_nav_screen(const NavView* prev, const NavView& v)
 {
   auto &d = g();
@@ -312,6 +322,16 @@ void draw_nav_screen(const NavView* prev, const NavView& v)
     return;
   }
 
+  const bool bg = v.hasBg;
+  if (bg) {
+    if (!nav_bg_draw(d)) {
+      d.fillScreen(TFT_BLACK);
+    }
+  } else {
+    d.fillScreen(TFT_BLACK);
+  }
+  hideBusyLine();
+
   const LinkStatus st = (LinkStatus)v.status;
   const bool linked = v.linked;
   char buf[48];
@@ -319,12 +339,15 @@ void draw_nav_screen(const NavView* prev, const NavView& v)
   // Заголовок как на About и на Drag/Trip: шрифт Font2 size 2, а не крупные
   // цифры. Слово MOD ставит Nav в один ряд с замерами — экран показывает режим,
   // а не отдельную величину, и крупный заголовок тут только спорил со стрелкой.
-  screenHeader(d, "NAV MOD", NAV_HEADER_Y, 2);
+  d.setTextDatum(middle_center);
+  d.setTextColor(TFT_WHITE);
+  d.drawString("NAV MOD", SCREEN_CENTER_X, NAV_HEADER_Y, 2);
 
   // Вторая строка — направление манёвра словом. Она же служит подписью к
   // стрелке: крупная иконка и мелкое слово повторяют друг друга намеренно —
   // стрелка читается сразу, слово уточняет разворот и прибытие.
-  d.setTextColor(UI_SUBTLE, TFT_BLACK);
+  if (bg) d.setTextColor(UI_SUBTLE);
+  else d.setTextColor(UI_SUBTLE, TFT_BLACK);
   d.drawString(v.haveGuide ? nav_maneuver_text(v.maneuver) : "",
                SCREEN_CENTER_X, NAV_MANEUVER_Y, 2);
   drawRule(d, NAV_RULE_TOP, 60, 240);
@@ -348,24 +371,26 @@ void draw_nav_screen(const NavView* prev, const NavView& v)
     // Расстояние — первое, что нужно водителю, поэтому оно крупное: Font4
     // (26 px), без масштабирования, с полными глифами «.», «k», «m», «/».
     // «9.9 km» занимает 69 px из ~150 доступных в половине.
-    d.setTextColor(main, TFT_BLACK);
+    if (bg) d.setTextColor(main);
+    else d.setTextColor(main, TFT_BLACK);
     d.drawString(dist, NAV_LEFT_CX, NAV_DIST_Y, &fonts::Font4);
 
     // Правая половина — скорость из пакета навигатора. Табло то же, что на
     // главном экране (draw_speed_gauge): диапазон 0…99, оба разряда видны
     // всегда, у 0…9 десятки погашены. Устаревшая подсказка гасит и цифры, и
     // подпись.
-    draw_speed_gauge(NAV_SPEED_GAUGE, v.speed, main, UI_FRAME);
-    draw_speed_label(NAV_SPEED_GAUGE, muted);
+    draw_speed_gauge(NAV_SPEED_GAUGE, v.speed, main, UI_FRAME, !bg);
+    draw_speed_label(NAV_SPEED_GAUGE, muted, !bg);
 
     // Остаток маршрута над полосой, прогресс — в самом низу области подсказки.
     char remain[32];
     format_nav_remain(v.remain_m, remain, sizeof(remain));
-    d.setTextColor(main, TFT_BLACK);
+    if (bg) d.setTextColor(main);
+    else d.setTextColor(main, TFT_BLACK);
     d.drawString(remain, SCREEN_CENTER_X, NAV_REMAIN_Y, 2);
 
     snprintf(buf, sizeof(buf), "%u%%", (unsigned)v.progress);
-    draw_nav_progress(d, v.progress, v.stale, buf);
+    draw_nav_progress(d, v.progress, v.stale, buf, bg);
   }
   else
   {
@@ -373,7 +398,8 @@ void draw_nav_screen(const NavView* prev, const NavView& v)
     // дошёл. Чужие команды канала здесь не показываются — см. комментарий к
     // NavView. Подсказка зависит от линка: без телефона идти в PHONE, с
     // телефоном — запускать маршрут.
-    d.setTextColor(UI_DIM, TFT_BLACK);
+    if (bg) d.setTextColor(UI_SUBTLE);
+    else d.setTextColor(UI_DIM, TFT_BLACK);
     const char* line1 = linked ? "no navigation yet" : "phone not connected";
     const char* line2 = linked ? "start a route in ScooterNav" : "open PHONE to connect";
     d.drawString(line1, SCREEN_CENTER_X, 168, 2);
@@ -385,7 +411,8 @@ void draw_nav_screen(const NavView* prev, const NavView& v)
   // Статус телефона внизу: два состояния — отключён и подключён. Промежуточные
   // (реклама, подключение) показываются сегментами, пока линк не поднялся.
   const uint16_t statusColor = link_status_color(linked, st);
-  d.setTextColor(statusColor, TFT_BLACK);
+  if (bg) d.setTextColor(statusColor);
+  else d.setTextColor(statusColor, TFT_BLACK);
   if (linked)
   {
     hideBusyLine();
@@ -399,10 +426,10 @@ void draw_nav_screen(const NavView* prev, const NavView& v)
   else
   {
     drawBusyLine(d, "PHONE", NAV_STATUS_Y, TFT_ORANGE,
-                 v.busyPhase < 0 ? 0 : v.busyPhase);
+                 v.busyPhase < 0 ? 0 : v.busyPhase, !bg);
   }
 
-  drawSwipeHint(d, "SWIPE UP - PHONE", NAV_HINT_Y);
+  drawSwipeHint(d, "SWIPE UP - PHONE", NAV_HINT_Y, UI_DIM, !bg);
 
   flush();
 }
@@ -425,6 +452,7 @@ class NavScreen final : public ui::Screen {
     BleLinkInfo info;
     const bool linked = blelink_get_info(info) && info.connected;
     const uint32_t gver = nav_version();
+    const uint32_t bgver = nav_bg_version();
     // Фаза сегментов меняется сама по времени, поэтому её тоже надо заметить,
     // иначе «PHONE» замрёт. Сама фаза — дешёвое поле: если изменилась только
     // она, копировать поля подсказки заново незачем.
@@ -434,7 +462,8 @@ class NavScreen final : public ui::Screen {
     // NAV_STALE_MS/8 view пересобирается даже без новых пакетов: сравнение с
     // drawn_ тогда само заметит переход «живое → устаревшее».
     const bool staleTick = (f.now - staleCheckedAt_) >= NAV_STALE_MS / 8;
-    if (built_ && !staleTick && gver == guideVer_ && st == status_ && linked == linked_) {
+    if (built_ && !staleTick && gver == guideVer_ && st == status_ && linked == linked_ &&
+        bgver == bgVer_) {
       view_.busyPhase = phase;
       busyPhase_ = phase;
       return;
@@ -443,6 +472,7 @@ class NavScreen final : public ui::Screen {
     view_ = nav_view(f.now);
     built_ = true;
     guideVer_ = gver;
+    bgVer_ = bgver;
     status_ = st;
     linked_ = linked;
     busyPhase_ = phase;
@@ -462,6 +492,7 @@ class NavScreen final : public ui::Screen {
   bool drawnValid_ = false;
   bool built_ = false;  // view_ собран хотя бы раз
   uint32_t guideVer_ = 0;
+  uint32_t bgVer_ = 0;
   LinkStatus status_ = LinkStatus::Off;
   bool linked_ = false;
   uint32_t staleCheckedAt_ = 0;

@@ -137,7 +137,7 @@ void flushDirty();
 // Фаза — число зажжённых сегментов (0…3), -1 — индикатора нет.
 int8_t busyPhaseAt(uint32_t now);
 void drawBusyLine(lgfx::LGFX_Device& d, const char* text, int y, uint16_t color,
-                  int phase);
+                  int phase, bool clearBackground = true);
 void hideBusyLine();
 void drawBusySegmentsOnly(int phase);
 
@@ -169,8 +169,9 @@ void draw_seg_digit(lgfx::LGFX_Device& d, int x, int y, int w, int h, int t,
                     int digit, uint16_t on, uint16_t off);
 void draw_seg_line(lgfx::LGFX_Device& d, const char* text, int centerX, int y,
                    uint16_t on, uint16_t off, bool inactive, bool idle);
-void draw_speed_gauge(const SpeedGauge& s, int speed, uint16_t on, uint16_t off);
-void draw_speed_label(const SpeedGauge& s, uint16_t color);
+void draw_speed_gauge(const SpeedGauge& s, int speed, uint16_t on, uint16_t off,
+                      bool clearBackground = true);
+void draw_speed_label(const SpeedGauge& s, uint16_t color, bool clearBackground = true);
 // Иконка-маска 1:1, центрированная по точке (x, y).
 void draw_icon_mask(lgfx::LGFX_Device& d, int x, int y, int w, int h,
                     const char* const* rows, uint16_t color);
@@ -194,7 +195,7 @@ void screenHeader(lgfx::LGFX_Device& d, const char* title, int y, int scale);
 void drawRule(lgfx::LGFX_Device& d, int y, int x = 40, int w = 280);
 // Подсказка внизу экрана: мелкий шрифт, по центру.
 void drawSwipeHint(lgfx::LGFX_Device& d, const char* text, int y,
-                   uint16_t color = UI_LABEL);
+                   uint16_t color = UI_LABEL, bool clearBackground = true);
 // Пара «мелкая серая подпись / крупное значение» по центру.
 void drawField(lgfx::LGFX_Device& d, const char* label, const char* value,
                int labelY, int valueY, uint16_t valueColor);

@@ -19,6 +19,7 @@
 #include "elm327.h"
 #include "link_cmds.h"
 #include "nav.h"
+#include "nav_bg.h"
 #include "perf.h"
 #include "settings.h"
 #include "sim.h"
@@ -619,6 +620,7 @@ static void loopUi() {
   // Пакет `NV|` обновляет подсказку, `nav end` её гасит, остальное — в журнал.
   link_cmds_poll();
   nav_track();
+  nav_bg_poll();
 
   t = micros();
   const ui::Id screenBeforeInput = screen();

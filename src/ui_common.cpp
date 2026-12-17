@@ -187,11 +187,12 @@ static void drawBusySegments(lgfx::LGFX_Device& d, int x, int y, uint16_t color,
 // Геометрия запоминается для частичной перерисовки: смену фазы делает
 // drawBusySegmentsOnly(), и рисовать ради неё весь экран не нужно.
 void drawBusyLine(lgfx::LGFX_Device& d, const char* text, int y, uint16_t color,
-                  int phase) {
+                  int phase, bool clearBackground) {
   const int textW = d.textWidth(text, &fonts::Font2);
   const int x = SCREEN_CENTER_X + textW / 2 + BUSY_GAP;
   d.setTextDatum(lgfx::middle_center);
-  d.setTextColor(color, TFT_BLACK);
+  if (clearBackground) d.setTextColor(color, TFT_BLACK);
+  else d.setTextColor(color);
   d.drawString(text, SCREEN_CENTER_X, y, 2);
   drawBusySegments(d, x, y - BUSY_DOTS_H / 2, color, phase);
   // Кадр для карусели рисуется в задний спрайт, но запись описывает экран,
@@ -487,18 +488,21 @@ void draw_seg_digit(lgfx::LGFX_Device& d, int x, int y, int w, int h, int t, int
 // flushDirty() всего экрана (там же дуга RPM и нижний блок), на Nav — flush()
 // целого кадра: и табло, и подпись живут внутри одного кадра, и выводить их
 // порознь значило бы показать цифры раньше, чем подпись и остальную раскладку.
-void draw_speed_gauge(const SpeedGauge& s, int speed, uint16_t on, uint16_t off) {
+void draw_speed_gauge(const SpeedGauge& s, int speed, uint16_t on, uint16_t off,
+                      bool clearBackground) {
   auto& d = g();
   speed = constrain(speed, 0, SPEED_GAUGE_MAX);
   const int totalW = s.digitW * 2 + s.spacing;
   const int x0 = s.cx - totalW / 2;
 
-  const int clearX = x0 - SPEED_CLEAR_PAD_X;
-  const int clearY = s.y0 - SPEED_CLEAR_PAD_TOP;
-  const int clearW = totalW + 2 * SPEED_CLEAR_PAD_X;
-  const int clearH = s.digitH + SPEED_CLEAR_PAD_TOP + SPEED_CLEAR_PAD_BOTTOM;
-  d.fillRect(clearX, clearY, clearW, clearH, TFT_BLACK);
-  addDirtyRect(clearX, clearY, clearW, clearH);
+  if (clearBackground) {
+    const int clearX = x0 - SPEED_CLEAR_PAD_X;
+    const int clearY = s.y0 - SPEED_CLEAR_PAD_TOP;
+    const int clearW = totalW + 2 * SPEED_CLEAR_PAD_X;
+    const int clearH = s.digitH + SPEED_CLEAR_PAD_TOP + SPEED_CLEAR_PAD_BOTTOM;
+    d.fillRect(clearX, clearY, clearW, clearH, TFT_BLACK);
+    addDirtyRect(clearX, clearY, clearW, clearH);
+  }
 
   // Десятки у 0…9 гасятся (-1), младший разряд горит всегда.
   const int tens = speed / 10;
@@ -512,11 +516,13 @@ void draw_speed_gauge(const SpeedGauge& s, int speed, uint16_t on, uint16_t off)
 // разряда — так подпись читается как часть индикатора, а не как отдельная строка.
 // Шрифт задаётся индексом в fontdata[] (см. labelFont), а не третьим аргументом
 // как масштабом: drawString() принимает там индекс шрифта.
-void draw_speed_label(const SpeedGauge& s, uint16_t color) {
+void draw_speed_label(const SpeedGauge& s, uint16_t color, bool clearBackground) {
   auto& d = g();
   const int right = s.cx + (s.digitW * 2 + s.spacing) / 2;
   d.setTextDatum(middle_right);
-  d.setTextColor(color, TFT_BLACK);
+  // Прозрачный текст (один цвет) не затирает фон-карту чёрным прямоугольником.
+  if (clearBackground) d.setTextColor(color, TFT_BLACK);
+  else d.setTextColor(color);
   d.drawString("km/h", right, s.y0 + s.digitH + s.labelDy, s.labelFont);
   d.setTextDatum(middle_center);
 }
@@ -808,8 +814,9 @@ void drawRule(lgfx::LGFX_Device& d, int y, int x, int w) {
 
 // Подсказка внизу экрана: мелкий шрифт, по центру.
 void drawSwipeHint(lgfx::LGFX_Device& d, const char* text, int y,
-                   uint16_t color) {
-  d.setTextColor(color, TFT_BLACK);
+                   uint16_t color, bool clearBackground) {
+  if (clearBackground) d.setTextColor(color, TFT_BLACK);
+  else d.setTextColor(color);
   d.drawString(text, SCREEN_CENTER_X, y, 1);
 }
 

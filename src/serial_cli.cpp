@@ -27,9 +27,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <SD_MMC.h>
+#include <esp_heap_caps.h>
+
 #include "blelink_cli.h"
 #include "elm327.h"
 #include "fuel_model.h"
+#include "nav_bg.h"
 #include "screenshot.h"
 #include "settings.h"
 #include "sim.h"
@@ -135,6 +139,45 @@ void serial_cli_loop() {
       if (sim_handle_line(line)) continue;
       if (blelink_cli_handle_line(line)) continue;
       if (screenshot_handle_line(line)) continue;
+
+      // `img <path> <w> <h>` — загрузка тестового JPEG фона с SD-карты без
+      // телефона; `img clear` — погасить фон. Проверка раскладки на столе.
+      if (strncmp(line, "img ", 4) == 0) {
+        if (strcmp(line, "img clear") == 0) {
+          nav_bg_clear("console");
+          Serial.println("img: cleared");
+        } else {
+          char path[64] = {0};
+          int w = 0, h = 0;
+          if (sscanf(line + 4, "%63s %d %d", path, &w, &h) == 3 && storage_sd_ready()) {
+            File f = SD_MMC.open(path, "r");
+            if (!f) {
+              Serial.println("img: file not found");
+            } else {
+              const size_t len = (size_t)f.size();
+              if (len == 0 || len > 48 * 1024) {
+                f.close();
+                Serial.println("img: empty or file too large");
+              } else {
+                uint8_t* buf = static_cast<uint8_t*>(
+                    heap_caps_malloc(len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+                const size_t got = buf ? f.read(buf, len) : 0;
+                f.close();
+                if (got == 0) {
+                  Serial.println("img: read failed");
+                } else {
+                  Serial.println(nav_bg_debug_submit(buf, got, w, h) ? "img: submitted"
+                                                                     : "img: busy or bad size");
+                }
+                if (buf) heap_caps_free(buf);
+              }
+            }
+          } else {
+            Serial.println("usage: img <path> <w> <h> | img clear (needs SD card)");
+          }
+        }
+        continue;
+      }
 
       char verb[16] = {0};
       char arg[8] = {0};

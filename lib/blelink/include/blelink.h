@@ -43,6 +43,12 @@ constexpr const char* BLELINK_SERVICE_UUID = "b31f49d5-3796-4006-882c-be187f03bf
 constexpr const char* BLELINK_CMD_UUID = "76457104-388b-4ca7-bd8e-59886ac5afc9";
 constexpr const char* BLELINK_EVT_UUID = "55960ae3-042b-45d6-94d6-15fd90cf4799";
 constexpr const char* BLELINK_STATE_UUID = "bbae83d0-73d6-480b-9f50-26cf9a52f072";
+// Бинарные чанки фона-карты (JPEG): [id:2][offset:2][payload], little-endian.
+constexpr const char* BLELINK_IMG_UUID = "5d0a6b4e-2c1f-4a57-9d7d-2f6f4a8b91c3";
+
+// Максимум одной записи в IMG. Запись содержит 4-байтный заголовок и полезную
+// нагрузку; телефон подбирает размер под MTU, а прибор принимает до 512 байт.
+constexpr size_t BLELINK_IMG_CHUNK_MAX = 512;
 
 // Предел полезной нагрузки в одну запись/уведомление. Одна команда — одна
 // ATT-запись, склейка нескольких пакетов не поддерживается. Событие уходит
@@ -74,6 +80,8 @@ struct BleLinkInfo {
   uint32_t txFailed;     // стек отказал в отправке
   uint32_t txTrunc;      // обрезано по MTU
   uint32_t stateReads;   // чтений STATE
+  uint32_t imgChunks;    // принято бинарных чанков IMG
+  uint32_t imgDropped;   // чанков IMG потеряно: кольцо занято
   char state[BLELINK_STATE_MAX];  // то же, что отдаёт чтение STATE
 };
 
@@ -108,5 +116,10 @@ bool blelink_take_command(char* dst, size_t cap);
 // Подать команду как будто из телефона: проверка разбора без телефона. Идёт
 // в то же кольцо, что и живая запись.
 bool blelink_inject_command(const char* text);
+
+// Бинарный чанк фона-карты из характеристики IMG. Копируется в буфер
+// вызывающего; формат заголовка разбирает приложение. Возвращает false, если
+// кольцо пусто.
+bool blelink_take_img_chunk(uint8_t* dst, size_t cap, size_t* outLen);
 
 #endif  // BLELINK_H

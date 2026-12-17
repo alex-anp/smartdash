@@ -71,11 +71,10 @@ constexpr uint32_t LINK_STAT_MS = 10000;
 constexpr uint32_t LINK_ALIVE_MS = 5000;
 
 // Параметры связи. Таймаут надзора 6 с, а не минимальные 2 с: с коротким
-// надзором линк рвётся от двух пропущенных соединений. Интервал 30–50 мс —
-// компромисс между задержкой события и током, пропуск соединений не нужен:
-// канал возит редкие короткие строки.
-constexpr uint16_t LINK_CONN_ITVL_MIN = 24;   // 30 мс
-constexpr uint16_t LINK_CONN_ITVL_MAX = 40;   // 50 мс
+// надзором линк рвётся от двух пропущенных соединений. Интервал 15–30 мс —
+// под передачу фоновых кадров (сотни байт на запись).
+constexpr uint16_t LINK_CONN_ITVL_MIN = 12;   // 15 мс
+constexpr uint16_t LINK_CONN_ITVL_MAX = 24;   // 30 мс
 constexpr uint16_t LINK_CONN_LATENCY = 0;
 constexpr uint16_t LINK_CONN_SUPERVISION = 600;  // 6 с
 // Ниже этого надзора линк живёт слишком мало (см. LINK_CONN_SUPERVISION), и
@@ -96,6 +95,9 @@ constexpr uint32_t LINK_INDICATE_TIMEOUT_MS = 3000;
 // ---------- Кольца ----------
 constexpr size_t CMD_RING = 4;
 constexpr size_t EVT_RING = 8;
+// Чанков фона в кольце: телефон пишет без ответа и шлёт кадр 360x360 (десятки
+// чанков подряд), поэтому запас должен покрывать всплеск между тактами UI.
+constexpr size_t IMG_RING = 32;
 
 SemaphoreHandle_t cmdMutex = nullptr;
 // На байт больше строки: место под завершающий ноль, иначе запись ровно в
@@ -108,6 +110,12 @@ SemaphoreHandle_t evtMutex = nullptr;
 char evtRing[EVT_RING][BLELINK_TEXT_MAX + 1];
 volatile size_t evtWrite = 0;
 volatile size_t evtRead = 0;
+
+SemaphoreHandle_t imgMutex = nullptr;
+uint8_t imgRing[IMG_RING][BLELINK_IMG_CHUNK_MAX];
+uint16_t imgRingLen[IMG_RING];
+volatile size_t imgWrite = 0;
+volatile size_t imgRead = 0;
 
 // Снимок состояния для чтения STATE и для blelink_get_info(): меняется из
 // двух задач, поэтому под мьютексом. Счётчики отдельно — у каждого один
@@ -133,6 +141,8 @@ uint32_t txFailLocal = 0;   // отказ стека на отправке
 uint32_t txFailStatus = 0;  // отказ в статусе notify/indicate
 uint32_t txTrunc = 0;
 uint32_t stateReads = 0;
+uint32_t imgChunks = 0;
+uint32_t imgDropped = 0;
 
 // ---------- Флаги из колбэков и публичного API ----------
 volatile bool enableReq = false;
@@ -180,6 +190,7 @@ NimBLEService* svc = nullptr;
 NimBLECharacteristic* chrCmd = nullptr;
 NimBLECharacteristic* chrEvt = nullptr;
 NimBLECharacteristic* chrState = nullptr;
+NimBLECharacteristic* chrImg = nullptr;
 
 // connected читает и blelink_event_post() из задачи приложения: без volatile
 // компилятор вправе закешировать значение в цикле вызывающего.
@@ -282,6 +293,40 @@ void CmdCharacteristic::writeEvent(const uint8_t* val, uint16_t len, NimBLEConnI
   cmdWrite = next;
   xSemaphoreGive(cmdMutex);
   rxCount++;
+}
+
+// IMG переопределяет writeEvent по той же причине, что и CMD: байты чанка
+// сразу кладутся в кольцо, без setValue()/realloc в задаче BLE-хоста.
+class ImgCharacteristic : public NimBLECharacteristic {
+ public:
+  ImgCharacteristic(const NimBLEUUID& uuid, uint16_t properties, uint16_t maxLen,
+                    NimBLEService* service)
+      : NimBLECharacteristic(uuid, properties, maxLen, service) {}
+
+  void writeEvent(const uint8_t* val, uint16_t len, NimBLEConnInfo& connInfo) override;
+};
+
+void ImgCharacteristic::writeEvent(const uint8_t* val, uint16_t len, NimBLEConnInfo& connInfo) {
+  if (!enabled || (connected && connInfo.getConnHandle() != connHandle)) return;
+  if (len == 0 || len > BLELINK_IMG_CHUNK_MAX) {
+    imgDropped++;
+    return;
+  }
+  if (xSemaphoreTake(imgMutex, 0) != pdTRUE) {
+    imgDropped++;
+    return;
+  }
+  const size_t next = (imgWrite + 1) % IMG_RING;
+  if (next == imgRead) {
+    xSemaphoreGive(imgMutex);
+    imgDropped++;
+    return;
+  }
+  memcpy(imgRing[imgWrite], val, len);
+  imgRingLen[imgWrite] = len;
+  imgWrite = next;
+  xSemaphoreGive(imgMutex);
+  imgChunks++;
 }
 
 class EvtCB : public NimBLECharacteristicCallbacks {
@@ -478,6 +523,13 @@ void handlePeerUp() {
     evtWrite = 0;
     xSemaphoreGive(evtMutex);
   }
+  // На новом линке кольцо чанков фона начинается с чистого листа: недописанный
+  // кадр прошлого соединения не должен склеиться с первым чанком нового.
+  if (xSemaphoreTake(imgMutex, portMAX_DELAY) == pdTRUE) {
+    imgRead = 0;
+    imgWrite = 0;
+    xSemaphoreGive(imgMutex);
+  }
   const NimBLEAddress addr(desc.peer_id_addr);
   if (xSemaphoreTake(infoMutex, portMAX_DELAY) == pdTRUE) {
     copyText(peerAddr, sizeof(peerAddr), addr.toString().c_str());
@@ -594,7 +646,7 @@ void logStat() {
   // чаще, чем задача их разбирает, и часть событий потеряна.
   if (lostDropped) alog("LINKSTAT lost dropped=%lu", (unsigned long)lostDropped);
   // Фактические параметры линка: по ним видно, принял телефон запрошенные
-  // 30–50 мс и 6 с надзора или вернул свои.
+  // 15–30 мс, 6 с надзора, MTU и PHY или вернул свои.
   if (connected && connHandle != 0xFFFF) {
     ble_gap_conn_desc d = {};
     if (ble_gap_conn_find(connHandle, &d) == 0) {
@@ -602,10 +654,13 @@ void logStat() {
       // строке видно, какой из двух адресов телефона живёт в этом линке.
       char typeBuf[8] = "-";
       if (typeKnown) snprintf(typeBuf, sizeof(typeBuf), "%u", (unsigned)addrType);
-      alog("LINKPEER addr=%s type=%s itvl=%u lat=%u sup=%u enc=%d bonded=%d mtu=%u",
+      uint8_t txPhy = 0, rxPhy = 0;
+      srv->getPhy(connHandle, &txPhy, &rxPhy);
+      alog("LINKPEER addr=%s type=%s itvl=%u lat=%u sup=%u enc=%d bonded=%d mtu=%u phy=%u/%u",
            addr[0] ? addr : "-", typeBuf, (unsigned)d.conn_itvl, (unsigned)d.conn_latency,
            (unsigned)d.supervision_timeout, (int)d.sec_state.encrypted,
-           (int)d.sec_state.bonded, (unsigned)ble_att_mtu(connHandle));
+           (int)d.sec_state.bonded, (unsigned)ble_att_mtu(connHandle),
+           (unsigned)txPhy, (unsigned)rxPhy);
     }
   }
 }
@@ -616,6 +671,11 @@ void handleConnection() {
     paramsAsked = true;
     srv->updateConnParams(connHandle, LINK_CONN_ITVL_MIN, LINK_CONN_ITVL_MAX, LINK_CONN_LATENCY,
                           LINK_CONN_SUPERVISION);
+    // Канал возит ещё и картинку фона: 2M PHY и DLE поднимают потолок с
+    // ~10 КБ/с до десятков КБ/с. Телефон может их не поддержать — тогда
+    // параметры просто остаются прежними.
+    srv->updatePhy(connHandle, BLE_GAP_LE_PHY_2M_MASK, BLE_GAP_LE_PHY_2M_MASK, 0);
+    srv->setDataLen(connHandle, 251);
   }
   if ((int32_t)(millis() - timer.alive) >= (int32_t)LINK_ALIVE_MS) {
     timer.alive = millis();
@@ -695,6 +755,11 @@ void applyEnable() {
       evtRead = 0;
       evtWrite = 0;
       xSemaphoreGive(evtMutex);
+    }
+    if (xSemaphoreTake(imgMutex, portMAX_DELAY) == pdTRUE) {
+      imgRead = 0;
+      imgWrite = 0;
+      xSemaphoreGive(imgMutex);
     }
     host->radioAcquire();
     status = LinkStatus::WaitRadio;
@@ -823,6 +888,7 @@ void blelink_init(BleLinkHost* h) {
   host = h;
   cmdMutex = xSemaphoreCreateMutex();
   evtMutex = xSemaphoreCreateMutex();
+  imgMutex = xSemaphoreCreateMutex();
   infoMutex = xSemaphoreCreateMutex();
   copyText(stateText, sizeof(stateText), "idle");
 
@@ -833,6 +899,9 @@ void blelink_init(BleLinkHost* h) {
   // Just Works и запрос показывает сам.
   NimBLEDevice::setSecurityAuth(true, false, true);
   NimBLEDevice::setSecurityIOCap(BLE_HS_IO_NO_INPUT_OUTPUT);
+  // Максимальный MTU: чанки фона-карты уходят по ~510 байт вместо 249,
+  // вдвое меньше записей на кадр. Телефон может согласовать меньше.
+  NimBLEDevice::setMTU(517);
 
   srv = NimBLEDevice::createServer();
   if (!srv) {
@@ -865,7 +934,11 @@ void blelink_init(BleLinkHost* h) {
                                      NIMBLE_PROPERTY::NOTIFY | NIMBLE_PROPERTY::INDICATE,
                                      BLELINK_TEXT_MAX + 1);
   chrState = svc->createCharacteristic(BLELINK_STATE_UUID, NIMBLE_PROPERTY::READ, BLELINK_STATE_MAX);
-  if (!chrCmd || !chrEvt || !chrState) {
+  chrImg = new ImgCharacteristic(NimBLEUUID(BLELINK_IMG_UUID),
+                                 NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR,
+                                 BLELINK_IMG_CHUNK_MAX, svc);
+  if (chrImg) svc->addCharacteristic(chrImg);
+  if (!chrCmd || !chrEvt || !chrState || !chrImg) {
     alog("LINK no characteristics");
     return;
   }
@@ -878,8 +951,8 @@ void blelink_init(BleLinkHost* h) {
   // регистрации подходит к пределу, а watchpoint конца стека превращает
   // переполнение в панику.
   xTaskCreatePinnedToCore(linkTask, "blelink", 6144, nullptr, 1, nullptr, 0);
-  alog("LINK init service=%s cmd=%s evt=%s state=%s", BLELINK_SERVICE_UUID, BLELINK_CMD_UUID,
-       BLELINK_EVT_UUID, BLELINK_STATE_UUID);
+  alog("LINK init service=%s cmd=%s evt=%s state=%s img=%s", BLELINK_SERVICE_UUID,
+       BLELINK_CMD_UUID, BLELINK_EVT_UUID, BLELINK_STATE_UUID, BLELINK_IMG_UUID);
 }
 
 bool blelink_is_enabled() { return enabled || enableReq; }
@@ -908,6 +981,8 @@ bool blelink_get_info(BleLinkInfo& out) {
   out.txFailed = txFailLocal + txFailStatus;
   out.txTrunc = txTrunc;
   out.stateReads = stateReads;
+  out.imgChunks = imgChunks;
+  out.imgDropped = imgDropped;
   out.subMode = subMode;
   // Адрес, тип, MTU и текст состояния пишутся под тем же мьютексом: снимок
   // должен быть согласованным, а не собранным из полей разных моментов.
@@ -988,4 +1063,21 @@ bool blelink_inject_command(const char* text) {
   cmdWrite = next;
   xSemaphoreGive(cmdMutex);
   return true;
+}
+
+bool blelink_take_img_chunk(uint8_t* dst, size_t cap, size_t* outLen) {
+  if (!dst || cap < 4) return false;
+  bool got = false;
+  if (xSemaphoreTake(imgMutex, portMAX_DELAY) != pdTRUE) return false;
+  if (imgRead != imgWrite) {
+    const size_t len = imgRingLen[imgRead];
+    if (len <= cap) {
+      memcpy(dst, imgRing[imgRead], len);
+      if (outLen) *outLen = len;
+      got = true;
+    }
+    imgRead = (imgRead + 1) % IMG_RING;
+  }
+  xSemaphoreGive(imgMutex);
+  return got;
 }
