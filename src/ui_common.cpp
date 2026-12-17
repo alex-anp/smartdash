@@ -458,12 +458,12 @@ static void draw_seg_mask(lgfx::LGFX_Device& d, int x, int y, int w, int h, int 
                    uint8_t m, uint16_t on, uint16_t off, int gap,
                    bool evenGaps = false) {
   auto col = [&](bool en) { return en ? on : off; };
-  int r = t / 3;
+  int r = t / 2;
   int mid = evenGaps ? y + (h - t) / 2 : y + h / 2 - t / 2;
   int vTop = y + t + gap;
   int upperH = evenGaps ? mid - vTop - gap : (h - 3 * t) / 2 - gap;
   int lowerTop = evenGaps ? mid + t + gap : mid + t / 2 + gap;
-  int lowerH = evenGaps ? y + h - t - gap - lowerTop : upperH;
+  int lowerH = y + h - t - gap - lowerTop;
 
   d.fillRoundRect(x + t + gap, y, w - 2 * t - 2 * gap, t, r, col(m & 0x01));             // A
   d.fillRoundRect(x + w - t, vTop, t, upperH, r, col(m & 0x02));                         // B
@@ -475,7 +475,7 @@ static void draw_seg_mask(lgfx::LGFX_Device& d, int x, int y, int w, int h, int 
 }
 
 void draw_seg_digit(lgfx::LGFX_Device& d, int x, int y, int w, int h, int t, int digit, uint16_t on, uint16_t off) {
-  draw_seg_mask(d, x, y, w, h, t, digitMask(digit), on, off, 2);
+  draw_seg_mask(d, x, y, w, h, t, digitMask(digit), on, off, 1);
 }
 
 // Нарисовать табло скорости. Подпись "km/h" здесь не стирается и не рисуется:
