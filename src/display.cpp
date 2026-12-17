@@ -64,8 +64,8 @@ class LGFX : public lgfx::LGFX_Device {
     }
 
     {
-      // Подсветка через PWM; яркость задаётся одним фиксированным уровнем
-      // в display_init().
+      // Подсветка через PWM; уровень задаётся display_set_brightness()
+      // из настроек, начальное значение — display_init().
       auto cfg = _light.config();
       cfg.pin_bl = TFT_BLK;
       cfg.invert = false;
@@ -107,7 +107,7 @@ LGFX_Device& display_get() { return gfx; }
 void display_init() {
   gfx.init();              // Применяет все настройки панели/шины/подсветки/тача выше
   gfx.setRotation(0);
-  gfx.setBrightness(200);  // ~78%: достаточно ярко на улице, но не максимальный белый
+  display_set_brightness(DISPLAY_BRIGHTNESS);
   // Заставки нет: гасим панель, первый кадр дашборда рисуется в первом такте loop().
   gfx.fillScreen(TFT_BLACK);
 }
@@ -117,4 +117,9 @@ void display_init() {
 void display_set_rotation(int degrees) {
   int r = constrain(degrees / 90, 0, 3);
   gfx.setRotation((uint_fast8_t)r);
+}
+
+void display_set_brightness(int percent) {
+  int p = constrain(percent, 0, 100);
+  gfx.setBrightness((uint_fast8_t)((p * 255 + 50) / 100));
 }

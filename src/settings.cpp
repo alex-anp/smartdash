@@ -86,6 +86,8 @@ void settings_normalize() {
   gSettings.webEnabled = gSettings.webEnabled ? true : false;
   gSettings.logElm = gSettings.logElm ? true : false;
   gSettings.rotation = snapInt(gSettings.rotation, 0, 270, 90);
+  gSettings.brightness = snapTo(SETTINGS_BRIGHTNESS, SETTINGS_BRIGHTNESS_COUNT,
+                                gSettings.brightness);
   gSettings.model[SETTINGS_MODEL_LEN - 1] = '\0';
 }
 
@@ -102,6 +104,7 @@ void settings_init() {
   gSettings.webEnabled = false;
   gSettings.logElm = true;
   gSettings.rotation = DISPLAY_ROTATION;
+  gSettings.brightness = DISPLAY_BRIGHTNESS;
   snprintf(gSettings.model, sizeof(gSettings.model), "%s", VEHICLE_NAME);
 
   Preferences p;
@@ -139,6 +142,7 @@ void settings_init() {
     gSettings.logElm = master && gSettings.logElm;
   }
   gSettings.rotation = (int)p.getUInt("cfg_rotation", (uint32_t)gSettings.rotation);
+  gSettings.brightness = (int)p.getUInt("cfg_brightness", (uint32_t)gSettings.brightness);
   String savedModel = p.getString("cfg_model", gSettings.model);
   p.end();
 
@@ -161,6 +165,7 @@ void settings_save() {
   p.putUInt("cfg_web_enabled", gSettings.webEnabled ? 1u : 0u);
   p.putUInt("cfg_log_elm", gSettings.logElm ? 1u : 0u);
   p.putUInt("cfg_rotation", (uint32_t)gSettings.rotation);
+  p.putUInt("cfg_brightness", (uint32_t)gSettings.brightness);
   p.putString("cfg_model", gSettings.model);
   p.end();
   settings_apply_log();

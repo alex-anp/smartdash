@@ -153,6 +153,7 @@ constexpr uint32_t CAROUSEL_CACHE_MS = 1500;
 // экраны и перерисовывает кадр.
 bool settingsRedrawPending = false;
 int appliedRotation = -1;  // уже применённый к панели поворот, градусы
+int appliedBrightness = -1;  // уже применённая к подсветке яркость, проценты
 
 // Поворот меняет MADCTL панели и адресацию спрайта, поэтому применяется только
 // здесь — в UI-задаче — и всегда сопровождается полной перерисовкой кадра.
@@ -161,6 +162,13 @@ void apply_rotation() {
   appliedRotation = gSettings.rotation;
   display_set_rotation(appliedRotation);
   ui::request_full_frame();
+}
+
+// Яркость меняется только уровнем PWM подсветки; перерисовка кадра не нужна.
+void apply_brightness() {
+  if (appliedBrightness == gSettings.brightness) return;
+  appliedBrightness = gSettings.brightness;
+  display_set_brightness(appliedBrightness);
 }
 
 // Тап-зоны: на ELM — Scan/список, на Phone — Connect/Disconnect, на About —
@@ -534,6 +542,7 @@ static_assert(sizeof(kScreens) / sizeof(kScreens[0]) == (size_t)Id::Count,
 static void initUi() {
   pinMode(BTN_PIN, INPUT_PULLUP);
   apply_rotation();  // первый кадр рисуется в нужной ориентации
+  apply_brightness();  // сохранённая в NVS яркость подсветки
   ui::compositor_init();
 
   cur = {};
@@ -570,6 +579,7 @@ static void loopUi() {
   if (settingsRedrawPending) {
     settingsRedrawPending = false;
     apply_rotation();
+    apply_brightness();
     ui::request_full_frame();
     // Выключение анимации действует сразу, включение — после перезагрузки.
     if (!gSettings.bootAnim) boot_sweep_finish();

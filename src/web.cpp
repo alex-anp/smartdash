@@ -875,6 +875,16 @@ String settingsPage(bool saved) {
   static const SelectOption rotations[] = {
       {0, "0 deg"}, {90, "90 deg"}, {180, "180 deg"}, {270, "270 deg"}};
   p += selectField("rotation", "ROTATION", rotations, 4, gSettings.rotation);
+  {
+    SelectOption opts[SETTINGS_BRIGHTNESS_COUNT];
+    char text[SETTINGS_BRIGHTNESS_COUNT][8];
+    for (int i = 0; i < SETTINGS_BRIGHTNESS_COUNT; i++) {
+      snprintf(text[i], sizeof(text[i]), "%d%%", SETTINGS_BRIGHTNESS[i]);
+      opts[i] = {SETTINGS_BRIGHTNESS[i], text[i]};
+    }
+    p += selectField("brightness", "BRIGHTNESS", opts, SETTINGS_BRIGHTNESS_COUNT,
+                     gSettings.brightness);
+  }
   p += "</fieldset>";
 
   p += "<fieldset><legend>Log</legend>";
@@ -944,6 +954,7 @@ void handle_settings_post() {
   parseFloat("volt_mid", next.voltMid);
   parseFloat("volt_hi", next.voltHigh);
   parseInt("rotation", next.rotation);
+  parseInt("brightness", next.brightness);
   // Флаг журнала: отсутствие поля (например, страница из кэша браузера)
   // означает «не трогать», а не «включить».
   auto parseFlag = [&ok](const char* key, bool& dst) {

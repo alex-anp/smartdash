@@ -31,6 +31,11 @@ constexpr int SETTINGS_RPM_RED[] = {6000, 7000, 8000, 9000, 10000,
                                     11000, 12000, 13000, 14000};
 constexpr int SETTINGS_RPM_RED_COUNT = sizeof(SETTINGS_RPM_RED) / sizeof(int);
 
+// Фиксированный список яркости подсветки, проценты. Тот же источник и для
+// формы, и для нормализации.
+constexpr int SETTINGS_BRIGHTNESS[] = {10, 20, 30, 40, 50, 60, 70, 80, 90, 100};
+constexpr int SETTINGS_BRIGHTNESS_COUNT = sizeof(SETTINGS_BRIGHTNESS) / sizeof(int);
+
 struct Settings {
   int rpmMax;           // верхняя граница шкалы тахометра (фиксированный список)
   int rpmRed;           // начало красной зоны, об/мин; зелёная — до rpmRed - 2000
@@ -45,6 +50,7 @@ struct Settings {
   // читать и чистить уже записанное.
   bool logElm;          // /elm.log (диагностика ELM и канала с телефоном)
   int rotation;         // поворот экрана, градусы: 0 / 90 / 180 / 270
+  int brightness;       // яркость подсветки, проценты (фиксированный список)
   char model[SETTINGS_MODEL_LEN];  // подпись на экране About
 };
 
