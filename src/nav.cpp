@@ -31,16 +31,25 @@ uint32_t guideVersion = 0;
 bool wasOn = false;
 bool wasLinked = false;
 
-// Буква манёвра для журнала: та же, что в пакете.
-char maneuverChar(NavManeuver m) {
+// Код манёвра для журнала: та же строка, что в пакете.
+const char* maneuverCode(NavManeuver m) {
   switch (m) {
-    case NavManeuver::Right: return 'R';
-    case NavManeuver::Left: return 'L';
-    case NavManeuver::Straight: return 'S';
-    case NavManeuver::Uturn: return 'U';
-    case NavManeuver::Arrive: return 'A';
+    case NavManeuver::Right: return "R";
+    case NavManeuver::Left: return "L";
+    case NavManeuver::Straight: return "S";
+    case NavManeuver::Uturn: return "U";
+    case NavManeuver::Arrive: return "A";
+    case NavManeuver::SlightRight: return "SR";
+    case NavManeuver::SlightLeft: return "SL";
+    case NavManeuver::KeepRight: return "KR";
+    case NavManeuver::KeepLeft: return "KL";
+    case NavManeuver::ExitRight: return "ER";
+    case NavManeuver::ExitLeft: return "EL";
+    case NavManeuver::Exit: return "EX";
+    case NavManeuver::Merge: return "MG";
+    case NavManeuver::Roundabout: return "RB";
   }
-  return '?';
+  return "?";
 }
 
 // Сравнение всех видимых полей: пакет с теми же числами не должен считаться
@@ -63,22 +72,51 @@ void clearGuidance(const char* why) {
 
 }  // namespace
 
+const char* nav_maneuver_code(NavManeuver maneuver) { return maneuverCode(maneuver); }
+
 bool nav_parse_packet(const char* msg, NavGuidance& out) {
   const size_t plen = strlen(NAV_BODY_PREFIX);
   if (!msg || strncmp(msg, NAV_BODY_PREFIX, plen) != 0) return false;
   const char* p = msg + plen;
 
+  // Манёвр — один символ (R, L, S, U, A) или два (SR, SL, KR, KL, ER, EL,
+  // EX, MG, RB). Двухсимвольные коды нужны, чтобы не терять разницу между
+  // поворотом и съездом/разворотом на круговом движении.
   NavManeuver m;
-  switch (*p) {
-    case 'R': m = NavManeuver::Right; break;
-    case 'L': m = NavManeuver::Left; break;
-    case 'S': m = NavManeuver::Straight; break;
-    case 'U': m = NavManeuver::Uturn; break;
-    case 'A': m = NavManeuver::Arrive; break;
-    default: return false;
+  size_t codeLen;
+  switch (p[0]) {
+    case 'R':
+      if (p[1] == 'B') { m = NavManeuver::Roundabout; codeLen = 2; }
+      else { m = NavManeuver::Right; codeLen = 1; }
+      break;
+    case 'L': m = NavManeuver::Left; codeLen = 1; break;
+    case 'S':
+      if (p[1] == 'R') { m = NavManeuver::SlightRight; codeLen = 2; }
+      else if (p[1] == 'L') { m = NavManeuver::SlightLeft; codeLen = 2; }
+      else { m = NavManeuver::Straight; codeLen = 1; }
+      break;
+    case 'U': m = NavManeuver::Uturn; codeLen = 1; break;
+    case 'A': m = NavManeuver::Arrive; codeLen = 1; break;
+    case 'K':
+      if (p[1] == 'R') { m = NavManeuver::KeepRight; codeLen = 2; }
+      else if (p[1] == 'L') { m = NavManeuver::KeepLeft; codeLen = 2; }
+      else return false;
+      break;
+    case 'E':
+      if (p[1] == 'R') { m = NavManeuver::ExitRight; codeLen = 2; }
+      else if (p[1] == 'L') { m = NavManeuver::ExitLeft; codeLen = 2; }
+      else if (p[1] == 'X') { m = NavManeuver::Exit; codeLen = 2; }
+      else return false;
+      break;
+    case 'M':
+      if (p[1] == 'G') { m = NavManeuver::Merge; codeLen = 2; }
+      else return false;
+      break;
+    default:
+      return false;
   }
-  if (p[1] != '|') return false;
-  p += 2;
+  if (p[codeLen] != '|') return false;
+  p += codeLen + 1;
 
   // Четыре числа через '|', последнее — до конца строки.
   uint32_t field[4] = {};
@@ -133,8 +171,8 @@ bool nav_apply_packet(const char* msg, uint32_t now) {
     guideVersion++;
     // Разбор пакета — в /elm.log: по этой строке видно, что дошло с телефона и
     // как это понял прибор.
-    storage_log("NAVX maneuver=%c dist_m=%lu speed=%u progress=%u remain_m=%lu",
-                maneuverChar(g.maneuver), (unsigned long)g.dist_m, (unsigned)g.speed_kmh,
+    storage_log("NAVX maneuver=%s dist_m=%lu speed=%u progress=%u remain_m=%lu",
+                maneuverCode(g.maneuver), (unsigned long)g.dist_m, (unsigned)g.speed_kmh,
                 (unsigned)g.progress, (unsigned long)g.remain_m);
   }
   guide = g;

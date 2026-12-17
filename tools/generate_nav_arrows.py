@@ -29,6 +29,15 @@ ARROWS = [
     ("STRAIGHT", "nav-arrow-straight.txt"),
     ("UTURN", "nav-arrow-uturn.txt"),
     ("ARRIVE", "nav-arrow-arrive.txt"),
+    ("SLIGHT_RIGHT", "nav-arrow-slight-right.txt"),
+    ("SLIGHT_LEFT", "nav-arrow-slight-left.txt"),
+    ("KEEP_RIGHT", "nav-arrow-keep-right.txt"),
+    ("KEEP_LEFT", "nav-arrow-keep-left.txt"),
+    ("EXIT_RIGHT", "nav-arrow-exit-right.txt"),
+    ("EXIT_LEFT", "nav-arrow-exit-left.txt"),
+    ("EXIT", "nav-arrow-exit.txt"),
+    ("MERGE", "nav-arrow-merge.txt"),
+    ("ROUNDABOUT", "nav-arrow-roundabout.txt"),
 ]
 
 

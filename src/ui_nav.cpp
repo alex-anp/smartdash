@@ -179,11 +179,20 @@ const char* const* nav_arrow_rows(uint8_t maneuver)
 {
   switch ((NavManeuver)maneuver)
   {
-  case NavManeuver::Right:    return NAV_ARROW_RIGHT;
-  case NavManeuver::Left:     return NAV_ARROW_LEFT;
-  case NavManeuver::Straight: return NAV_ARROW_STRAIGHT;
-  case NavManeuver::Uturn:    return NAV_ARROW_UTURN;
-  case NavManeuver::Arrive:   return NAV_ARROW_ARRIVE;
+  case NavManeuver::Right:       return NAV_ARROW_RIGHT;
+  case NavManeuver::Left:        return NAV_ARROW_LEFT;
+  case NavManeuver::Straight:    return NAV_ARROW_STRAIGHT;
+  case NavManeuver::Uturn:       return NAV_ARROW_UTURN;
+  case NavManeuver::Arrive:      return NAV_ARROW_ARRIVE;
+  case NavManeuver::SlightRight: return NAV_ARROW_SLIGHT_RIGHT;
+  case NavManeuver::SlightLeft:  return NAV_ARROW_SLIGHT_LEFT;
+  case NavManeuver::KeepRight:   return NAV_ARROW_KEEP_RIGHT;
+  case NavManeuver::KeepLeft:    return NAV_ARROW_KEEP_LEFT;
+  case NavManeuver::ExitRight:   return NAV_ARROW_EXIT_RIGHT;
+  case NavManeuver::ExitLeft:    return NAV_ARROW_EXIT_LEFT;
+  case NavManeuver::Exit:        return NAV_ARROW_EXIT;
+  case NavManeuver::Merge:       return NAV_ARROW_MERGE;
+  case NavManeuver::Roundabout:  return NAV_ARROW_ROUNDABOUT;
   }
   return nullptr;
 }
@@ -220,11 +229,20 @@ const char* nav_maneuver_text(uint8_t maneuver)
 {
   switch ((NavManeuver)maneuver)
   {
-  case NavManeuver::Right:    return "TURN RIGHT";
-  case NavManeuver::Left:     return "TURN LEFT";
-  case NavManeuver::Straight: return "STRAIGHT";
-  case NavManeuver::Uturn:    return "U-TURN";
-  case NavManeuver::Arrive:   return "ARRIVE";
+  case NavManeuver::Right:       return "TURN RIGHT";
+  case NavManeuver::Left:        return "TURN LEFT";
+  case NavManeuver::Straight:    return "STRAIGHT";
+  case NavManeuver::Uturn:       return "U-TURN";
+  case NavManeuver::Arrive:      return "ARRIVE";
+  case NavManeuver::SlightRight: return "SLIGHT RIGHT";
+  case NavManeuver::SlightLeft:  return "SLIGHT LEFT";
+  case NavManeuver::KeepRight:   return "KEEP RIGHT";
+  case NavManeuver::KeepLeft:    return "KEEP LEFT";
+  case NavManeuver::ExitRight:   return "EXIT RIGHT";
+  case NavManeuver::ExitLeft:    return "EXIT LEFT";
+  case NavManeuver::Exit:        return "EXIT";
+  case NavManeuver::Merge:       return "MERGE";
+  case NavManeuver::Roundabout:  return "ROUNDABOUT";
   }
   return "";
 }
