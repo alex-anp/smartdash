@@ -103,68 +103,72 @@ NavView nav_view(uint32_t now) {
 // --- Экран навигации -------------------------------------------------------
 // Компоновка (круг 360x360, рабочая окружность r≈175 от центра 180,180):
 //
-//            NAV                        <- заголовок
-//   ┌────────────────────┬─────────────┐
-//   │    ↱               │             │  <- стрелка манёвра слева,
-//   │                    │    042      │     скорость справа
-//   │   150 m            │   km/h      │  <- расстояние под стрелкой
-//   ├────────────────────┴─────────────┤
-//   │  ██████████░░░░░░░░░░░░░░  37%   │  <- прогресс маршрута
-//   │      LEFT 2.4 km                 │  <- остаток до финиша
-//   └──────────────────────────────────┘
+//            NAV                        <- заголовок (поджат вверх)
+//        TURN RIGHT                     <- манёвр словом
+//   ────────────────────────────────
+//   ┌──────┐         ┌───┐
+//   │  ↱   │         │042│          <- стрелка манёвра слева, меньшее
+//   └──────┘         └───┘              табло скорости справа
+//     150 m           km/h           <- расстояние под стрелкой
+//
+//                                    
+//       LEFT 2.4 km                 <- остаток до финиша
+//   ██████████░░░░░░░░░░░░░░  37%   <- прогресс маршрута внизу
+//   ────────────────────────────────
 //              PHONE ON
 //
 // Манёвр и расстояние — самая важная пара в дороге, поэтому они в левой
 // половине и крупно; скорость из пакета навигатора справа, семисегментным
-// рендером, как на Dash и Drag. Ниже — полоса прогресса и остаток: «сколько
-// ещё ехать» одним взглядом. Статус телефона остаётся внизу, как был.
+// рендером, как на Dash и Drag. Верхняя часть поджата вверх, скорость меньше
+// и сдвинута вверх-вправо, а прогресс и остаток стоят подальше вниз: середина
+// экрана остаётся свободной. Статус телефона внизу.
 
 // Геометрия. Раскладка повторяет компоновку экрана:
-//   заголовок NAV (y=34), манёвр словом (y=72), линия 90,
-//   слева значок манёвра 96x96 (центр y=148) и расстояние (y=220), справа
-//   табло скорости (центр y=152) и «km/h» (y=206),
-//   полоса прогресса с процентами (y=246), остаток маршрута (y=274),
+//   заголовок NAV (y=26), манёвр словом (y=54), линия 68,
+//   слева значок манёвра 80x80 (центр x=76, y=118) и расстояние (y=178),
+//   справа табло скорости (центр x=286, y=107) и «km/h» (y=153),
+//   остаток маршрута (y=256), полоса прогресса с процентами (y=274),
 //   линия 294, статус телефона (y=312), подсказка свайпа (y=338).
-// Левая и правая половины — по центру экрана: 90 и 270.
 //
-// Высоты подобраны по кругу: на y=250 свободная ширина — около 320 px, поэтому
-// полоса 170 px с процентами (Font2 без масштаба, до 33 px у «100%») занимает
-// 170+8+33 = 211 и уверенно помещается рядом с осью экрана.
-constexpr int NAV_LEFT_CX = SCREEN_CENTER_X / 2;                    // 90
-constexpr int NAV_RIGHT_CX = SCREEN_CENTER_X + SCREEN_CENTER_X / 2; // 270
-constexpr int NAV_MANEUV_Y = 148;   // центр значка манёвра
-constexpr int NAV_DIST_Y = 220;     // центр строки расстояния до манёвра
-constexpr int NAV_DIST_SIZE = 2;    // Font2 в два раза: «12.4 km» ≈ 98 px в половину
-constexpr int NAV_SPEED_Y = 152;    // центр табло скорости
-constexpr int NAV_UNIT_Y = 206;     // подпись km/h под табло
-constexpr int NAV_BAR_Y = 246;      // полоса прогресса
+// Верхние строки поджаты: линия 68 короче (240 px), потому что круг на этой
+// высоте уже. Слева значок и расстояние сдвинуты к краю, справа табло меньше
+// (32x56, сегмент 5 px) и поднято к верхнему правому углу. Внизу сначала
+// остаток до финиша, под ним полоса прогресса: на y=280 свободная ширина круга
+// около 300 px, поэтому полоса 170 px с процентами (Font2 без масштаба, до
+// 33 px у «100%») занимает 170+8+33 = 211 и уверенно помещается.
+constexpr int NAV_HEADER_Y = 26;    // заголовок NAV MOD
+constexpr int NAV_MANEUVER_Y = 54;  // строка манёвра словом
+constexpr int NAV_LEFT_CX = 76;     // центр значка и расстояния слева
+constexpr int NAV_RIGHT_CX = 286;   // центр табло скорости справа
+constexpr int NAV_MANEUV_Y = 118;   // центр значка манёвра
+constexpr int NAV_DIST_Y = 178;     // центр строки расстояния до манёвра
+constexpr int NAV_SPEED_Y = 107;    // центр табло скорости
+constexpr int NAV_UNIT_Y = 153;     // подпись km/h под табло
+constexpr int NAV_REMAIN_Y = 256;   // остаток маршрута над полосой
+constexpr int NAV_BAR_Y = 274;      // полоса прогресса в самом низу
 constexpr int NAV_BAR_H = 10;
 constexpr int NAV_BAR_W = 170;
 constexpr int NAV_PCT_GAP = 8;      // зазор между полосой и процентами
-constexpr int NAV_REMAIN_Y = 274;   // остаток маршрута под полосой
-constexpr int NAV_RULE_TOP = 90;    // разделитель под словом манёвра
+constexpr int NAV_RULE_TOP = 68;    // разделитель под словом манёвра
 constexpr int NAV_RULE_BOTTOM = 294; // разделитель над статусом телефона
 constexpr int NAV_STATUS_Y = 312;
 constexpr int NAV_HINT_Y = 338;
 
-// Значок манёвра: синий скруглённый квадрат с белой стрелкой внутри. Стрелки в
-// масках нарисованы на весь кадр 96x96 (максимум 86x85 пикселей чернил), поэтому
-// под подложку их надо уменьшить, а не просто положить сверху: иначе белое
-// закрасило бы весь значок и синего фона не осталось бы видно.
-constexpr int NAV_BADGE_W = 96;                  // сторона подложки
-constexpr int NAV_BADGE_R = 20;                  // радиус скругления
-constexpr int NAV_BADGE_ARROW = 66;              // стрелка внутри значка
+// Значок манёвра: синий скруглённый квадрат с белой стрелкой внутри. Стрелки —
+// маски 56x56 по размеру стрелки в значке, рисуются 1:1 без масштабирования.
+constexpr int NAV_BADGE_W = 80;                  // сторона подложки
+constexpr int NAV_BADGE_R = 17;                  // радиус скругления
 constexpr uint16_t NAV_BADGE_BG = 0x1C7F;        // синий фон значка
 constexpr uint16_t NAV_BADGE_INK = 0xFFFF;       // белая стрелка на синем
 
-// Табло скорости на Nav — то же, что на Dash, только меньше: разряды 40x68,
-// сегмент 7 px. Форма одна (два разряда и "km/h"), поэтому отрисовка общая —
-// draw_speed_gauge() из блока Dash. В правой половине табло должно читаться
-// боковым зрением, но спорить размером со стрелкой манёвра ему незачем.
-constexpr int NAV_DIGIT_W = 40;
-constexpr int NAV_DIGIT_H = 68;
-constexpr int NAV_SEG_T = 7;
-constexpr int NAV_DIGIT_GAP = 10;
+// Табло скорости на Nav — то же, что на Dash, только меньше: разряды 32x56,
+// сегмент 5 px. Форма одна (два разряда и "km/h"), поэтому отрисовка общая —
+// draw_speed_gauge() из блока Dash. В правой верхней части табло должно
+// читаться боковым зрением, но спорить размером со стрелкой манёвра ему незачем.
+constexpr int NAV_DIGIT_W = 32;
+constexpr int NAV_DIGIT_H = 56;
+constexpr int NAV_SEG_T = 5;
+constexpr int NAV_DIGIT_GAP = 8;
 constexpr SpeedGauge NAV_SPEED_GAUGE = {
     NAV_RIGHT_CX,
     NAV_SPEED_Y - NAV_DIGIT_H / 2,
@@ -172,7 +176,7 @@ constexpr SpeedGauge NAV_SPEED_GAUGE = {
     NAV_DIGIT_H,
     NAV_SEG_T,
     NAV_DIGIT_GAP,
-    NAV_UNIT_Y - (NAV_SPEED_Y - NAV_DIGIT_H / 2) - NAV_DIGIT_H,  // 20
+    NAV_UNIT_Y - (NAV_SPEED_Y - NAV_DIGIT_H / 2) - NAV_DIGIT_H,  // 18
     2};
 
 const char* const* nav_arrow_rows(uint8_t maneuver)
@@ -263,8 +267,7 @@ void draw_nav_badge(lgfx::LGFX_Device& d, int cx, int cy, const char* const* row
   const uint16_t ink = dim ? UI_DIM : NAV_BADGE_INK;
   d.fillRoundRect(x, y, NAV_BADGE_W, NAV_BADGE_W, NAV_BADGE_R, bg);
   if (rows)
-    draw_icon_mask_scaled(d, cx, cy, NAV_ARROW_W, NAV_ARROW_H, NAV_BADGE_ARROW,
-                          rows, ink);
+    draw_icon_mask(d, cx, cy, NAV_ARROW_W, NAV_ARROW_H, rows, ink);
 }
 
 // Полоса прогресса маршрута: пройденная часть горит цветом активных цифр,
@@ -316,14 +319,15 @@ void draw_nav_screen(const NavView* prev, const NavView& v)
   // Заголовок как на About и на Drag/Trip: шрифт Font2 size 2, а не крупные
   // цифры. Слово MOD ставит Nav в один ряд с замерами — экран показывает режим,
   // а не отдельную величину, и крупный заголовок тут только спорил со стрелкой.
-  screenHeader(d, "NAV MOD", 34, 2);
+  screenHeader(d, "NAV MOD", NAV_HEADER_Y, 2);
 
   // Вторая строка — направление манёвра словом. Она же служит подписью к
   // стрелке: крупная иконка и мелкое слово повторяют друг друга намеренно —
   // стрелка читается сразу, слово уточняет разворот и прибытие.
   d.setTextColor(UI_SUBTLE, TFT_BLACK);
-  d.drawString(v.haveGuide ? nav_maneuver_text(v.maneuver) : "", SCREEN_CENTER_X, 72, 2);
-  drawRule(d, NAV_RULE_TOP);
+  d.drawString(v.haveGuide ? nav_maneuver_text(v.maneuver) : "",
+               SCREEN_CENTER_X, NAV_MANEUVER_Y, 2);
+  drawRule(d, NAV_RULE_TOP, 60, 240);
 
   if (v.haveGuide)
   {
@@ -341,15 +345,11 @@ void draw_nav_screen(const NavView* prev, const NavView& v)
       snprintf(dist, sizeof(dist), "NOW");
     else
       format_nav_dist(v.dist_m, dist, sizeof(dist));
-    // Расстояние — первое, что нужно водителю, поэтому оно крупное. Это Font2 в
-    // два раза, а не Font4: в Font4 нет '.', 'k', 'm' и '/', поэтому «12.4 km»
-    // нарисовалось бы с пропусками. Третий аргумент drawString() — индекс шрифта
-    // (fontdata[]), а не масштаб, поэтому размер задаётся setTextSize().
-    // «245.3 km» в size 2 — это 114 px из ~150 доступных в половине.
-    d.setTextSize(NAV_DIST_SIZE);
+    // Расстояние — первое, что нужно водителю, поэтому оно крупное: Font4
+    // (26 px), без масштабирования, с полными глифами «.», «k», «m», «/».
+    // «9.9 km» занимает 69 px из ~150 доступных в половине.
     d.setTextColor(main, TFT_BLACK);
-    d.drawString(dist, NAV_LEFT_CX, NAV_DIST_Y, &fonts::Font2);
-    d.setTextSize(1);
+    d.drawString(dist, NAV_LEFT_CX, NAV_DIST_Y, &fonts::Font4);
 
     // Правая половина — скорость из пакета навигатора. Табло то же, что на
     // главном экране (draw_speed_gauge): диапазон 0…99, оба разряда видны
@@ -358,14 +358,14 @@ void draw_nav_screen(const NavView* prev, const NavView& v)
     draw_speed_gauge(NAV_SPEED_GAUGE, v.speed, main, UI_FRAME);
     draw_speed_label(NAV_SPEED_GAUGE, muted);
 
-    // Прогресс маршрута и остаток до финиша.
-    snprintf(buf, sizeof(buf), "%u%%", (unsigned)v.progress);
-    draw_nav_progress(d, v.progress, v.stale, buf);
-
+    // Остаток маршрута над полосой, прогресс — в самом низу области подсказки.
     char remain[32];
     format_nav_remain(v.remain_m, remain, sizeof(remain));
     d.setTextColor(main, TFT_BLACK);
     d.drawString(remain, SCREEN_CENTER_X, NAV_REMAIN_Y, 2);
+
+    snprintf(buf, sizeof(buf), "%u%%", (unsigned)v.progress);
+    draw_nav_progress(d, v.progress, v.stale, buf);
   }
   else
   {

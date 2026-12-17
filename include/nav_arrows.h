@@ -3,8 +3,8 @@
 
 // Стрелки манёвра экрана Nav. Сгенерировано tools/generate_nav_arrows.py
 // из tools/nav-arrow-*.txt: 1 символ маски = 1 пиксель экрана.
-constexpr int NAV_ARROW_W = 96;
-constexpr int NAV_ARROW_H = 96;
+constexpr int NAV_ARROW_W = 56;
+constexpr int NAV_ARROW_H = 56;
 
 extern const char* const NAV_ARROW_RIGHT[NAV_ARROW_H];
 extern const char* const NAV_ARROW_LEFT[NAV_ARROW_H];

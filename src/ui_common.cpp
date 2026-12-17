@@ -560,36 +560,10 @@ static void draw_mask(lgfx::LGFX_Device& d, int x0, int y0, int w, int h,
   }
 }
 
-// Иконка нижнего блока: маска центрируется по точке (x, y).
-static void draw_icon_mask(lgfx::LGFX_Device& d, int x, int y, int w, int h,
+// Иконка-маска 1:1, центрированная по точке (x, y).
+void draw_icon_mask(lgfx::LGFX_Device& d, int x, int y, int w, int h,
                     const char* const* rows, uint16_t color) {
   draw_mask(d, x - w / 2, y - h / 2, w, h, rows, color);
-}
-
-// Та же маска, уменьшенная до стороны `dst` и центрированная по (x, y).
-// Ближайший сосед без сглаживания: стрелка манёвра — это сплошной контур из
-// толстых штрихов, и сглаживание на 360-пиксельном экране дало бы серую кайму
-// вместо белой кромки. Коэффициент усадки 96/72 = 1.33, поэтому каждый пиксель
-// источника либо попадает в цель, либо пропускается — дыр в контуре нет, потому
-// что самый тонкий штрих в масках заметно толще единицы.
-void draw_icon_mask_scaled(lgfx::LGFX_Device& d, int x, int y, int srcW, int srcH,
-                           int dst, const char* const* rows, uint16_t color) {
-  const int x0 = x - dst / 2;
-  const int y0 = y - dst / 2;
-  for (int dy = 0; dy < dst; ++dy) {
-    const int sy = dy * srcH / dst;
-    const char* bits = rows[sy];
-    int run = -1;
-    for (int dx = 0; dx <= dst; ++dx) {
-      const int sx = dx * srcW / dst;
-      const bool ink = dx < dst && bits[sx] == '#';
-      if (ink && run < 0) run = dx;
-      if (!ink && run >= 0) {
-        d.drawFastHLine(x0 + run, y0 + dy, dx - run, color);
-        run = -1;
-      }
-    }
-  }
 }
 
 // Цифры нижнего блока: сначала погашенная основа (все сегменты), затем поверх —

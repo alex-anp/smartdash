@@ -171,9 +171,9 @@ void draw_seg_line(lgfx::LGFX_Device& d, const char* text, int centerX, int y,
                    uint16_t on, uint16_t off, bool inactive, bool idle);
 void draw_speed_gauge(const SpeedGauge& s, int speed, uint16_t on, uint16_t off);
 void draw_speed_label(const SpeedGauge& s, uint16_t color);
-// Та же текстовая маска, уменьшенная до стороны `dst` и центрированная по (x, y).
-void draw_icon_mask_scaled(lgfx::LGFX_Device& d, int x, int y, int srcW, int srcH,
-                           int dst, const char* const* rows, uint16_t color);
+// Иконка-маска 1:1, центрированная по точке (x, y).
+void draw_icon_mask(lgfx::LGFX_Device& d, int x, int y, int w, int h,
+                    const char* const* rows, uint16_t color);
 
 // --- Нижний блок Dash ---
 // Температура, напряжение и статус ELM. Линк и фаза сегментов приходят
