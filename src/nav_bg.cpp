@@ -67,14 +67,6 @@ inline uint16_t bswap16(uint16_t v) {
   return (uint16_t)((v >> 8) | (v << 8));
 }
 
-// Затемнение RGB565: каждый канал умножается на percent/100.
-inline uint16_t dim565(uint16_t c, uint8_t percent) {
-  const uint32_t r = ((c >> 11) & 0x1F) * percent / 100;
-  const uint32_t g = ((c >> 5) & 0x3F) * percent / 100;
-  const uint32_t b = (c & 0x1F) * percent / 100;
-  return (uint16_t)((r << 11) | (g << 5) | b);
-}
-
 // Приём кадра (пишет только UI-задача).
 uint8_t* rxBuf = nullptr;        // сюда кладутся чанки
 uint32_t rxId = 0;
@@ -85,6 +77,11 @@ uint32_t rxReceived = 0;
 int rxWidth = 0;
 int rxHeight = 0;
 bool rxActive = false;
+// Момент последнего принятого чанка: если телефон потерял часть чанков и
+// кадр не дособрался, приём обрывается по паузе и телефон получает IMG ERR,
+// а не ждёт свой таймаут подтверждения.
+uint32_t rxLastChunkAt = 0;
+constexpr uint32_t RX_STALL_MS = 900;
 
 // Буфер декодирования, буфер готового к декодированию кадра и задача.
 // Три буфера по 48 КБ в PSRAM: UI-задача принимает следующий кадр в rxBuf,
@@ -126,21 +123,6 @@ const uint16_t* activePixels() {
   const int idx = activeBg;
   if (!bgReady || idx < 0 || idx > 1 || !bgSprites[idx]) return nullptr;
   return static_cast<const uint16_t*>(bgSprites[idx]->getBuffer());
-}
-
-// Затемнить весь кадр равномерно: карта в градациях серого читается под
-// текстом и без дополнительных полос, поэтому верх и низ не выделяются.
-void dimBackground(LGFX_Sprite& sprite) {
-  uint16_t* px = static_cast<uint16_t*>(sprite.getBuffer());
-  if (!px) return;
-  constexpr int kBase = 50;  // общее затемнение карты, %
-  for (int y = 0; y < SCREEN_HEIGHT; ++y) {
-    uint16_t* row = px + y * SCREEN_WIDTH;
-    for (int x = 0; x < SCREEN_WIDTH; ++x) {
-      const uint16_t rgb = bswap16(row[x]);
-      row[x] = bswap16(dim565(rgb, kBase));
-    }
-  }
 }
 
 void postImgEvent(bool ok, uint32_t id) {
@@ -192,7 +174,6 @@ void decoderTask(void*) {
       continue;
     }
 
-    dimBackground(*sp);
     // Пока декодировали, фон могли погасить (конец маршрута/обрыв): тогда
     // кадр не публикуем, иначе старая карта вернулась бы после очистки.
     if (epoch != clearEpoch) {
@@ -309,6 +290,7 @@ bool nav_bg_apply_command(const char* cmd, uint32_t now) {
   rxCrc = 0xFFFFFFFFu;
   rxReceived = 0;
   rxActive = true;
+  rxLastChunkAt = millis();
   haveFrameId = true;
   currentFrameId = id;
   storage_log("NAVBG start id=%lu w=%lu h=%lu bytes=%lu", (unsigned long)id,
@@ -331,6 +313,12 @@ void nav_bg_poll() {
     xSemaphoreGive(frameReady);
   }
   if (!rxActive || !rxBuf) return;
+  // Телефон перестал присылать чанки (потеря на радиоканале): кадр уже не
+  // собрать, сообщаем ERR, чтобы телефон сразу начал следующий кадр.
+  if ((uint32_t)(millis() - rxLastChunkAt) > RX_STALL_MS) {
+    finishRx(false, "stall");
+    return;
+  }
   uint8_t chunk[BLELINK_IMG_CHUNK_MAX];
   size_t len = 0;
   // За такт разбираем до 24 чанков (вместимость кольца канала): кадр 360x360
@@ -358,6 +346,7 @@ void nav_bg_poll() {
     memcpy(rxBuf + rxReceived, chunk + 4, payload);
     rxCrc = crc32Update(rxCrc, chunk + 4, payload);
     rxReceived += (uint32_t)payload;
+    rxLastChunkAt = millis();
     if (rxReceived >= rxBytes) {
       finishRx(true, "done");
       break;  // остальные чанки относятся уже к следующему кадру

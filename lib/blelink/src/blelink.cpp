@@ -206,6 +206,8 @@ struct Timers {
   uint32_t paramFix = 0;
   uint32_t txRetry = 0;     // раньше этого момента отправку не повторяем
   uint32_t indicateAt = 0;  // момент ухода индикации, для таймаута подтверждения
+  uint32_t phyCheck = 0;    // когда в следующий раз проверить PHY по RSSI
+  bool phy1M = false;       // включён 1M PHY: дальнобойнее 2M при слабом сигнале
 };
 Timers timer;
 
@@ -656,11 +658,13 @@ void logStat() {
       if (typeKnown) snprintf(typeBuf, sizeof(typeBuf), "%u", (unsigned)addrType);
       uint8_t txPhy = 0, rxPhy = 0;
       srv->getPhy(connHandle, &txPhy, &rxPhy);
-      alog("LINKPEER addr=%s type=%s itvl=%u lat=%u sup=%u enc=%d bonded=%d mtu=%u phy=%u/%u",
+      int8_t rssi = 0;
+      const bool haveRssi = ble_gap_conn_rssi(connHandle, &rssi) == 0;
+      alog("LINKPEER addr=%s type=%s itvl=%u lat=%u sup=%u enc=%d bonded=%d mtu=%u phy=%u/%u rssi=%d",
            addr[0] ? addr : "-", typeBuf, (unsigned)d.conn_itvl, (unsigned)d.conn_latency,
            (unsigned)d.supervision_timeout, (int)d.sec_state.encrypted,
            (int)d.sec_state.bonded, (unsigned)ble_att_mtu(connHandle),
-           (unsigned)txPhy, (unsigned)rxPhy);
+           (unsigned)txPhy, (unsigned)rxPhy, haveRssi ? (int)rssi : 0);
     }
   }
 }
@@ -674,6 +678,8 @@ void handleConnection() {
     // Канал возит ещё и картинку фона: 2M PHY и DLE поднимают потолок с
     // ~10 КБ/с до десятков КБ/с. Телефон может их не поддержать — тогда
     // параметры просто остаются прежними.
+    timer.phy1M = false;
+    timer.phyCheck = millis() + 5000;
     srv->updatePhy(connHandle, BLE_GAP_LE_PHY_2M_MASK, BLE_GAP_LE_PHY_2M_MASK, 0);
     srv->setDataLen(connHandle, 251);
   }
@@ -706,6 +712,22 @@ void handleConnection() {
       alog("LINK params reset by phone sup=%u, asking again", (unsigned)d.supervision_timeout);
       srv->updateConnParams(connHandle, LINK_CONN_ITVL_MIN, LINK_CONN_ITVL_MAX, LINK_CONN_LATENCY,
                             LINK_CONN_SUPERVISION);
+    }
+  }
+  // Слабый сигнал: 2M PHY теряет чанки фоновых кадров заметно раньше 1M,
+  // поэтому при плохом RSSI переключаемся на 1M, а при восстановлении —
+  // обратно на 2M. Проверка раз в 5 с, чтобы не дёргать контроллер.
+  if ((int32_t)(millis() - timer.phyCheck) >= 0) {
+    timer.phyCheck = millis() + 5000;
+    int8_t rssi = 0;
+    if (ble_gap_conn_rssi(connHandle, &rssi) == 0) {
+      const bool weak = rssi < -85;
+      if (weak != timer.phy1M) {
+        timer.phy1M = weak;
+        const uint8_t mask = weak ? BLE_GAP_LE_PHY_1M_MASK : BLE_GAP_LE_PHY_2M_MASK;
+        srv->updatePhy(connHandle, mask, mask, 0);
+        alog("LINK phy -> %s rssi=%d", weak ? "1M" : "2M", (int)rssi);
+      }
     }
   }
   sendEvents();
@@ -902,6 +924,9 @@ void blelink_init(BleLinkHost* h) {
   // Максимальный MTU: чанки фона-карты уходят по ~510 байт вместо 249,
   // вдвое меньше записей на кадр. Телефон может согласовать меньше.
   NimBLEDevice::setMTU(517);
+  // Максимальная мощность передатчика: на расстоянии 1–2 м канал не теряет
+  // чанки фоновых кадров (по умолчанию стек ставит +3 dBm).
+  NimBLEDevice::setPower(9);
 
   srv = NimBLEDevice::createServer();
   if (!srv) {
