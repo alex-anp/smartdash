@@ -34,6 +34,7 @@
 #include "elm327.h"
 #include "fuel_model.h"
 #include "nav_bg.h"
+#include "nav_map.h"
 #include "screenshot.h"
 #include "settings.h"
 #include "sim.h"
@@ -142,6 +143,18 @@ void serial_cli_loop() {
 
       // `img <path> <w> <h>` — загрузка тестового JPEG фона с SD-карты без
       // телефона; `img clear` — погасить фон. Проверка раскладки на столе.
+      // `navmap` — тестовая сцена без телефона: ломаная из 8 точек на север
+      // и восток от центра, поза в начале, курс на север.
+      if (strcmp(line, "navmap") == 0) {
+        static const int32_t lat[8] = {557539000, 557545000, 557552000, 557558000,
+                                       557564000, 557570000, 557576000, 557582000};
+        static const int32_t lon[8] = {376208000, 376210000, 376211000, 376210000,
+                                       376212000, 376216000, 376220000, 376225000};
+        Serial.println(nav_map_debug_scene(lat, lon, 8, lat[0], lon[0], 0.0f)
+                           ? "navmap: test scene loaded"
+                           : "navmap: failed");
+        continue;
+      }
       if (strncmp(line, "img ", 4) == 0) {
         if (strcmp(line, "img clear") == 0) {
           nav_bg_clear("console");

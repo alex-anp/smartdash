@@ -22,6 +22,7 @@
 #include <freertos/task.h>
 
 #include "blelink.h"
+#include "nav_map.h"
 #include "config.h"
 #include "display.h"
 #include "storage.h"
@@ -277,6 +278,8 @@ bool nav_bg_apply_command(const char* cmd, uint32_t now) {
   }
 
   // Предыдущий недособранный кадр отбрасываем: телефон мог его бросить.
+  // Незавершённую сцену прерываем: кольцо IMG общее.
+  nav_map_abort_rx("img start");
   if (rxActive) finishRx(false, "new img");
   // Кольцо IMG не чистим: телефон шлёт чанки сразу за командой, и первые
   // чанки нового кадра уже могут лежать в кольце. Старые чанки всё равно
@@ -312,6 +315,9 @@ void nav_bg_poll() {
     decodeBusy = true;
     xSemaphoreGive(frameReady);
   }
+  // Сцена векторной карты принимается из того же кольца IMG: пока она
+  // собирается, чанки забирает nav_map_poll().
+  if (nav_map_receiving()) return;
   if (!rxActive || !rxBuf) return;
   // Телефон перестал присылать чанки (потеря на радиоканале): кадр уже не
   // собрать, сообщаем ERR, чтобы телефон сразу начал следующий кадр.
@@ -383,6 +389,10 @@ bool nav_bg_debug_submit(const uint8_t* data, size_t len, int w, int h) {
   completedHeight = h;
   completedPending = true;
   return true;
+}
+
+void nav_bg_abort_rx(const char* why) {
+  if (rxActive) finishRx(false, why);
 }
 
 void nav_bg_clear(const char* why) {

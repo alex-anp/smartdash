@@ -16,6 +16,7 @@
 #include "nav.h"
 #include "nav_arrows.h"
 #include "nav_bg.h"
+#include "nav_map.h"
 #include "ui_compositor.h"
 
 namespace ui {
@@ -44,12 +45,15 @@ struct NavView {
   uint32_t remain_m = 0;
   bool stale = false;  // пакет давно не обновлялся: цифры гаснут до серого
   bool hasBg = false;  // есть фон-карта с телефона
+  bool hasMap = false;  // есть векторная карта (сцена + поза)
   uint32_t bgVersion = 0;  // версия фона: меняется — кадр перерисовывается целиком
+  uint32_t mapVersion = 0;  // версия векторной карты
 };
 
 bool sameNavViewExceptBusy(const NavView& a, const NavView& b) {
   if (a.status != b.status || a.linked != b.linked || a.haveGuide != b.haveGuide ||
-      a.stale != b.stale || a.hasBg != b.hasBg || a.bgVersion != b.bgVersion)
+      a.stale != b.stale || a.hasBg != b.hasBg || a.bgVersion != b.bgVersion ||
+      a.hasMap != b.hasMap || a.mapVersion != b.mapVersion)
     return false;
   if (a.haveGuide &&
       (a.maneuver != b.maneuver || a.dist_m != b.dist_m || a.speed != b.speed ||
@@ -88,6 +92,8 @@ NavView nav_view(uint32_t now) {
   v.busyPhase = (!v.linked && st != LinkStatus::Off) ? busyPhaseAt(now) : -1;
   v.hasBg = nav_bg_available();
   v.bgVersion = nav_bg_version();
+  v.hasMap = nav_map_available();
+  v.mapVersion = nav_map_version();
 
   NavGuidance g = {};
   if (nav_get(g)) {
@@ -315,15 +321,20 @@ void draw_nav_screen(const NavView* prev, const NavView& v)
   auto &d = g();
 
   // Изменилась только фаза внизу — перерисовываем сегменты, а не кадр.
-  if (prev && prev->busyPhase >= 0 && v.busyPhase >= 0 &&
+  // С векторной картой фазу не трогаем: перерисовка куска затёрла бы карту.
+  if (prev && !v.hasMap && prev->busyPhase >= 0 && v.busyPhase >= 0 &&
       prev->busyPhase != v.busyPhase && sameNavViewExceptBusy(*prev, v)) {
     drawBusySegmentsOnly(v.busyPhase);
     flushDirty();
     return;
   }
 
-  const bool bg = v.hasBg;
-  if (bg) {
+  const bool bg = v.hasBg || v.hasMap;
+  if (v.hasMap) {
+    // Векторная карта рисует и фон, и маршрут со стрелкой.
+    d.fillScreen(TFT_BLACK);
+    nav_map_draw(d);
+  } else if (v.hasBg) {
     if (!nav_bg_draw(d)) {
       d.fillScreen(TFT_BLACK);
     }
@@ -453,6 +464,7 @@ class NavScreen final : public ui::Screen {
     const bool linked = blelink_get_info(info) && info.connected;
     const uint32_t gver = nav_version();
     const uint32_t bgver = nav_bg_version();
+    const uint32_t mapver = nav_map_available() ? nav_map_version() : 0;
     // Фаза сегментов меняется сама по времени, поэтому её тоже надо заметить,
     // иначе «PHONE» замрёт. Сама фаза — дешёвое поле: если изменилась только
     // она, копировать поля подсказки заново незачем.
@@ -463,7 +475,7 @@ class NavScreen final : public ui::Screen {
     // drawn_ тогда само заметит переход «живое → устаревшее».
     const bool staleTick = (f.now - staleCheckedAt_) >= NAV_STALE_MS / 8;
     if (built_ && !staleTick && gver == guideVer_ && st == status_ && linked == linked_ &&
-        bgver == bgVer_) {
+        bgver == bgVer_ && mapver == mapVer_) {
       view_.busyPhase = phase;
       busyPhase_ = phase;
       return;
@@ -473,6 +485,7 @@ class NavScreen final : public ui::Screen {
     built_ = true;
     guideVer_ = gver;
     bgVer_ = bgver;
+    mapVer_ = mapver;
     status_ = st;
     linked_ = linked;
     busyPhase_ = phase;
@@ -493,6 +506,7 @@ class NavScreen final : public ui::Screen {
   bool built_ = false;  // view_ собран хотя бы раз
   uint32_t guideVer_ = 0;
   uint32_t bgVer_ = 0;
+  uint32_t mapVer_ = 0;
   LinkStatus status_ = LinkStatus::Off;
   bool linked_ = false;
   uint32_t staleCheckedAt_ = 0;

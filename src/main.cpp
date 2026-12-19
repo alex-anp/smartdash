@@ -22,6 +22,7 @@
 #include "fuel_model.h"
 #include "nav.h"
 #include "nav_bg.h"
+#include "nav_map.h"
 #include "ui.h"
 #include "perf.h"
 #include "screenshot.h"
@@ -57,6 +58,7 @@ void setup() {
   display_init();  // ST77916 + подсветка + CST816S
   ui_init();       // Выделить спрайт и сбросить кэши отрисовки
   nav_bg_init();   // Спрайты фона-карты и задача декодирования JPEG
+  nav_map_init();  // Векторная навигационная карта
   // Первый кадр дашборда рисуется в первом же loop(), а BLE начинает подключение
   // сразу после инициализации — стартовой заставки нет.
   web_init();      // Поднять точку доступа SmartDash-<id>

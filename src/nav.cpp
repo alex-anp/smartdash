@@ -20,6 +20,7 @@
 
 #include "blelink.h"
 #include "nav_bg.h"
+#include "nav_map.h"
 #include "storage.h"
 
 namespace {
@@ -193,11 +194,13 @@ void nav_track() {
   if (wasOn && !on) {
     clearGuidance("link off");
     nav_bg_clear("link off");
+    nav_map_clear("link off");
   } else if (wasLinked && !linked) {
     // Обрыв линка тоже гасит подсказку сразу: после переподключения состояние
     // навигации неизвестно, а приложение пришлёт новый пакет само.
     clearGuidance("link lost");
     nav_bg_clear("link lost");
+    nav_map_clear("link lost");
   }
   wasOn = on;
   wasLinked = linked;

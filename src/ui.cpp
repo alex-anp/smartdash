@@ -20,6 +20,7 @@
 #include "link_cmds.h"
 #include "nav.h"
 #include "nav_bg.h"
+#include "nav_map.h"
 #include "perf.h"
 #include "settings.h"
 #include "sim.h"
@@ -620,6 +621,7 @@ static void loopUi() {
   // Пакет `NV|` обновляет подсказку, `nav end` её гасит, остальное — в журнал.
   link_cmds_poll();
   nav_track();
+  nav_map_poll();
   nav_bg_poll();
 
   t = micros();

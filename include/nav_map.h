@@ -1,0 +1,63 @@
+#ifndef NAV_MAP_H
+#define NAV_MAP_H
+
+#include <Arduino.h>
+#include <stdint.h>
+
+#include <LovyanGFX.hpp>
+
+// Векторная навигационная карта экрана Nav: телефон присылает ломаную
+// маршрута и текущую позу, модуль рисует её сам (тёмный фон, светящаяся
+// линия маршрута, стрелка в центре, поворот по курсу).
+//
+// Протокол:
+//   CMD `SCN <id> <bytes> <crc32>` — начало сцены; бинарные чанки идут в
+//   характеристику IMG тем же форматом [id:2][offset:2][payload], что и
+//   кадры фона. Тело сцены (little-endian):
+//     u8 version = 1, u8 flags, u16 count,
+//     count × (int32 latE7, int32 lonE7).
+//   CMD `PS <latE7> <lonE7> <heading10> <speed10>` — текущая поза
+//   (heading в градусах × 10, скорость км/ч × 10).
+//   Ответ телефону через EVT: `MAP OK <id>` / `MAP ERR <id>`.
+//
+// Контракт и формат — docs/LINK_DEV.md, docs/nav_map.md в ScooterNav.
+
+// Тестовая сцена без телефона: ломаная в 1e-7 градуса и поза в начале.
+// Нужна для проверки отрисовки на столе (команда `navmap test`).
+bool nav_map_debug_scene(const int32_t* latE7, const int32_t* lonE7, int count,
+                         int32_t poseLatE7, int32_t poseLonE7, float headingDeg);
+
+// Сбросить состояние карты (вызывается при старте прошивки).
+void nav_map_init();
+
+// Разобрать команду начала сцены `SCN ...`. true — команда обработана.
+bool nav_map_apply_command(const char* cmd, uint32_t now);
+
+// Разобрать команду позы `PS ...`. true — команда обработана.
+bool nav_map_apply_pose(const char* cmd);
+
+// Забрать чанки сцены из кольца IMG и собрать её. Вызывать каждый такт
+// UI-задачи до nav_bg_poll(). Один чанк из кольца забирает тот, кто позвал
+// первым: nav_bg_poll() проверяет nav_map_receiving() и уступает приём.
+void nav_map_poll();
+
+// Приём сцены идёт прямо сейчас: nav_bg_poll() в это время не должен забирать
+// чанки из общего кольца IMG.
+bool nav_map_receiving();
+
+// Есть ли готовая сцена для отрисовки.
+bool nav_map_available();
+
+// Версия карты: растёт на новую сцену и позу — экран по ней перерисовывается.
+uint32_t nav_map_version();
+
+// Нарисовать карту в цель отрисовки (360×360, фон и маршрут со стрелкой).
+void nav_map_draw(lgfx::LGFX_Device& dst);
+
+// Прервать приём текущей сцены (например, пришёл кадр фона).
+void nav_map_abort_rx(const char* why);
+
+// Погасить карту: конец маршрута, обрыв линка, выключение канала.
+void nav_map_clear(const char* why);
+
+#endif  // NAV_MAP_H

@@ -51,6 +51,9 @@ bool nav_bg_draw(lgfx::LGFX_Device& dst);
 // Размеры кадра передаёт вызывающий: из файла они не разбираются.
 bool nav_bg_debug_submit(const uint8_t* data, size_t len, int w, int h);
 
+// Прервать приём текущего кадра (например, началась векторная сцена).
+void nav_bg_abort_rx(const char* why);
+
 // Погасить фон: конец маршрута, обрыв линка, выключение канала.
 void nav_bg_clear(const char* why);
 

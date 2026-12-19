@@ -1,0 +1,507 @@
+/*
+ * Векторная навигационная карта экрана Nav.
+ *
+ * Поток:
+ *   UI-задача: nav_map_apply_command() (команда SCN из CMD), nav_map_poll()
+ *              (бинарные чанки сцены из характеристики IMG) и
+ *              nav_map_apply_pose() (команда PS из CMD);
+ *   отрисовка: nav_map_draw() каждый кадр экрана Nav — тёмный фон, линия
+ *              маршрута капсулами с ореолом, стрелка-курсор в центре.
+ *
+ * Координаты сцены — широта/долгота в 1e-7 градуса; проекция в локальные метры
+ * от текущей позы делается при отрисовке.
+ */
+#include "nav_map.h"
+
+#include <ctype.h>
+#include <esp_heap_caps.h>
+#include <math.h>
+#include <string.h>
+
+#include "blelink.h"
+#include "nav_bg.h"
+#include "config.h"
+#include "storage.h"
+
+namespace {
+
+constexpr size_t SCENE_MAX_BYTES = 32 * 1024;
+constexpr int SCENE_MAX_POINTS = 2000;
+constexpr uint32_t SCENE_STALL_MS = 900;
+constexpr uint32_t SCENE_RX_RING = 32;
+
+// Приём сцены (пишет только UI-задача).
+uint8_t* rxBuf = nullptr;
+uint32_t rxId = 0;
+uint32_t rxBytes = 0;
+uint32_t rxCrcExpected = 0;
+uint32_t rxCrc = 0xFFFFFFFFu;
+uint32_t rxReceived = 0;
+uint32_t rxLastChunkAt = 0;
+bool rxActive = false;
+
+// Готовая сцена: широта/долгота в 1e-7 градуса.
+double* sceneLat = nullptr;
+double* sceneLon = nullptr;
+int sceneCount = 0;
+bool sceneReady = false;
+uint32_t version = 0;
+
+// Поза: широта/долгота в 1e-7, курс (градусы × 10), скорость (км/ч × 10).
+double poseLat = 0, poseLon = 0;
+float poseHeading = 0;
+float poseSpeed = 0;
+bool havePose = false;
+
+// Масштаб карты: пикселей на метр.
+constexpr float PX_PER_M = 0.75f;
+// Курсор — в центре экрана.
+constexpr float CURSOR_X = SCREEN_WIDTH / 2.0f;
+constexpr float CURSOR_Y = SCREEN_HEIGHT / 2.0f;
+
+bool parseUint(const char*& p, uint32_t& out) {
+  if (*p < '0' || *p > '9') return false;
+  uint64_t n = 0;
+  int digits = 0;
+  while (*p >= '0' && *p <= '9') {
+    n = n * 10 + (uint64_t)(*p - '0');
+    if (++digits > 10 || n > 0xFFFFFFFFull) return false;
+    p++;
+  }
+  out = (uint32_t)n;
+  return true;
+}
+
+bool parseInt(const char*& p, int32_t& out) {
+  bool neg = false;
+  if (*p == '-') { neg = true; p++; }
+  else if (*p == '+') { p++; }
+  uint32_t v = 0;
+  if (!parseUint(p, v)) return false;
+  out = neg ? -(int32_t)v : (int32_t)v;
+  return true;
+}
+
+bool skipSpace(const char*& p) {
+  if (*p != ' ') return false;
+  while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+  return true;
+}
+
+uint32_t crc32Update(uint32_t crc, const uint8_t* data, size_t len) {
+  while (len--) {
+    crc ^= *data++;
+    for (int bit = 0; bit < 8; bit++) {
+      crc = (crc >> 1) ^ (0xEDB88320u & (uint32_t)-(int32_t)(crc & 1u));
+    }
+  }
+  return crc;
+}
+
+int32_t readI32(const uint8_t* p) {
+  return (int32_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
+                   ((uint32_t)p[3] << 24));
+}
+
+void postMapEvent(bool ok, uint32_t id) {
+  char msg[32];
+  snprintf(msg, sizeof(msg), "MAP %s %lu", ok ? "OK" : "ERR", (unsigned long)id);
+  blelink_event_post(msg);
+}
+
+void finishRx(bool ok, const char* why) {
+  if (!rxActive) return;
+  rxActive = false;
+  if (!ok) {
+    storage_log("NAVMAP aborted id=%lu (%s)", (unsigned long)rxId, why);
+    postMapEvent(false, rxId);
+    return;
+  }
+  const uint32_t crc = ~rxCrc;
+  if (crc != rxCrcExpected) {
+    storage_log("NAVMAP crc fail id=%lu got=%08lX want=%08lX", (unsigned long)rxId,
+                (unsigned long)crc, (unsigned long)rxCrcExpected);
+    postMapEvent(false, rxId);
+    return;
+  }
+  if (rxBytes < 4) { postMapEvent(false, rxId); return; }
+  const uint8_t versionByte = rxBuf[0];
+  const uint16_t count = (uint16_t)(rxBuf[2] | (rxBuf[3] << 8));
+  if (versionByte != 1 || count < 2 || count > SCENE_MAX_POINTS ||
+      rxBytes != 4u + (uint32_t)count * 8u) {
+    storage_log("NAVMAP bad scene id=%lu ver=%u count=%u bytes=%lu", (unsigned long)rxId,
+                (unsigned)versionByte, (unsigned)count, (unsigned long)rxBytes);
+    postMapEvent(false, rxId);
+    return;
+  }
+  if (!sceneLat || !sceneLon) { postMapEvent(false, rxId); return; }
+  for (int i = 0; i < (int)count; ++i) {
+    sceneLat[i] = (double)readI32(rxBuf + 4 + i * 8) / 1e7;
+    sceneLon[i] = (double)readI32(rxBuf + 4 + i * 8 + 4) / 1e7;
+  }
+  sceneCount = (int)count;
+  if (!havePose) {
+    poseLat = sceneLat[0];
+    poseLon = sceneLon[0];
+    havePose = true;
+  }
+  sceneReady = true;
+  version++;
+  storage_log("NAVMAP scene id=%lu n=%u", (unsigned long)rxId, (unsigned)count);
+  postMapEvent(true, rxId);
+}
+
+void ensureBuffers() {
+  if (!rxBuf) {
+    rxBuf = static_cast<uint8_t*>(
+        heap_caps_malloc(SCENE_MAX_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  }
+  if (!sceneLat) {
+    sceneLat = static_cast<double*>(
+        heap_caps_malloc(SCENE_MAX_POINTS * sizeof(double), MALLOC_CAP_SPIRAM));
+    sceneLon = static_cast<double*>(
+        heap_caps_malloc(SCENE_MAX_POINTS * sizeof(double), MALLOC_CAP_SPIRAM));
+  }
+}
+
+// Локальные метры от текущей позы (плоская проекция).
+float metersX(double lon, double lat) {
+  return (float)((lon - poseLon) * 111320.0 * cos(poseLat * 0.017453292519943295));
+}
+float metersY(double lat) {
+  return (float)(-(lat - poseLat) * 110540.0);
+}
+
+void toScreen(float x, float y, float headingRad, float& sx, float& sy) {
+  // На экране «вверх» — направление движения; мир (x на восток, y на юг).
+  // Экранные координаты: вверх = север при курсе 0.
+  const float c = cosf(headingRad), s = sinf(headingRad);
+  sx = CURSOR_X + (x * c - y * s) * PX_PER_M;
+  sy = CURSOR_Y + (-x * s - y * c) * PX_PER_M;
+}
+
+uint16_t rgb565(uint32_t c) {
+  return (uint16_t)(((c >> 8) & 0xF800) | ((c >> 5) & 0x07E0) | ((c >> 3) & 0x1F));
+}
+
+uint32_t spread565(uint16_t c) {
+  return (c | ((uint32_t)c << 16)) & 0x07E0F81F;
+}
+
+inline uint16_t bswap16(uint16_t v) {
+  return (uint16_t)((v >> 8) | (v << 8));
+}
+
+// Буфер хранится в порядке swap565 (старший байт первым) — так же, как буферы
+// спрайтов LovyanGFX, которые pushImage(uint16_t*) выводит без конвертации.
+// Смешиваем в native RGB565, а храним с перестановкой байт.
+inline void blendPixel(uint16_t* p, uint16_t rgb, int a) {
+  if (a <= 0) return;
+  uint32_t d = spread565(bswap16(*p));
+  uint32_t src = spread565(rgb);
+  d = ((d * (32 - a) + src * a) >> 5) & 0x07E0F81F;
+  *p = bswap16((uint16_t)(d | (d >> 16)));
+}
+
+void setPixelSafe(uint16_t* buf, int x, int y, uint16_t rgb, int a) {
+  if (x < 0 || x >= SCREEN_WIDTH || y < 0 || y >= SCREEN_HEIGHT || a <= 0) return;
+  blendPixel(buf + y * SCREEN_WIDTH + x, rgb, a);
+}
+
+// Капсула: отрезок с радиусом; ядро + мягкий ореол. Построчно: на каждой
+// строке считается горизонтальный интервал капсулы, пиксели внутри
+// заливаются/смешиваются без sqrt (кроме кромки ядра).
+void drawCapsule(uint16_t* buf, float ax, float ay, float bx, float by,
+                 float rc, float rg, uint16_t coreRgb, uint16_t glowRgb) {
+  const float miny = fminf(ay, by) - rg, maxy = fmaxf(ay, by) + rg;
+  int y0 = (int)floorf(miny), y1 = (int)ceilf(maxy);
+  if (y1 < 0 || y0 >= SCREEN_HEIGHT) return;
+  y0 = y0 < 0 ? 0 : y0;
+  y1 = y1 >= SCREEN_HEIGHT ? SCREEN_HEIGHT - 1 : y1;
+  const float dx = bx - ax, dy = by - ay;
+  const float len = sqrtf(dx * dx + dy * dy);
+  const float ux = len > 0.001f ? dx / len : 0.0f;
+  const float uy = len > 0.001f ? dy / len : 0.0f;
+  const float minx = fminf(ax, bx) - rg, maxx = fmaxf(ax, bx) + rg;
+  int x0 = (int)floorf(minx), x1 = (int)ceilf(maxx);
+  if (x1 < 0 || x0 >= SCREEN_WIDTH) return;
+  x0 = x0 < 0 ? 0 : x0;
+  x1 = x1 >= SCREEN_WIDTH ? SCREEN_WIDTH - 1 : x1;
+
+  const float rg2 = rg * rg;
+  const float rc2 = rc * rc;
+  const float rcIn = rc > 0.5f ? (rc - 0.5f) * (rc - 0.5f) : -1.0f;
+  const float rcOut = (rc + 0.5f) * (rc + 0.5f);
+  const float invGlow = rg > rc ? 1.0f / (rg - rc) : 0.0f;
+
+  for (int y = y0; y <= y1; ++y) {
+    const float py = y + 0.5f - ay;
+    for (int x = x0; x <= x1; ++x) {
+      const float px = x + 0.5f - ax;
+      float t = px * ux + py * uy;
+      if (t < 0) t = 0; else if (t > len) t = len;
+      const float rx = px - ux * t, ry = py - uy * t;
+      const float d2 = rx * rx + ry * ry;
+      if (d2 >= rg2) continue;
+      uint16_t* p = buf + y * SCREEN_WIDTH + x;
+      // Ореол: (rg - d) / (rg - rc) — к краю плавно гаснет.
+      if (invGlow > 0 && d2 > rc2) {
+        const float g = (rg - sqrtf(d2)) * invGlow;
+        const int ga = (int)(g * 8 + 0.5f);
+        if (ga > 0) blendPixel(p, glowRgb, ga);
+      }
+      // Ядро: полностью внутри rc-0.5, антиалиасинг на кромке.
+      if (d2 <= rcIn) {
+        blendPixel(p, coreRgb, 32);
+      } else if (d2 < rcOut) {
+        const int ca = (int)((rc + 0.5f - sqrtf(d2)) * 32 + 0.5f);
+        if (ca > 0) blendPixel(p, coreRgb, ca > 32 ? 32 : ca);
+      }
+    }
+  }
+}
+
+// Стрелка курсора: остриё вверх (y растёт вниз), выемка в основании; два
+// прохода — обводка крупнее и заливка внутри.
+void drawArrow(uint16_t* buf, float cx, float cy, uint16_t fillRgb, uint16_t strokeRgb) {
+  for (int pass = 0; pass < 2; ++pass) {
+    const uint16_t col = pass ? fillRgb : strokeRgb;
+    const float tipY = cy - (pass ? 12.0f : 14.5f);
+    const float baseY = cy + (pass ? 9.5f : 12.0f);
+    const float notchY = cy + (pass ? 2.0f : 3.0f);
+    const float halfW = pass ? 8.0f : 10.5f;
+    int y0 = (int)floorf(tipY), y1 = (int)ceilf(baseY);
+    y0 = y0 < 0 ? 0 : y0;
+    y1 = y1 >= SCREEN_HEIGHT ? SCREEN_HEIGHT - 1 : y1;
+    for (int y = y0; y <= y1; ++y) {
+      const float py = y + 0.5f;
+      if (py < tipY || py > baseY) continue;
+      const float outer = halfW * (py - tipY) / (baseY - tipY);
+      const float notch = py > notchY ? halfW * (py - notchY) / (baseY - notchY) : 0.0f;
+      int xa = (int)ceilf(cx - outer - 0.5f);
+      int xb = (int)floorf(cx + outer - 0.5f);
+      xa = xa < 0 ? 0 : xa;
+      xb = xb >= SCREEN_WIDTH ? SCREEN_WIDTH - 1 : xb;
+      for (int x = xa; x <= xb; ++x) {
+        const float px = x + 0.5f - cx;
+        if (notch > 0 && fabsf(px) < notch) continue;
+        setPixelSafe(buf, x, y, col, 32);
+      }
+    }
+  }
+}
+
+void fillBackground(uint16_t* buf) {
+  // Тёмный градиент: к краям темнее.
+  const uint16_t center = rgb565(0x0A1838);
+  const uint16_t edge = rgb565(0x01040C);
+  const float cx = SCREEN_WIDTH / 2.0f, cy = SCREEN_HEIGHT / 2.0f;
+  const float maxD = sqrtf(cx * cx + cy * cy);
+  for (int y = 0; y < SCREEN_HEIGHT; ++y) {
+    for (int x = 0; x < SCREEN_WIDTH; ++x) {
+      const float dx = x + 0.5f - cx, dy = y + 0.5f - cy;
+      float t = sqrtf(dx * dx + dy * dy) / maxD;
+      if (t > 1) t = 1;
+      const int r = ((center >> 11) & 0x1F) + (int)((((edge >> 11) & 0x1F) - ((center >> 11) & 0x1F)) * t);
+      const int g = ((center >> 5) & 0x3F) + (int)((((edge >> 5) & 0x3F) - ((center >> 5) & 0x3F)) * t);
+      const int b = (center & 0x1F) + (int)(((edge & 0x1F) - (center & 0x1F)) * t);
+      const uint16_t c = (uint16_t)((r << 11) | (g << 5) | b);
+      buf[y * SCREEN_WIDTH + x] = bswap16(c);
+    }
+  }
+}
+
+}  // namespace
+
+// Фон и рабочий буфер: считаются один раз, при отрисовке фон копируется в
+// рабочий буфер и поверх него рисуются маршрут и стрелка.
+uint16_t* bgBuf = nullptr;
+uint16_t* workBuf = nullptr;
+
+void ensureDrawBuffers() {
+  const size_t pixels = (size_t)SCREEN_WIDTH * SCREEN_HEIGHT;
+  if (!bgBuf) {
+    bgBuf = static_cast<uint16_t*>(
+        heap_caps_malloc(pixels * sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (bgBuf) fillBackground(bgBuf);
+  }
+  if (!workBuf) {
+    workBuf = static_cast<uint16_t*>(
+        heap_caps_malloc(pixels * sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  }
+}
+
+void nav_map_init() {
+  ensureBuffers();
+  ensureDrawBuffers();
+  storage_log("NAVMAP ready max=%u", (unsigned)SCENE_MAX_BYTES);
+}
+
+bool nav_map_apply_command(const char* cmd, uint32_t now) {
+  (void)now;
+  if (!cmd) return false;
+  if (tolower((unsigned char)cmd[0]) != 's' || tolower((unsigned char)cmd[1]) != 'c' ||
+      tolower((unsigned char)cmd[2]) != 'n' || cmd[3] != ' ') {
+    return false;
+  }
+  const char* p = cmd + 4;
+  uint32_t id = 0, bytes = 0, crc = 0;
+  if (!parseUint(p, id) || !skipSpace(p)) return false;
+  if (!parseUint(p, bytes) || !skipSpace(p)) return false;
+  if (!parseUint(p, crc)) return false;
+  while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+  if (*p != '\0') return false;
+
+  if (bytes < 4 || bytes > SCENE_MAX_BYTES) {
+    storage_log("NAVMAP bad params id=%lu bytes=%lu", (unsigned long)id, (unsigned long)bytes);
+    return true;
+  }
+  ensureBuffers();
+  if (!rxBuf) { postMapEvent(false, id); return true; }
+  // Кадр фона и сцена делят кольцо IMG: незавершённый кадр фона прерываем.
+  nav_bg_abort_rx("scene start");
+  if (rxActive) finishRx(false, "new scene");
+  rxId = id;
+  rxBytes = bytes;
+  rxCrcExpected = crc;
+  rxCrc = 0xFFFFFFFFu;
+  rxReceived = 0;
+  rxActive = true;
+  rxLastChunkAt = millis();
+  storage_log("NAVMAP start id=%lu bytes=%lu", (unsigned long)id, (unsigned long)bytes);
+  return true;
+}
+
+bool nav_map_apply_pose(const char* cmd) {
+  if (!cmd) return false;
+  if (tolower((unsigned char)cmd[0]) != 'p' || tolower((unsigned char)cmd[1]) != 's' ||
+      cmd[2] != ' ') {
+    return false;
+  }
+  const char* p = cmd + 3;
+  int32_t lat = 0, lon = 0, heading = 0, speed = 0;
+  if (!parseInt(p, lat) || !skipSpace(p)) return false;
+  if (!parseInt(p, lon) || !skipSpace(p)) return false;
+  if (!parseInt(p, heading) || !skipSpace(p)) return false;
+  if (!parseInt(p, speed)) return false;
+  while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+  if (*p != '\0') return false;
+
+  poseLat = (double)lat / 1e7;
+  poseLon = (double)lon / 1e7;
+  poseHeading = (float)heading / 10.0f;
+  poseSpeed = (float)speed / 10.0f;
+  havePose = true;
+  version++;
+  return true;
+}
+
+void nav_map_poll() {
+  if (rxActive && (uint32_t)(millis() - rxLastChunkAt) > SCENE_STALL_MS) {
+    finishRx(false, "stall");
+  }
+  if (!rxActive || !rxBuf) return;
+  uint8_t chunk[BLELINK_IMG_CHUNK_MAX];
+  size_t len = 0;
+  for (int i = 0; i < 24; ++i) {
+    if (!blelink_take_img_chunk(chunk, sizeof(chunk), &len)) break;
+    if (!rxActive || len < 4) continue;
+    const uint16_t id = (uint16_t)(chunk[0] | (chunk[1] << 8));
+    const uint16_t offset = (uint16_t)(chunk[2] | (chunk[3] << 8));
+    if (id != (uint16_t)rxId) continue;
+    if (offset != (uint16_t)rxReceived) {
+      finishRx(false, "chunk order");
+      continue;
+    }
+    const size_t payload = len - 4;
+    if (rxReceived + payload > rxBytes || rxReceived + payload > SCENE_MAX_BYTES) {
+      finishRx(false, "overflow");
+      continue;
+    }
+    memcpy(rxBuf + rxReceived, chunk + 4, payload);
+    rxCrc = crc32Update(rxCrc, chunk + 4, payload);
+    rxReceived += (uint32_t)payload;
+    rxLastChunkAt = millis();
+    if (rxReceived >= rxBytes) {
+      finishRx(true, "done");
+      break;
+    }
+  }
+}
+
+bool nav_map_receiving() { return rxActive; }
+
+bool nav_map_available() { return sceneReady && sceneCount >= 2; }
+
+uint32_t nav_map_version() { return version; }
+
+void nav_map_draw(lgfx::LGFX_Device& dst) {
+  if (!sceneReady || sceneCount < 2 || !sceneLat || !sceneLon) return;
+  ensureDrawBuffers();
+  if (!bgBuf || !workBuf) {
+    dst.fillScreen(TFT_BLACK);
+    return;
+  }
+  const size_t pixels = (size_t)SCREEN_WIDTH * SCREEN_HEIGHT;
+  memcpy(workBuf, bgBuf, pixels * sizeof(uint16_t));
+
+  const float headingRad = poseHeading * 0.017453292519943295f;
+  const uint16_t routeCore = rgb565(0xA6FF3D);
+  const uint16_t routeGlow = rgb565(0x96FF3C);
+
+  float prevX = 0, prevY = 0;
+  bool havePrev = false;
+  for (int i = 0; i < sceneCount; ++i) {
+    const float mx = metersX(sceneLon[i], sceneLat[i]);
+    const float my = metersY(sceneLat[i]);
+    float sx, sy;
+    toScreen(mx, my, headingRad, sx, sy);
+    if (havePrev) {
+      const float minx = fminf(prevX, sx), maxx = fmaxf(prevX, sx);
+      const float miny = fminf(prevY, sy), maxy = fmaxf(prevY, sy);
+      if (maxx > -12 && minx < SCREEN_WIDTH + 12 && maxy > -12 && miny < SCREEN_HEIGHT + 12) {
+        drawCapsule(workBuf, prevX, prevY, sx, sy, 3.0f, 9.0f, routeCore, routeGlow);
+      }
+    }
+    prevX = sx;
+    prevY = sy;
+    havePrev = true;
+  }
+
+  drawArrow(workBuf, CURSOR_X, CURSOR_Y, rgb565(0xFFFFFF), rgb565(0x020816));
+
+  dst.pushImage(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, workBuf);
+}
+
+void nav_map_abort_rx(const char* why) {
+  if (rxActive) finishRx(false, why);
+}
+
+bool nav_map_debug_scene(const int32_t* latE7, const int32_t* lonE7, int count,
+                         int32_t poseLatE7, int32_t poseLonE7, float headingDeg) {
+  if (!latE7 || !lonE7 || count < 2 || count > SCENE_MAX_POINTS) return false;
+  ensureBuffers();
+  if (!sceneLat || !sceneLon) return false;
+  for (int i = 0; i < count; ++i) {
+    sceneLat[i] = (double)latE7[i] / 1e7;
+    sceneLon[i] = (double)lonE7[i] / 1e7;
+  }
+  sceneCount = count;
+  poseLat = (double)poseLatE7 / 1e7;
+  poseLon = (double)poseLonE7 / 1e7;
+  poseHeading = headingDeg;
+  poseSpeed = 0;
+  havePose = true;
+  sceneReady = true;
+  version++;
+  return true;
+}
+
+void nav_map_clear(const char* why) {
+  if (rxActive) finishRx(false, "clear");
+  sceneReady = false;
+  sceneCount = 0;
+  havePose = false;
+  version++;
+  storage_log("NAVMAP cleared (%s)", why ? why : "?");
+}

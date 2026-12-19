@@ -17,6 +17,7 @@
 #include "blelink.h"
 #include "nav.h"
 #include "nav_bg.h"
+#include "nav_map.h"
 #include "storage.h"
 
 namespace {
@@ -36,6 +37,23 @@ bool hasImgPrefix(const char* cmd) {
          cmd[3] == ' ';
 }
 
+// Команда начала векторной сцены навигации: `SCN <id> <bytes> <crc32>`.
+bool hasScenePrefix(const char* cmd) {
+  return strlen(cmd) >= 4 &&
+         (cmd[0] == 'S' || cmd[0] == 's') &&
+         (cmd[1] == 'C' || cmd[1] == 'c') &&
+         (cmd[2] == 'N' || cmd[2] == 'n') &&
+         cmd[3] == ' ';
+}
+
+// Команда позы для векторной карты: `PS <latE7> <lonE7> <heading10> <speed10>`.
+bool hasPosePrefix(const char* cmd) {
+  return strlen(cmd) >= 3 &&
+         (cmd[0] == 'P' || cmd[0] == 'p') &&
+         (cmd[1] == 'S' || cmd[1] == 's') &&
+         cmd[2] == ' ';
+}
+
 }  // namespace
 
 const char* link_cmds_handle(const char* cmd, uint32_t now) {
@@ -51,10 +69,17 @@ const char* link_cmds_handle(const char* cmd, uint32_t now) {
   if (strcmp(cmd, NAV_END_COMMAND) == 0) {
     nav_end("phone");
     nav_bg_clear("nav end");
+    nav_map_clear("nav end");
     return "nav end";
   }
   if (hasImgPrefix(cmd)) {
     return nav_bg_apply_command(cmd, now) ? "img start" : "img bad";
+  }
+  if (hasScenePrefix(cmd)) {
+    return nav_map_apply_command(cmd, now) ? "scene start" : "scene bad";
+  }
+  if (hasPosePrefix(cmd)) {
+    return nav_map_apply_pose(cmd) ? "pose" : "pose bad";
   }
   // Неизвестная команда видна в журнале только длиной: канал открыт
   // приложению, и писать чужие строки на карту целиком нельзя.
