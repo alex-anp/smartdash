@@ -46,6 +46,14 @@ bool hasScenePrefix(const char* cmd) {
          cmd[3] == ' ';
 }
 
+// Команда фоновых улиц векторной карты: `BG <id> <bytes> <crc32>`.
+bool hasBgPrefix(const char* cmd) {
+  return strlen(cmd) >= 3 &&
+         (cmd[0] == 'B' || cmd[0] == 'b') &&
+         (cmd[1] == 'G' || cmd[1] == 'g') &&
+         cmd[2] == ' ';
+}
+
 // Команда позы для векторной карты: `PS <latE7> <lonE7> <heading10> <speed10>`.
 bool hasPosePrefix(const char* cmd) {
   return strlen(cmd) >= 3 &&
@@ -77,6 +85,9 @@ const char* link_cmds_handle(const char* cmd, uint32_t now) {
   }
   if (hasScenePrefix(cmd)) {
     return nav_map_apply_command(cmd, now) ? "scene start" : "scene bad";
+  }
+  if (hasBgPrefix(cmd)) {
+    return nav_map_apply_command(cmd, now) ? "bg start" : "bg bad";
   }
   if (hasPosePrefix(cmd)) {
     return nav_map_apply_pose(cmd) ? "pose" : "pose bad";
