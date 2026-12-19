@@ -26,9 +26,11 @@
 namespace {
 
 constexpr size_t SCENE_MAX_BYTES = 32 * 1024;
+constexpr size_t BG_MAX_BYTES = 32 * 1024;
 constexpr int SCENE_MAX_POINTS = 2000;
+constexpr int BG_MAX_WAYS = 1500;
+constexpr int BG_MAX_POINTS = 6000;
 constexpr uint32_t SCENE_STALL_MS = 900;
-constexpr uint32_t SCENE_RX_RING = 32;
 
 // Приём сцены (пишет только UI-задача).
 uint8_t* rxBuf = nullptr;
@@ -39,6 +41,8 @@ uint32_t rxCrc = 0xFFFFFFFFu;
 uint32_t rxReceived = 0;
 uint32_t rxLastChunkAt = 0;
 bool rxActive = false;
+// Что именно принимается: 0 — сцена маршрута, 1 — фоновые улицы.
+uint8_t rxKind = 0;
 
 // Готовая сцена: широта/долгота в 1e-7 градуса.
 double* sceneLat = nullptr;
@@ -52,6 +56,17 @@ double poseLat = 0, poseLon = 0;
 float poseHeading = 0;
 float poseSpeed = 0;
 bool havePose = false;
+
+// Фоновые улицы: координаты точек в метрах от origin (x на восток, y на юг).
+// Класс каждого отрезка — у точки, с которой он начинается (wayClass[i]).
+double bgOriginLat = 0, bgOriginLon = 0;
+int16_t* bgX = nullptr;
+int16_t* bgY = nullptr;
+uint8_t* bgClass = nullptr;
+uint16_t* bgWayStart = nullptr;  // bgWayCount + 1 смещений начала путей
+int bgWayCount = 0;
+int bgPointCount = 0;
+bool bgReady = false;
 
 // Масштаб карты: пикселей на метр.
 constexpr float PX_PER_M = 0.75f;
@@ -124,6 +139,66 @@ void finishRx(bool ok, const char* why) {
     postMapEvent(false, rxId);
     return;
   }
+  if (rxKind == 1) {
+    // Фоновые улицы: проверяем заголовок и раскладываем точки в массивы.
+    if (rxBytes < 12) { postMapEvent(false, rxId); return; }
+    const uint8_t versionByte = rxBuf[0];
+    const uint16_t wayCount = (uint16_t)(rxBuf[2] | (rxBuf[3] << 8));
+    if (versionByte != 1 || wayCount == 0 || wayCount > BG_MAX_WAYS) {
+      storage_log("NAVMAP bad bg id=%lu ver=%u ways=%u bytes=%lu", (unsigned long)rxId,
+                  (unsigned)versionByte, (unsigned)wayCount, (unsigned long)rxBytes);
+      postMapEvent(false, rxId);
+      return;
+    }
+    const int32_t originLatE7 = readI32(rxBuf + 4);
+    const int32_t originLonE7 = readI32(rxBuf + 8);
+    if (!bgX || !bgY || !bgClass || !bgWayStart) { postMapEvent(false, rxId); return; }
+    size_t off = 12;
+    int total = 0;
+    bool ok = true;
+    // Сначала проверяем, что все пути помещаются, и считаем точки.
+    size_t scan = off;
+    for (uint16_t w = 0; w < wayCount; ++w) {
+      if (scan + 3 > rxBytes) { ok = false; break; }
+      const uint16_t n = (uint16_t)(rxBuf[scan + 1] | (rxBuf[scan + 2] << 8));
+      if (n < 2) { ok = false; break; }
+      scan += 3u + (size_t)n * 4u;
+      if (scan > rxBytes || total + n > BG_MAX_POINTS) { ok = false; break; }
+      total += n;
+    }
+    if (!ok || scan != rxBytes) {
+      storage_log("NAVMAP bad bg points id=%lu ways=%u bytes=%lu", (unsigned long)rxId,
+                  (unsigned)wayCount, (unsigned long)rxBytes);
+      postMapEvent(false, rxId);
+      return;
+    }
+    int t = 0;
+    for (uint16_t w = 0; w < wayCount; ++w) {
+      const uint8_t cls = rxBuf[off];
+      const uint16_t n = (uint16_t)(rxBuf[off + 1] | (rxBuf[off + 2] << 8));
+      off += 3;
+      bgWayStart[w] = (uint16_t)t;
+      for (uint16_t i = 0; i < n; ++i) {
+        const int16_t dx = (int16_t)(rxBuf[off] | (rxBuf[off + 1] << 8));
+        const int16_t dy = (int16_t)(rxBuf[off + 2] | (rxBuf[off + 3] << 8));
+        off += 4;
+        bgX[t] = dx;
+        bgY[t] = dy;
+        bgClass[t] = cls;
+        ++t;
+      }
+    }
+    bgWayStart[wayCount] = (uint16_t)t;
+    bgWayCount = (int)wayCount;
+    bgOriginLat = (double)originLatE7 / 1e7;
+    bgOriginLon = (double)originLonE7 / 1e7;
+    bgPointCount = t;
+    bgReady = true;
+    version++;
+    storage_log("NAVMAP bg id=%lu ways=%u pts=%d", (unsigned long)rxId, (unsigned)wayCount, total);
+    postMapEvent(true, rxId);
+    return;
+  }
   if (rxBytes < 4) { postMapEvent(false, rxId); return; }
   const uint8_t versionByte = rxBuf[0];
   const uint16_t count = (uint16_t)(rxBuf[2] | (rxBuf[3] << 8));
@@ -161,6 +236,15 @@ void ensureBuffers() {
         heap_caps_malloc(SCENE_MAX_POINTS * sizeof(double), MALLOC_CAP_SPIRAM));
     sceneLon = static_cast<double*>(
         heap_caps_malloc(SCENE_MAX_POINTS * sizeof(double), MALLOC_CAP_SPIRAM));
+  }
+  if (!bgX) {
+    bgX = static_cast<int16_t*>(
+        heap_caps_malloc(BG_MAX_POINTS * sizeof(int16_t), MALLOC_CAP_SPIRAM));
+    bgY = static_cast<int16_t*>(
+        heap_caps_malloc(BG_MAX_POINTS * sizeof(int16_t), MALLOC_CAP_SPIRAM));
+    bgClass = static_cast<uint8_t*>(heap_caps_malloc(BG_MAX_POINTS, MALLOC_CAP_SPIRAM));
+    bgWayStart = static_cast<uint16_t*>(
+        heap_caps_malloc((BG_MAX_WAYS + 1) * sizeof(uint16_t), MALLOC_CAP_SPIRAM));
   }
 }
 
@@ -293,6 +377,54 @@ void drawArrow(uint16_t* buf, float cx, float cy, uint16_t fillRgb, uint16_t str
   }
 }
 
+// Цвета фоновых улиц по классам: 0 — крупные, 1 — обычные, 2 — проезды.
+uint16_t bgStreetColor(uint8_t cls) {
+  switch (cls) {
+    case 0: return rgb565(0x4A9BE8);
+    case 1: return rgb565(0x2F6FA8);
+    default: return rgb565(0x1E4668);
+  }
+}
+
+// Фоновые улицы: координаты точек уже в метрах от origin (обновляются при
+// смене origin), поэтому при движении пересчитывается только сдвиг/поворот.
+void drawBackgroundStreets(uint16_t* buf, float headingRad) {
+  if (!bgReady || bgWayCount <= 0 || !bgX || !bgY || !bgClass || !bgWayStart) return;
+  // Сдвиг origin относительно текущей позы (метры): точка пути =
+  // origin + (dx, dy) − pose.
+  const float originX = (float)((bgOriginLon - poseLon) * 111320.0 *
+                                cos(poseLat * 0.017453292519943295));
+  const float originY = (float)(-(bgOriginLat - poseLat) * 110540.0);
+  const float c = cosf(headingRad), s = sinf(headingRad);
+  for (int w = 0; w < bgWayCount; ++w) {
+    const int first = bgWayStart[w];
+    const int last = bgWayStart[w + 1];
+    if (last - first < 2) continue;
+    const uint8_t cls = bgClass[first];
+    const uint16_t col = bgStreetColor(cls);
+    const float rc = cls == 0 ? 2.2f : cls == 1 ? 1.5f : 0.9f;
+    float prevX = 0, prevY = 0;
+    bool havePrev = false;
+    for (int i = first; i < last; ++i) {
+      const float mx = originX + (float)bgX[i];
+      const float my = originY + (float)bgY[i];
+      const float sx = CURSOR_X + (mx * c + my * s) * PX_PER_M;
+      const float sy = CURSOR_Y + (-mx * s + my * c) * PX_PER_M;
+      if (havePrev) {
+        const float minx = fminf(prevX, sx), maxx = fmaxf(prevX, sx);
+        const float miny = fminf(prevY, sy), maxy = fmaxf(prevY, sy);
+        if (maxx > -4 && minx < SCREEN_WIDTH + 4 && maxy > -4 && miny < SCREEN_HEIGHT + 4) {
+          // Улицы рисуются без ореола: тонкая линия с антиалиасингом.
+          drawCapsule(buf, prevX, prevY, sx, sy, rc, rc + 0.5f, col, col);
+        }
+      }
+      prevX = sx;
+      prevY = sy;
+      havePrev = true;
+    }
+  }
+}
+
 void fillBackground(uint16_t* buf) {
   // Тёмный градиент: к краям темнее.
   const uint16_t center = rgb565(0x0A1838);
@@ -342,11 +474,12 @@ void nav_map_init() {
 bool nav_map_apply_command(const char* cmd, uint32_t now) {
   (void)now;
   if (!cmd) return false;
-  if (tolower((unsigned char)cmd[0]) != 's' || tolower((unsigned char)cmd[1]) != 'c' ||
-      tolower((unsigned char)cmd[2]) != 'n' || cmd[3] != ' ') {
-    return false;
-  }
-  const char* p = cmd + 4;
+  const bool isScene = tolower((unsigned char)cmd[0]) == 's' && tolower((unsigned char)cmd[1]) == 'c' &&
+                       tolower((unsigned char)cmd[2]) == 'n' && cmd[3] == ' ';
+  const bool isBg = tolower((unsigned char)cmd[0]) == 'b' && tolower((unsigned char)cmd[1]) == 'g' &&
+                    cmd[2] == ' ';
+  if (!isScene && !isBg) return false;
+  const char* p = cmd + (isScene ? 4 : 3);
   uint32_t id = 0, bytes = 0, crc = 0;
   if (!parseUint(p, id) || !skipSpace(p)) return false;
   if (!parseUint(p, bytes) || !skipSpace(p)) return false;
@@ -354,23 +487,27 @@ bool nav_map_apply_command(const char* cmd, uint32_t now) {
   while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
   if (*p != '\0') return false;
 
-  if (bytes < 4 || bytes > SCENE_MAX_BYTES) {
+  const size_t limit = isScene ? SCENE_MAX_BYTES : BG_MAX_BYTES;
+  if (bytes < 4 || bytes > limit) {
     storage_log("NAVMAP bad params id=%lu bytes=%lu", (unsigned long)id, (unsigned long)bytes);
     return true;
   }
   ensureBuffers();
   if (!rxBuf) { postMapEvent(false, id); return true; }
-  // Кадр фона и сцена делят кольцо IMG: незавершённый кадр фона прерываем.
-  nav_bg_abort_rx("scene start");
-  if (rxActive) finishRx(false, "new scene");
+  // Кадр фона и сцена делят кольцо IMG: незавершённое сообщение другого
+  // вида прерываем.
+  nav_bg_abort_rx(isScene ? "scene start" : "bg start");
+  if (rxActive) finishRx(false, "new message");
   rxId = id;
   rxBytes = bytes;
   rxCrcExpected = crc;
   rxCrc = 0xFFFFFFFFu;
   rxReceived = 0;
   rxActive = true;
+  rxKind = isScene ? 0 : 1;
   rxLastChunkAt = millis();
-  storage_log("NAVMAP start id=%lu bytes=%lu", (unsigned long)id, (unsigned long)bytes);
+  storage_log("%s start id=%lu bytes=%lu", isScene ? "NAVMAP" : "NAVMAP bg",
+              (unsigned long)id, (unsigned long)bytes);
   return true;
 }
 
@@ -417,6 +554,7 @@ void nav_map_poll() {
     }
     const size_t payload = len - 4;
     if (rxReceived + payload > rxBytes || rxReceived + payload > SCENE_MAX_BYTES) {
+      // (SCENE_MAX_BYTES == BG_MAX_BYTES: общий предел буфера)
       finishRx(false, "overflow");
       continue;
     }
@@ -448,6 +586,7 @@ void nav_map_draw(lgfx::LGFX_Device& dst) {
   memcpy(workBuf, bgBuf, pixels * sizeof(uint16_t));
 
   const float headingRad = poseHeading * 0.017453292519943295f;
+  drawBackgroundStreets(workBuf, headingRad);
   const uint16_t routeCore = rgb565(0xA6FF3D);
   const uint16_t routeGlow = rgb565(0x96FF3C);
 
@@ -499,10 +638,48 @@ bool nav_map_debug_scene(const int32_t* latE7, const int32_t* lonE7, int count,
   return true;
 }
 
+// Тестовые фоновые улицы без телефона: сетка кварталов вокруг позы.
+// Позволяет проверить отрисовку улиц на столе (команда `navmap bg`).
+bool nav_map_debug_bg(int32_t originLatE7, int32_t originLonE7) {
+  ensureBuffers();
+  if (!bgX || !bgY || !bgClass || !bgWayStart) return false;
+  const int grid = 8;
+  int t = 0, ways = 0;
+  const int16_t step = 80;  // 80 м между улицами
+  for (int i = 0; i <= grid; ++i) {
+    const int16_t off = (int16_t)((i - grid / 2) * step);
+    // вертикальная улица
+    if (t + 2 <= BG_MAX_POINTS && ways < BG_MAX_WAYS) {
+      bgWayStart[ways] = (uint16_t)t;
+      bgX[t] = off; bgY[t] = -4 * step; bgClass[t] = (i % 2 == 0) ? 0 : 1; ++t;
+      bgX[t] = off; bgY[t] = 4 * step; bgClass[t] = (i % 2 == 0) ? 0 : 1; ++t;
+      ++ways;
+    }
+    // горизонтальная улица
+    if (t + 2 <= BG_MAX_POINTS && ways < BG_MAX_WAYS) {
+      bgWayStart[ways] = (uint16_t)t;
+      bgX[t] = -4 * step; bgY[t] = off; bgClass[t] = (i % 2 == 0) ? 0 : 1; ++t;
+      bgX[t] = 4 * step; bgY[t] = off; bgClass[t] = (i % 2 == 0) ? 0 : 1; ++t;
+      ++ways;
+    }
+  }
+  bgWayStart[ways] = (uint16_t)t;
+  bgWayCount = ways;
+  bgPointCount = t;
+  bgOriginLat = (double)originLatE7 / 1e7;
+  bgOriginLon = (double)originLonE7 / 1e7;
+  bgReady = true;
+  version++;
+  return true;
+}
+
 void nav_map_clear(const char* why) {
   if (rxActive) finishRx(false, "clear");
   sceneReady = false;
   sceneCount = 0;
+  bgReady = false;
+  bgPointCount = 0;
+  bgWayCount = 0;
   havePose = false;
   version++;
   storage_log("NAVMAP cleared (%s)", why ? why : "?");

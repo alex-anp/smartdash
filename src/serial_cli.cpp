@@ -145,6 +145,12 @@ void serial_cli_loop() {
       // телефона; `img clear` — погасить фон. Проверка раскладки на столе.
       // `navmap` — тестовая сцена без телефона: ломаная из 8 точек на север
       // и восток от центра, поза в начале, курс на север.
+      if (strcmp(line, "navmap bg") == 0) {
+        Serial.println(nav_map_debug_bg(557539000, 376208000)
+                           ? "navmap: test bg loaded"
+                           : "navmap: bg failed");
+        continue;
+      }
       if (strcmp(line, "navmap") == 0) {
         static const int32_t lat[8] = {557539000, 557545000, 557552000, 557558000,
                                        557564000, 557570000, 557576000, 557582000};

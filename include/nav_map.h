@@ -16,6 +16,13 @@
 //   кадры фона. Тело сцены (little-endian):
 //     u8 version = 1, u8 flags, u16 count,
 //     count × (int32 latE7, int32 lonE7).
+//   CMD `BG <id> <bytes> <crc32>` — фоновые улицы (тем же кольцом IMG).
+//   Тело (little-endian):
+//     u8 version = 1, u8 flags, u16 wayCount, int32 originLatE7,
+//     int32 originLonE7, затем wayCount раз:
+//       u8 class, u16 pointCount, pointCount × (int16 dxM, int16 dyM),
+//     где dxM/dyM — метры от origin (x на восток, y на юг), class 0 —
+//     крупные улицы, 1 — обычные, 2 — второстепенные/проезды.
 //   CMD `PS <latE7> <lonE7> <heading10> <speed10>` — текущая поза
 //   (heading в градусах × 10, скорость км/ч × 10).
 //   Ответ телефону через EVT: `MAP OK <id>` / `MAP ERR <id>`.
@@ -26,6 +33,9 @@
 // Нужна для проверки отрисовки на столе (команда `navmap test`).
 bool nav_map_debug_scene(const int32_t* latE7, const int32_t* lonE7, int count,
                          int32_t poseLatE7, int32_t poseLonE7, float headingDeg);
+
+// Тестовые фоновые улицы (сетка кварталов вокруг origin) — для проверки на столе.
+bool nav_map_debug_bg(int32_t originLatE7, int32_t originLonE7);
 
 // Сбросить состояние карты (вызывается при старте прошивки).
 void nav_map_init();
