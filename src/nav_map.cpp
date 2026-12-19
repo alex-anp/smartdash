@@ -173,11 +173,13 @@ float metersY(double lat) {
 }
 
 void toScreen(float x, float y, float headingRad, float& sx, float& sy) {
-  // На экране «вверх» — направление движения; мир (x на восток, y на юг).
-  // Экранные координаты: вверх = север при курсе 0.
+  // Мир: x на восток, y на юг; экран: x вправо, y вниз. Курс 0 — север
+  // вверху; при повороте по курсу вправо (по часовой) мир поворачивается
+  // против часовой. Вектор «вправо» на экране в мире = (cos h, sin h),
+  // «вниз» = (-sin h, cos h).
   const float c = cosf(headingRad), s = sinf(headingRad);
-  sx = CURSOR_X + (x * c - y * s) * PX_PER_M;
-  sy = CURSOR_Y + (-x * s - y * c) * PX_PER_M;
+  sx = CURSOR_X + (x * c + y * s) * PX_PER_M;
+  sy = CURSOR_Y + (-x * s + y * c) * PX_PER_M;
 }
 
 uint16_t rgb565(uint32_t c) {
