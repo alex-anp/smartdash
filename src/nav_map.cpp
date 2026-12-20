@@ -86,13 +86,13 @@ bool bdReady = false;
 
 // Масштаб карты: пикселей на метр. Зависит от скорости: чем медленнее
 // движение, тем ближе карта (лучше видно текущее положение и повороты), на
-// высокой скорости — обзор впереди. Точки кусочно-линейной кривой:
-// 0 км/ч → 1.15 px/м (~310 м в кадре), 90 км/ч → 0.5 px/м (~720 м).
+// высокой скорости — обзор впереди. Радиус экрана 180 px, поэтому при
+// 0 км/ч (0.95 px/м) видно ~190 м вокруг, на 90 км/ч — ~360 м.
 float pxPerM = 0.9f;
 
 float targetScale(float speedKph) {
   static constexpr float kSpeed[] = {0, 15, 30, 50, 70, 90};
-  static constexpr float kScale[] = {1.15f, 0.95f, 0.82f, 0.68f, 0.58f, 0.5f};
+  static constexpr float kScale[] = {0.95f, 0.88f, 0.8f, 0.68f, 0.58f, 0.5f};
   if (speedKph <= kSpeed[0]) return kScale[0];
   const int n = (int)(sizeof(kSpeed) / sizeof(kSpeed[0]));
   if (speedKph >= kSpeed[n - 1]) return kScale[n - 1];
