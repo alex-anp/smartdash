@@ -84,14 +84,25 @@ int bdCount = 0;
 int bdPointCount = 0;
 bool bdReady = false;
 
-// Масштаб карты: пикселей на метр. Зависит от скорости: на малой скорости
-// ближайшие улицы важнее, на высокой — обзор впереди.
-float pxPerM = 0.8f;
+// Масштаб карты: пикселей на метр. Зависит от скорости: чем медленнее
+// движение, тем ближе карта (лучше видно текущее положение и повороты), на
+// высокой скорости — обзор впереди. Точки кусочно-линейной кривой:
+// 0 км/ч → 1.15 px/м (~310 м в кадре), 90 км/ч → 0.5 px/м (~720 м).
+float pxPerM = 0.9f;
 
 float targetScale(float speedKph) {
-  if (speedKph <= 0) return 0.85f;
-  if (speedKph >= 90) return 0.5f;
-  return 0.85f - speedKph * 0.0039f;
+  static constexpr float kSpeed[] = {0, 15, 30, 50, 70, 90};
+  static constexpr float kScale[] = {1.15f, 0.95f, 0.82f, 0.68f, 0.58f, 0.5f};
+  if (speedKph <= kSpeed[0]) return kScale[0];
+  const int n = (int)(sizeof(kSpeed) / sizeof(kSpeed[0]));
+  if (speedKph >= kSpeed[n - 1]) return kScale[n - 1];
+  for (int i = 1; i < n; ++i) {
+    if (speedKph <= kSpeed[i]) {
+      const float t = (speedKph - kSpeed[i - 1]) / (kSpeed[i] - kSpeed[i - 1]);
+      return kScale[i - 1] + (kScale[i] - kScale[i - 1]) * t;
+    }
+  }
+  return kScale[n - 1];
 }
 // Курсор — в центре экрана.
 constexpr float CURSOR_X = SCREEN_WIDTH / 2.0f;
@@ -794,7 +805,7 @@ bool nav_map_apply_pose(const char* cmd) {
   poseHeading = (float)heading / 10.0f;
   poseSpeed = (float)speed / 10.0f;
   const float target = targetScale(poseSpeed);
-  pxPerM += (target - pxPerM) * 0.35f;
+  pxPerM += (target - pxPerM) * 0.3f;
   havePose = true;
   version++;
   return true;
