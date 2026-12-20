@@ -81,8 +81,15 @@ int bdCount = 0;
 int bdPointCount = 0;
 bool bdReady = false;
 
-// Масштаб карты: пикселей на метр.
-constexpr float PX_PER_M = 0.75f;
+// Масштаб карты: пикселей на метр. Зависит от скорости: на малой скорости
+// ближайшие улицы важнее, на высокой — обзор впереди.
+float pxPerM = 0.8f;
+
+float targetScale(float speedKph) {
+  if (speedKph <= 0) return 0.85f;
+  if (speedKph >= 90) return 0.5f;
+  return 0.85f - speedKph * 0.0039f;
+}
 // Курсор — в центре экрана.
 constexpr float CURSOR_X = SCREEN_WIDTH / 2.0f;
 constexpr float CURSOR_Y = SCREEN_HEIGHT / 2.0f;
@@ -338,8 +345,8 @@ void toScreen(float x, float y, float headingRad, float& sx, float& sy) {
   // против часовой. Вектор «вправо» на экране в мире = (cos h, sin h),
   // «вниз» = (-sin h, cos h).
   const float c = cosf(headingRad), s = sinf(headingRad);
-  sx = CURSOR_X + (x * c + y * s) * PX_PER_M;
-  sy = CURSOR_Y + (-x * s + y * c) * PX_PER_M;
+  sx = CURSOR_X + (x * c + y * s) * pxPerM;
+  sy = CURSOR_Y + (-x * s + y * c) * pxPerM;
 }
 
 uint16_t rgb565(uint32_t c) {
@@ -370,55 +377,119 @@ void setPixelSafe(uint16_t* buf, int x, int y, uint16_t rgb, int a) {
   blendPixel(buf + y * SCREEN_WIDTH + x, rgb, a);
 }
 
+// Заполнение горизонтального интервала [xl, xr) строки цветом с прозрачностью
+// 0..32: края с антиалиасингом, середина — прямой записью (без blend).
+void fillSpanAlpha(uint16_t* buf, int y, float xl, float xr, uint16_t rgb, int alpha) {
+  if (xr <= xl || alpha <= 0) return;
+  if (xr <= 0 || xl >= SCREEN_WIDTH) return;
+  if (xl < 0) xl = 0;
+  if (xr > SCREEN_WIDTH) xr = SCREEN_WIDTH;
+  uint16_t* row = buf + y * SCREEN_WIDTH;
+  const int il = (int)xl, ir = (int)xr;
+  if (il >= ir) {
+    if (il >= 0 && il < SCREEN_WIDTH) {
+      const int a = (int)((xr - xl) * alpha + 0.5f);
+      if (a > 0) blendPixel(row + il, rgb, a);
+    }
+    return;
+  }
+  const int ca = (int)((il + 1 - xl) * alpha + 0.5f);
+  if (ca > 0) blendPixel(row + il, rgb, ca);
+  const int x0 = il + 1, x1 = ir - 1;
+  if (x1 >= x0) {
+    if (alpha >= 32) {
+      const uint16_t v = bswap16(rgb);
+      uint16_t* p = row + x0;
+      for (int x = x0; x <= x1; ++x) *p++ = v;
+    } else {
+      for (int x = x0; x <= x1; ++x) blendPixel(row + x, rgb, alpha);
+    }
+  }
+  if (ir < SCREEN_WIDTH) {
+    const int cb = (int)((xr - ir) * alpha + 0.5f);
+    if (cb > 0) blendPixel(row + ir, rgb, cb);
+  }
+}
+
+// Горизонтальный интервал капсулы на строке yc (центр пикселя): пересечение
+// полосы вокруг отрезка с полукругами на концах. Без per-pixel sqrt.
+bool capsuleSpan(float ax, float ay, float bx, float by, float ux, float uy, float len,
+                 float r, float yc, float& xl, float& xr) {
+  if (yc < fminf(ay, by) - r || yc > fmaxf(ay, by) + r) return false;
+  float lo = -1e9f, hi = 1e9f;
+  bool body = len > 0.001f;
+  const float dyy = yc - ay;
+  if (body) {
+    if (fabsf(uy) > 1e-4f) {
+      const float xm = ax + dyy * (ux / uy);
+      const float hw = r / fabsf(uy);
+      lo = xm - hw;
+      hi = xm + hw;
+    } else if (fabsf(dyy) > r) {
+      body = false;
+    }
+    if (body) {
+      if (fabsf(ux) > 1e-4f) {
+        float t0 = ax - dyy * (uy / ux);
+        float t1 = t0 + len / ux;
+        if (t0 > t1) { const float t = t0; t0 = t1; t1 = t; }
+        if (t0 > lo) lo = t0;
+        if (t1 < hi) hi = t1;
+      } else {
+        const float g = dyy * uy;
+        if (g < 0 || g > len) body = false;
+      }
+    }
+    if (body && lo > hi) body = false;
+  }
+  bool any = body;
+  float a = lo, b = hi;
+  const float r2 = r * r;
+  const float da = yc - ay, db = yc - by;
+  if (da * da < r2) {
+    const float h = sqrtf(r2 - da * da);
+    if (any) { if (a > ax - h) a = ax - h; if (b < ax + h) b = ax + h; }
+    else { a = ax - h; b = ax + h; any = true; }
+  }
+  if (len > 0.001f && db * db < r2) {
+    const float h = sqrtf(r2 - db * db);
+    if (any) { if (a > bx - h) a = bx - h; if (b < bx + h) b = bx + h; }
+    else { a = bx - h; b = bx + h; any = true; }
+  }
+  xl = a;
+  xr = b;
+  return any;
+}
+
 // Капсула: отрезок с радиусом; ядро + мягкий ореол. Построчно: на каждой
-// строке считается горизонтальный интервал капсулы, пиксели внутри
-// заливаются/смешиваются без sqrt (кроме кромки ядра).
+// строке вычисляется интервал капсулы, середина заливается напрямую.
 void drawCapsule(uint16_t* buf, float ax, float ay, float bx, float by,
                  float rc, float rg, uint16_t coreRgb, uint16_t glowRgb) {
-  const float miny = fminf(ay, by) - rg, maxy = fmaxf(ay, by) + rg;
-  int y0 = (int)floorf(miny), y1 = (int)ceilf(maxy);
-  if (y1 < 0 || y0 >= SCREEN_HEIGHT) return;
-  y0 = y0 < 0 ? 0 : y0;
-  y1 = y1 >= SCREEN_HEIGHT ? SCREEN_HEIGHT - 1 : y1;
   const float dx = bx - ax, dy = by - ay;
   const float len = sqrtf(dx * dx + dy * dy);
   const float ux = len > 0.001f ? dx / len : 0.0f;
   const float uy = len > 0.001f ? dy / len : 0.0f;
-  const float minx = fminf(ax, bx) - rg, maxx = fmaxf(ax, bx) + rg;
-  int x0 = (int)floorf(minx), x1 = (int)ceilf(maxx);
-  if (x1 < 0 || x0 >= SCREEN_WIDTH) return;
-  x0 = x0 < 0 ? 0 : x0;
-  x1 = x1 >= SCREEN_WIDTH ? SCREEN_WIDTH - 1 : x1;
-
-  const float rg2 = rg * rg;
-  const float rc2 = rc * rc;
-  const float rcIn = rc > 0.5f ? (rc - 0.5f) * (rc - 0.5f) : -1.0f;
-  const float rcOut = (rc + 0.5f) * (rc + 0.5f);
-  const float invGlow = rg > rc ? 1.0f / (rg - rc) : 0.0f;
-
+  int y0 = (int)floorf(fminf(ay, by) - rg), y1 = (int)ceilf(fmaxf(ay, by) + rg);
+  if (y1 < 0 || y0 >= SCREEN_HEIGHT) return;
+  y0 = y0 < 0 ? 0 : y0;
+  y1 = y1 >= SCREEN_HEIGHT ? SCREEN_HEIGHT - 1 : y1;
+  const bool hasGlow = rg > rc + 0.01f;
+  const float rgMid = hasGlow ? (rg + rc) * 0.5f : rg;
   for (int y = y0; y <= y1; ++y) {
-    const float py = y + 0.5f - ay;
-    for (int x = x0; x <= x1; ++x) {
-      const float px = x + 0.5f - ax;
-      float t = px * ux + py * uy;
-      if (t < 0) t = 0; else if (t > len) t = len;
-      const float rx = px - ux * t, ry = py - uy * t;
-      const float d2 = rx * rx + ry * ry;
-      if (d2 >= rg2) continue;
-      uint16_t* p = buf + y * SCREEN_WIDTH + x;
-      // Ореол: (rg - d) / (rg - rc) — к краю плавно гаснет.
-      if (invGlow > 0 && d2 > rc2) {
-        const float g = (rg - sqrtf(d2)) * invGlow;
-        const int ga = (int)(g * 8 + 0.5f);
-        if (ga > 0) blendPixel(p, glowRgb, ga);
+    const float yc = y + 0.5f;
+    float xl, xr;
+    if (hasGlow) {
+      // Ореол двумя полупрозрачными кольцами: снаружи слабее, ближе к
+      // ядру ярче — видимое мягкое свечение без per-pixel градиента.
+      if (capsuleSpan(ax, ay, bx, by, ux, uy, len, rg, yc, xl, xr)) {
+        fillSpanAlpha(buf, y, xl, xr, glowRgb, 4);
       }
-      // Ядро: полностью внутри rc-0.5, антиалиасинг на кромке.
-      if (d2 <= rcIn) {
-        blendPixel(p, coreRgb, 32);
-      } else if (d2 < rcOut) {
-        const int ca = (int)((rc + 0.5f - sqrtf(d2)) * 32 + 0.5f);
-        if (ca > 0) blendPixel(p, coreRgb, ca > 32 ? 32 : ca);
+      if (capsuleSpan(ax, ay, bx, by, ux, uy, len, rgMid, yc, xl, xr)) {
+        fillSpanAlpha(buf, y, xl, xr, glowRgb, 6);
       }
+    }
+    if (capsuleSpan(ax, ay, bx, by, ux, uy, len, rc, yc, xl, xr)) {
+      fillSpanAlpha(buf, y, xl, xr, coreRgb, 32);
     }
   }
 }
@@ -457,7 +528,7 @@ void drawArrow(uint16_t* buf, float cx, float cy, uint16_t fillRgb, uint16_t str
 // Полигоны маленькие (до десятков точек), поэтому сортировка пересечений на
 // каждой строке недорога.
 void drawBuildingPolygon(uint16_t* buf, const float* xs, const float* ys, int n,
-                         uint16_t fillRgb, uint16_t edgeRgb) {
+                         uint16_t fillRgb, uint16_t edgeRgb, bool outline) {
   if (n < 3) return;
   float minY = ys[0], maxY = ys[0];
   for (int i = 1; i < n; ++i) {
@@ -468,6 +539,7 @@ void drawBuildingPolygon(uint16_t* buf, const float* xs, const float* ys, int n,
   if (y1 < 0 || y0 >= SCREEN_HEIGHT) return;
   y0 = y0 < 0 ? 0 : y0;
   y1 = y1 >= SCREEN_HEIGHT ? SCREEN_HEIGHT - 1 : y1;
+  const uint16_t fillStored = bswap16(fillRgb);
 
   for (int y = y0; y <= y1; ++y) {
     const float py = y + 0.5f;
@@ -482,7 +554,6 @@ void drawBuildingPolygon(uint16_t* buf, const float* xs, const float* ys, int n,
       }
     }
     if (cnt < 2) continue;
-    // Сортировка вставками.
     for (int i = 1; i < cnt; ++i) {
       const float v = inter[i];
       int j = i - 1;
@@ -494,15 +565,17 @@ void drawBuildingPolygon(uint16_t* buf, const float* xs, const float* ys, int n,
       int xb = (int)floorf(inter[k + 1] - 0.5f);
       xa = xa < 0 ? 0 : xa;
       xb = xb >= SCREEN_WIDTH ? SCREEN_WIDTH - 1 : xb;
-      for (int x = xa; x <= xb; ++x) {
-        blendPixel(buf + y * SCREEN_WIDTH + x, fillRgb, 32);
-      }
+      if (xa > xb) continue;
+      uint16_t* p = buf + y * SCREEN_WIDTH + xa;
+      for (int x = xa; x <= xb; ++x) *p++ = fillStored;
     }
   }
-  // Контур: отрезки между точками.
+  // Контур: тонкие капсулы (span-отрисовка, быстро). У мелких зданий
+  // (меньше ~5 px) контур не рисуем: всё равно не виден, а строк много.
+  if (!outline) return;
   for (int i = 0; i < n; ++i) {
     const int j = (i + 1 == n) ? 0 : i + 1;
-    drawCapsule(buf, xs[i], ys[i], xs[j], ys[j], 0.6f, 1.1f, edgeRgb, edgeRgb);
+    drawCapsule(buf, xs[i], ys[i], xs[j], ys[j], 0.8f, 0.8f, edgeRgb, edgeRgb);
   }
 }
 
@@ -524,14 +597,24 @@ void drawBackgroundBuildings(uint16_t* buf, float headingRad) {
     for (int i = 0; i < n; ++i) {
       const float mx = originX + (float)bdX[first + i];
       const float my = originY + (float)bdY[first + i];
-      const float sx = CURSOR_X + (mx * c + my * s) * PX_PER_M;
-      const float sy = CURSOR_Y + (-mx * s + my * c) * PX_PER_M;
+      const float sx = CURSOR_X + (mx * c + my * s) * pxPerM;
+      const float sy = CURSOR_Y + (-mx * s + my * c) * pxPerM;
       xs[i] = sx;
       ys[i] = sy;
       if (sx > -20 && sx < SCREEN_WIDTH + 20 && sy > -20 && sy < SCREEN_HEIGHT + 20) anyVisible = true;
     }
     if (!anyVisible) continue;
-    drawBuildingPolygon(buf, xs, ys, n, fillRgb, edgeRgb);
+    float bw = 0, bh = 0;
+    {
+      float minX = xs[0], maxX = xs[0], minY = ys[0], maxY = ys[0];
+      for (int i = 1; i < n; ++i) {
+        if (xs[i] < minX) minX = xs[i]; else if (xs[i] > maxX) maxX = xs[i];
+        if (ys[i] < minY) minY = ys[i]; else if (ys[i] > maxY) maxY = ys[i];
+      }
+      bw = maxX - minX; bh = maxY - minY;
+      if (maxX < 0 || minX > SCREEN_WIDTH || maxY < 0 || minY > SCREEN_HEIGHT) continue;
+    }
+    drawBuildingPolygon(buf, xs, ys, n, fillRgb, edgeRgb, bw >= 6.0f || bh >= 6.0f);
   }
 }
 
@@ -560,20 +643,24 @@ void drawBackgroundStreets(uint16_t* buf, float headingRad) {
     if (last - first < 2) continue;
     const uint8_t cls = bgClass[first];
     const uint16_t col = bgStreetColor(cls);
-    const float rc = cls == 0 ? 2.2f : cls == 1 ? 1.5f : 0.9f;
+    const float rc = cls == 0 ? 2.6f : cls == 1 ? 1.8f : 1.1f;
     float prevX = 0, prevY = 0;
     bool havePrev = false;
     for (int i = first; i < last; ++i) {
       const float mx = originX + (float)bgX[i];
       const float my = originY + (float)bgY[i];
-      const float sx = CURSOR_X + (mx * c + my * s) * PX_PER_M;
-      const float sy = CURSOR_Y + (-mx * s + my * c) * PX_PER_M;
+      const float sx = CURSOR_X + (mx * c + my * s) * pxPerM;
+      const float sy = CURSOR_Y + (-mx * s + my * c) * pxPerM;
       if (havePrev) {
+        // Короткие сегменты пропускаем, соединяя предыдущую точку со
+        // следующей значимой: улицы OSM часто идут точками через 1–2 м.
+        const float ddx = sx - prevX, ddy = sy - prevY;
+        if (i + 1 < last && ddx * ddx + ddy * ddy < 4.0f) continue;
         const float minx = fminf(prevX, sx), maxx = fmaxf(prevX, sx);
         const float miny = fminf(prevY, sy), maxy = fmaxf(prevY, sy);
         if (maxx > -4 && minx < SCREEN_WIDTH + 4 && maxy > -4 && miny < SCREEN_HEIGHT + 4) {
-          // Улицы рисуются без ореола: тонкая линия с антиалиасингом.
-          drawCapsule(buf, prevX, prevY, sx, sy, rc, rc + 0.5f, col, col);
+          // Улицы рисуются без ореола: один интервал на строку.
+          drawCapsule(buf, prevX, prevY, sx, sy, rc, rc, col, col);
         }
       }
       prevX = sx;
@@ -583,22 +670,37 @@ void drawBackgroundStreets(uint16_t* buf, float headingRad) {
   }
 }
 
-void fillBackground(uint16_t* buf) {
-  // Тёмный градиент: к краям темнее.
+// Радиальный градиент фона по расстоянию в квадрате (как в PopkaStudio):
+// таблица на 1024 значения (dx²+dy²) >> 9 в swap565, поэтому каждый кадр
+// фон строится простым циклом без sqrt и без копирования из PSRAM.
+uint16_t bgLut[1024];
+
+void initBackgroundLut() {
   const uint16_t center = rgb565(0x0A1838);
   const uint16_t edge = rgb565(0x01040C);
   const float cx = SCREEN_WIDTH / 2.0f, cy = SCREEN_HEIGHT / 2.0f;
   const float maxD = sqrtf(cx * cx + cy * cy);
+  for (int i = 0; i < 1024; ++i) {
+    float t = sqrtf((float)i * 512.0f) / maxD;
+    if (t > 1) t = 1;
+    const int r = ((center >> 11) & 0x1F) + (int)((((edge >> 11) & 0x1F) - ((center >> 11) & 0x1F)) * t);
+    const int g = ((center >> 5) & 0x3F) + (int)((((edge >> 5) & 0x3F) - ((center >> 5) & 0x3F)) * t);
+    const int b = (center & 0x1F) + (int)(((edge & 0x1F) - (center & 0x1F)) * t);
+    const uint16_t c = (uint16_t)((r << 11) | (g << 5) | b);
+    bgLut[i] = bswap16(c);
+  }
+}
+
+void fillBackground(uint16_t* buf) {
+  const int cx = SCREEN_WIDTH / 2, cy = SCREEN_HEIGHT / 2;
   for (int y = 0; y < SCREEN_HEIGHT; ++y) {
+    const int dy = y - cy;
+    const int dy2 = dy * dy;
+    uint16_t* row = buf + y * SCREEN_WIDTH;
     for (int x = 0; x < SCREEN_WIDTH; ++x) {
-      const float dx = x + 0.5f - cx, dy = y + 0.5f - cy;
-      float t = sqrtf(dx * dx + dy * dy) / maxD;
-      if (t > 1) t = 1;
-      const int r = ((center >> 11) & 0x1F) + (int)((((edge >> 11) & 0x1F) - ((center >> 11) & 0x1F)) * t);
-      const int g = ((center >> 5) & 0x3F) + (int)((((edge >> 5) & 0x3F) - ((center >> 5) & 0x3F)) * t);
-      const int b = (center & 0x1F) + (int)(((edge & 0x1F) - (center & 0x1F)) * t);
-      const uint16_t c = (uint16_t)((r << 11) | (g << 5) | b);
-      buf[y * SCREEN_WIDTH + x] = bswap16(c);
+      const int dx = x - cx;
+      const int idx = (dx * dx + dy2) >> 9;
+      row[x] = bgLut[idx < 1024 ? idx : 1023];
     }
   }
 }
@@ -607,16 +709,12 @@ void fillBackground(uint16_t* buf) {
 
 // Фон и рабочий буфер: считаются один раз, при отрисовке фон копируется в
 // рабочий буфер и поверх него рисуются маршрут и стрелка.
-uint16_t* bgBuf = nullptr;
 uint16_t* workBuf = nullptr;
+uint32_t renderedVersion = 0;
+bool renderedValid = false;
 
 void ensureDrawBuffers() {
   const size_t pixels = (size_t)SCREEN_WIDTH * SCREEN_HEIGHT;
-  if (!bgBuf) {
-    bgBuf = static_cast<uint16_t*>(
-        heap_caps_malloc(pixels * sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (bgBuf) fillBackground(bgBuf);
-  }
   if (!workBuf) {
     workBuf = static_cast<uint16_t*>(
         heap_caps_malloc(pixels * sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
@@ -626,6 +724,7 @@ void ensureDrawBuffers() {
 void nav_map_init() {
   ensureBuffers();
   ensureDrawBuffers();
+  initBackgroundLut();
   storage_log("NAVMAP ready max=%u", (unsigned)SCENE_MAX_BYTES);
 }
 
@@ -690,6 +789,8 @@ bool nav_map_apply_pose(const char* cmd) {
   poseLon = (double)lon / 1e7;
   poseHeading = (float)heading / 10.0f;
   poseSpeed = (float)speed / 10.0f;
+  const float target = targetScale(poseSpeed);
+  pxPerM += (target - pxPerM) * 0.35f;
   havePose = true;
   version++;
   return true;
@@ -738,40 +839,73 @@ uint32_t nav_map_version() { return version; }
 void nav_map_draw(lgfx::LGFX_Device& dst) {
   if (!sceneReady || sceneCount < 2 || !sceneLat || !sceneLon) return;
   ensureDrawBuffers();
-  if (!bgBuf || !workBuf) {
+  if (!workBuf) {
     dst.fillScreen(TFT_BLACK);
     return;
   }
-  const size_t pixels = (size_t)SCREEN_WIDTH * SCREEN_HEIGHT;
-  memcpy(workBuf, bgBuf, pixels * sizeof(uint16_t));
-
+  // Кадр карты перерисовывается только при изменении позы/данных: смена
+  // только HUD (расстояние, скорость) отдаёт готовый кадр без пересчёта.
+  if (renderedValid && renderedVersion == version) {
+    dst.pushImage(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, workBuf);
+    return;
+  }
+  fillBackground(workBuf);
   const float headingRad = poseHeading * 0.017453292519943295f;
   drawBackgroundBuildings(workBuf, headingRad);
   drawBackgroundStreets(workBuf, headingRad);
   const uint16_t routeCore = rgb565(0xA6FF3D);
   const uint16_t routeGlow = rgb565(0x96FF3C);
 
+  // Два прохода по капсулам маршрута: сначала все ореолы (мягкое свечение
+  // сливается без швов на стыках), затем все ядра. Короткие сегменты
+  // пропускаются — соединение идёт от предыдущей значимой точки к следующей.
   float prevX = 0, prevY = 0;
   bool havePrev = false;
-  for (int i = 0; i < sceneCount; ++i) {
-    const float mx = metersX(sceneLon[i], sceneLat[i]);
-    const float my = metersY(sceneLat[i]);
-    float sx, sy;
-    toScreen(mx, my, headingRad, sx, sy);
-    if (havePrev) {
-      const float minx = fminf(prevX, sx), maxx = fmaxf(prevX, sx);
-      const float miny = fminf(prevY, sy), maxy = fmaxf(prevY, sy);
-      if (maxx > -12 && minx < SCREEN_WIDTH + 12 && maxy > -12 && miny < SCREEN_HEIGHT + 12) {
-        drawCapsule(workBuf, prevX, prevY, sx, sy, 3.0f, 9.0f, routeCore, routeGlow);
+  for (int pass = 0; pass < 2; ++pass) {
+    prevX = 0; prevY = 0; havePrev = false;
+    for (int i = 0; i < sceneCount; ++i) {
+      const float mx = metersX(sceneLon[i], sceneLat[i]);
+      const float my = metersY(sceneLat[i]);
+      float sx, sy;
+      toScreen(mx, my, headingRad, sx, sy);
+      if (havePrev) {
+        const float dx = sx - prevX, dy = sy - prevY;
+        if (i + 1 < sceneCount && dx * dx + dy * dy < 6.0f) continue;
+        const float minx = fminf(prevX, sx), maxx = fmaxf(prevX, sx);
+        const float miny = fminf(prevY, sy), maxy = fmaxf(prevY, sy);
+        if (maxx > -16 && minx < SCREEN_WIDTH + 16 && maxy > -16 && miny < SCREEN_HEIGHT + 16) {
+          if (pass == 0) drawCapsule(workBuf, prevX, prevY, sx, sy, 2.5f, 10.0f, routeGlow, routeGlow);
+          else drawCapsule(workBuf, prevX, prevY, sx, sy, 3.0f, 3.0f, routeCore, routeCore);
+        }
+      }
+      prevX = sx;
+      prevY = sy;
+      havePrev = true;
+    }
+  }
+
+  // Точка назначения — маленький ромб в конце маршрута, если виден.
+  {
+    const float mx = metersX(sceneLon[sceneCount - 1], sceneLat[sceneCount - 1]);
+    const float my = metersY(sceneLat[sceneCount - 1]);
+    float dx, dy;
+    toScreen(mx, my, headingRad, dx, dy);
+    if (dx > 12 && dx < SCREEN_WIDTH - 12 && dy > 12 && dy < SCREEN_HEIGHT - 12) {
+      const float r = 6.0f;
+      const uint16_t fill = rgb565(0xA6FF3D);
+      for (int y = (int)(dy - r); y <= (int)(dy + r); ++y) {
+        for (int x = (int)(dx - r); x <= (int)(dx + r); ++x) {
+          if (fabsf(x + 0.5f - dx) + fabsf(y + 0.5f - dy) <= r) {
+            setPixelSafe(workBuf, x, y, fill, 32);
+          }
+        }
       }
     }
-    prevX = sx;
-    prevY = sy;
-    havePrev = true;
   }
 
   drawArrow(workBuf, CURSOR_X, CURSOR_Y, rgb565(0xFFFFFF), rgb565(0x020816));
-
+  renderedVersion = version;
+  renderedValid = true;
   dst.pushImage(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, workBuf);
 }
 
@@ -793,6 +927,7 @@ bool nav_map_debug_scene(const int32_t* latE7, const int32_t* lonE7, int count,
   poseLon = (double)poseLonE7 / 1e7;
   poseHeading = headingDeg;
   poseSpeed = 0;
+  pxPerM = targetScale(0);
   havePose = true;
   sceneReady = true;
   version++;
@@ -872,6 +1007,7 @@ void nav_map_clear(const char* why) {
   bdPointCount = 0;
   bdCount = 0;
   havePose = false;
+  renderedValid = false;
   version++;
   storage_log("NAVMAP cleared (%s)", why ? why : "?");
 }

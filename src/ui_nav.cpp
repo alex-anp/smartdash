@@ -331,8 +331,7 @@ void draw_nav_screen(const NavView* prev, const NavView& v)
 
   const bool bg = v.hasBg || v.hasMap;
   if (v.hasMap) {
-    // Векторная карта рисует и фон, и маршрут со стрелкой.
-    d.fillScreen(TFT_BLACK);
+    // Векторная карта рисует кадр целиком (фон, улицы, маршрут, стрелку).
     nav_map_draw(d);
   } else if (v.hasBg) {
     if (!nav_bg_draw(d)) {
