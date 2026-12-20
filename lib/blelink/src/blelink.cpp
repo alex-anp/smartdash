@@ -32,6 +32,7 @@
 #include "blelink_host.h"
 
 #include <Arduino.h>
+#include <esp_heap_caps.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <stdio.h>
@@ -73,8 +74,8 @@ constexpr uint32_t LINK_ALIVE_MS = 5000;
 // Параметры связи. Таймаут надзора 6 с, а не минимальные 2 с: с коротким
 // надзором линк рвётся от двух пропущенных соединений. Интервал 15–30 мс —
 // под передачу фоновых кадров (сотни байт на запись).
-constexpr uint16_t LINK_CONN_ITVL_MIN = 12;   // 15 мс
-constexpr uint16_t LINK_CONN_ITVL_MAX = 24;   // 30 мс
+constexpr uint16_t LINK_CONN_ITVL_MIN = 8;    // 10 мс
+constexpr uint16_t LINK_CONN_ITVL_MAX = 16;   // 20 мс
 constexpr uint16_t LINK_CONN_LATENCY = 0;
 constexpr uint16_t LINK_CONN_SUPERVISION = 600;  // 6 с
 // Ниже этого надзора линк живёт слишком мало (см. LINK_CONN_SUPERVISION), и
@@ -93,11 +94,12 @@ constexpr uint32_t LINK_TX_RETRY_MS = 200;
 constexpr uint32_t LINK_INDICATE_TIMEOUT_MS = 3000;
 
 // ---------- Кольца ----------
-constexpr size_t CMD_RING = 4;
+constexpr size_t CMD_RING = 8;
 constexpr size_t EVT_RING = 8;
-// Чанков фона в кольце: телефон пишет без ответа и шлёт кадр 360x360 (десятки
-// чанков подряд), поэтому запас должен покрывать всплеск между тактами UI.
-constexpr size_t IMG_RING = 32;
+// Чанков в кольце IMG: при MTU 23 телефон шлёт по ~19 байт, и даже сцена в
+// 600 байт — это 30+ чанков подряд; запас должен покрывать всплеск между
+// тактами UI, иначе чанки теряются (img dropped).
+constexpr size_t IMG_RING = 64;
 
 SemaphoreHandle_t cmdMutex = nullptr;
 // На байт больше строки: место под завершающий ноль, иначе запись ровно в
@@ -112,8 +114,10 @@ volatile size_t evtWrite = 0;
 volatile size_t evtRead = 0;
 
 SemaphoreHandle_t imgMutex = nullptr;
-uint8_t imgRing[IMG_RING][BLELINK_IMG_CHUNK_MAX];
-uint16_t imgRingLen[IMG_RING];
+// Кольцо чанков IMG в PSRAM: 64 × 512 = 32 КБ, внутренней RAM на него не
+// хватает (её занимает BLE-стек). Выделяется при инициализации.
+uint8_t* imgRing = nullptr;
+uint16_t* imgRingLen = nullptr;
 volatile size_t imgWrite = 0;
 volatile size_t imgRead = 0;
 
@@ -314,7 +318,7 @@ void ImgCharacteristic::writeEvent(const uint8_t* val, uint16_t len, NimBLEConnI
     imgDropped++;
     return;
   }
-  if (xSemaphoreTake(imgMutex, 0) != pdTRUE) {
+  if (!imgRing || xSemaphoreTake(imgMutex, 0) != pdTRUE) {
     imgDropped++;
     return;
   }
@@ -324,7 +328,7 @@ void ImgCharacteristic::writeEvent(const uint8_t* val, uint16_t len, NimBLEConnI
     imgDropped++;
     return;
   }
-  memcpy(imgRing[imgWrite], val, len);
+  memcpy(imgRing + imgWrite * BLELINK_IMG_CHUNK_MAX, val, len);
   imgRingLen[imgWrite] = len;
   imgWrite = next;
   xSemaphoreGive(imgMutex);
@@ -679,7 +683,7 @@ void handleConnection() {
     // ~10 КБ/с до десятков КБ/с. Телефон может их не поддержать — тогда
     // параметры просто остаются прежними.
     timer.phy1M = false;
-    timer.phyCheck = millis() + 5000;
+    timer.phyCheck = millis() + 2000;
     srv->updatePhy(connHandle, BLE_GAP_LE_PHY_2M_MASK, BLE_GAP_LE_PHY_2M_MASK, 0);
     srv->setDataLen(connHandle, 251);
   }
@@ -718,10 +722,12 @@ void handleConnection() {
   // поэтому при плохом RSSI переключаемся на 1M, а при восстановлении —
   // обратно на 2M. Проверка раз в 5 с, чтобы не дёргать контроллер.
   if ((int32_t)(millis() - timer.phyCheck) >= 0) {
-    timer.phyCheck = millis() + 5000;
+    timer.phyCheck = millis() + 2000;
     int8_t rssi = 0;
     if (ble_gap_conn_rssi(connHandle, &rssi) == 0) {
-      const bool weak = rssi < -85;
+      // Гистерезис: на 1M уходим ниже -88, возвращаемся на 2M выше -78, иначе
+      // на границе -85 PHY дёргался бы каждые 2 с и ронял соединение.
+      const bool weak = rssi < -88 ? true : (rssi > -78 ? false : timer.phy1M);
       if (weak != timer.phy1M) {
         timer.phy1M = weak;
         const uint8_t mask = weak ? BLE_GAP_LE_PHY_1M_MASK : BLE_GAP_LE_PHY_2M_MASK;
@@ -912,6 +918,15 @@ void blelink_init(BleLinkHost* h) {
   evtMutex = xSemaphoreCreateMutex();
   imgMutex = xSemaphoreCreateMutex();
   infoMutex = xSemaphoreCreateMutex();
+  if (!imgRing) {
+    imgRing = static_cast<uint8_t*>(
+        heap_caps_malloc(IMG_RING * BLELINK_IMG_CHUNK_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    imgRingLen = static_cast<uint16_t*>(
+        heap_caps_malloc(IMG_RING * sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!imgRing || !imgRingLen) {
+      alog("LINK no memory for img ring");
+    }
+  }
   copyText(stateText, sizeof(stateText), "idle");
 
   // Уровни безопасности — глобальные для NimBLE, а не для сервиса: вызов здесь
@@ -1091,13 +1106,13 @@ bool blelink_inject_command(const char* text) {
 }
 
 bool blelink_take_img_chunk(uint8_t* dst, size_t cap, size_t* outLen) {
-  if (!dst || cap < 4) return false;
+  if (!dst || cap < 4 || !imgRing) return false;
   bool got = false;
   if (xSemaphoreTake(imgMutex, portMAX_DELAY) != pdTRUE) return false;
   if (imgRead != imgWrite) {
     const size_t len = imgRingLen[imgRead];
     if (len <= cap) {
-      memcpy(dst, imgRing[imgRead], len);
+      memcpy(dst, imgRing + imgRead * BLELINK_IMG_CHUNK_MAX, len);
       if (outLen) *outLen = len;
       got = true;
     }

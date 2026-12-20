@@ -33,7 +33,10 @@ constexpr int BG_MAX_WAYS = 1500;
 constexpr int BG_MAX_POINTS = 6000;
 constexpr int BD_MAX_BUILDINGS = 2500;
 constexpr int BD_MAX_POINTS = 12000;
-constexpr uint32_t SCENE_STALL_MS = 900;
+// Пауза между чанками, после которой сообщение считается потерянным. При
+// MTU 23 (после переподключения, до обмена MTU) сцена/улицы идут сотнями
+// мелких чанков; 900 мс не хватало, кадр обрывался по stall.
+constexpr uint32_t SCENE_STALL_MS = 1800;
 
 // Приём сцены (пишет только UI-задача).
 uint8_t* rxBuf = nullptr;
