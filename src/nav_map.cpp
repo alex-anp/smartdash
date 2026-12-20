@@ -685,39 +685,11 @@ void drawBackgroundStreets(uint16_t* buf, float headingRad) {
   }
 }
 
-// Радиальный градиент фона по расстоянию в квадрате (как в PopkaStudio):
-// таблица на 1024 значения (dx²+dy²) >> 9 в swap565, поэтому каждый кадр
-// фон строится простым циклом без sqrt и без копирования из PSRAM.
-uint16_t bgLut[1024];
-
-void initBackgroundLut() {
-  const uint16_t center = rgb565(0x0A1838);
-  const uint16_t edge = rgb565(0x01040C);
-  const float cx = SCREEN_WIDTH / 2.0f, cy = SCREEN_HEIGHT / 2.0f;
-  const float maxD = sqrtf(cx * cx + cy * cy);
-  for (int i = 0; i < 1024; ++i) {
-    float t = sqrtf((float)i * 512.0f) / maxD;
-    if (t > 1) t = 1;
-    const int r = ((center >> 11) & 0x1F) + (int)((((edge >> 11) & 0x1F) - ((center >> 11) & 0x1F)) * t);
-    const int g = ((center >> 5) & 0x3F) + (int)((((edge >> 5) & 0x3F) - ((center >> 5) & 0x3F)) * t);
-    const int b = (center & 0x1F) + (int)(((edge & 0x1F) - (center & 0x1F)) * t);
-    const uint16_t c = (uint16_t)((r << 11) | (g << 5) | b);
-    bgLut[i] = bswap16(c);
-  }
-}
-
+// Ровный тёмно-синий фон без градиента: один цвет на весь экран.
 void fillBackground(uint16_t* buf) {
-  const int cx = SCREEN_WIDTH / 2, cy = SCREEN_HEIGHT / 2;
-  for (int y = 0; y < SCREEN_HEIGHT; ++y) {
-    const int dy = y - cy;
-    const int dy2 = dy * dy;
-    uint16_t* row = buf + y * SCREEN_WIDTH;
-    for (int x = 0; x < SCREEN_WIDTH; ++x) {
-      const int dx = x - cx;
-      const int idx = (dx * dx + dy2) >> 9;
-      row[x] = bgLut[idx < 1024 ? idx : 1023];
-    }
-  }
+  const uint16_t c = bswap16(rgb565(0x0A1838));
+  uint16_t* p = buf;
+  for (int i = 0; i < SCREEN_WIDTH * SCREEN_HEIGHT; ++i) *p++ = c;
 }
 
 }  // namespace
@@ -739,7 +711,6 @@ void ensureDrawBuffers() {
 void nav_map_init() {
   ensureBuffers();
   ensureDrawBuffers();
-  initBackgroundLut();
   storage_log("NAVMAP ready max=%u", (unsigned)SCENE_MAX_BYTES);
 }
 
