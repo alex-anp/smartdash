@@ -54,6 +54,9 @@ double* sceneLon = nullptr;
 int sceneCount = 0;
 bool sceneReady = false;
 uint32_t version = 0;
+// Индекс начала непройденной части маршрута: обрезка по текущей позе
+// (двигается только вперёд, чтобы шум GPS не возвращал пройденный участок).
+int sceneCutIndex = 0;
 
 // Поза: широта/долгота в 1e-7, курс (градусы × 10), скорость (км/ч × 10).
 double poseLat = 0, poseLon = 0;
@@ -290,6 +293,7 @@ void finishRx(bool ok, const char* why) {
     sceneLon[i] = (double)readI32(rxBuf + 4 + i * 8 + 4) / 1e7;
   }
   sceneCount = (int)count;
+  sceneCutIndex = 0;
   if (!havePose) {
     poseLat = sceneLat[0];
     poseLon = sceneLon[0];
@@ -856,14 +860,61 @@ void nav_map_draw(lgfx::LGFX_Device& dst) {
   const uint16_t routeCore = rgb565(0xA6FF3D);
   const uint16_t routeGlow = rgb565(0x96FF3C);
 
+  // Обрезка маршрута по текущей позе: курсор в центре, линия рисуется только
+  // от проекции позы на маршрут до финиша (пройденный хвост не нужен).
+  // Проекция ищется в локальных метрах от позы, разрез только растёт.
+  int routeStart = sceneCutIndex;
+  float startX = 0, startY = 0;
+  bool haveStart = false;
+  if (sceneCount >= 2 && sceneCutIndex < sceneCount - 1) {
+    float bestD2 = 1e18f;
+    int bestSeg = -1;
+    float bestPx = 0, bestPy = 0;
+    float ax = metersX(sceneLon[sceneCutIndex], sceneLat[sceneCutIndex]);
+    float ay = metersY(sceneLat[sceneCutIndex]);
+    for (int i = sceneCutIndex; i < sceneCount - 1; ++i) {
+      const float bx = metersX(sceneLon[i + 1], sceneLat[i + 1]);
+      const float by = metersY(sceneLat[i + 1]);
+      const float dx = bx - ax, dy = by - ay;
+      const float len2 = dx * dx + dy * dy;
+      float t = len2 > 1e-6f ? (-(ax * dx + ay * dy)) / len2 : 0.0f;
+      if (t < 0) t = 0; else if (t > 1) t = 1;
+      const float px = ax + t * dx, py = ay + t * dy;
+      const float d2 = px * px + py * py;
+      if (d2 < bestD2) {
+        bestD2 = d2; bestSeg = i; bestPx = px; bestPy = py;
+      }
+      ax = bx; ay = by;
+    }
+    // Обрезка только если поза на маршруте (в пределах 40 м).
+    if (bestSeg >= 0 && bestD2 <= 40.0f * 40.0f) {
+      sceneCutIndex = bestSeg;
+      routeStart = bestSeg;
+      startX = bestPx;
+      startY = bestPy;
+      haveStart = true;
+    }
+  }
+
   // Два прохода по капсулам маршрута: сначала все ореолы (мягкое свечение
   // сливается без швов на стыках), затем все ядра. Короткие сегменты
   // пропускаются — соединение идёт от предыдущей значимой точки к следующей.
-  float prevX = 0, prevY = 0;
-  bool havePrev = false;
   for (int pass = 0; pass < 2; ++pass) {
-    prevX = 0; prevY = 0; havePrev = false;
-    for (int i = 0; i < sceneCount; ++i) {
+    float prevX = 0, prevY = 0;
+    bool havePrev = false;
+    int firstIndex = routeStart;
+    if (haveStart) {
+      toScreen(startX, startY, headingRad, prevX, prevY);
+      havePrev = true;
+      firstIndex = routeStart + 1;
+    } else if (routeStart < sceneCount) {
+      const float mx = metersX(sceneLon[routeStart], sceneLat[routeStart]);
+      const float my = metersY(sceneLat[routeStart]);
+      toScreen(mx, my, headingRad, prevX, prevY);
+      havePrev = true;
+      firstIndex = routeStart + 1;
+    }
+    for (int i = firstIndex; i < sceneCount; ++i) {
       const float mx = metersX(sceneLon[i], sceneLat[i]);
       const float my = metersY(sceneLat[i]);
       float sx, sy;
@@ -923,6 +974,7 @@ bool nav_map_debug_scene(const int32_t* latE7, const int32_t* lonE7, int count,
     sceneLon[i] = (double)lonE7[i] / 1e7;
   }
   sceneCount = count;
+  sceneCutIndex = 0;
   poseLat = (double)poseLatE7 / 1e7;
   poseLon = (double)poseLonE7 / 1e7;
   poseHeading = headingDeg;
@@ -1000,6 +1052,7 @@ void nav_map_clear(const char* why) {
   if (rxActive) finishRx(false, "clear");
   sceneReady = false;
   sceneCount = 0;
+  sceneCutIndex = 0;
   bgReady = false;
   bgPointCount = 0;
   bgWayCount = 0;
