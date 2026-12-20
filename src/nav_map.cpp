@@ -48,7 +48,7 @@ uint32_t rxReceived = 0;
 uint32_t rxLastChunkAt = 0;
 bool rxActive = false;
 // Что именно принимается: 0 — сцена маршрута, 1 — фоновые улицы,
-// 2 — контуры зданий.
+// 2 — контуры зданий, 3 — улицы и здания одним сообщением (BX).
 uint8_t rxKind = 0;
 
 // Готовая сцена: широта/долгота в 1e-7 градуса.
@@ -174,6 +174,101 @@ void finishRx(bool ok, const char* why) {
     storage_log("NAVMAP crc fail id=%lu got=%08lX want=%08lX", (unsigned long)rxId,
                 (unsigned long)crc, (unsigned long)rxCrcExpected);
     postMapEvent(false, rxId);
+    return;
+  }
+  if (rxKind == 3) {
+    // Улицы и здания одним сообщением (BX): заголовок
+    // `u8 1, u8 0, u16 wayCount, u16 buildingCount, int32 origin, int32 origin`,
+    // затем пути улиц (класс + точки) и контуры зданий.
+    if (rxBytes < 14) { postMapEvent(false, rxId); return; }
+    const uint8_t versionByte = rxBuf[0];
+    const uint16_t wayCount = (uint16_t)(rxBuf[2] | (rxBuf[3] << 8));
+    const uint16_t bldCount = (uint16_t)(rxBuf[4] | (rxBuf[5] << 8));
+    if (versionByte != 1 || wayCount == 0 || wayCount > BG_MAX_WAYS ||
+        bldCount > BD_MAX_BUILDINGS) {
+      storage_log("NAVMAP bad bx id=%lu ver=%u ways=%u blds=%u bytes=%lu", (unsigned long)rxId,
+                  (unsigned)versionByte, (unsigned)wayCount, (unsigned)bldCount,
+                  (unsigned long)rxBytes);
+      postMapEvent(false, rxId);
+      return;
+    }
+    const int32_t originLatE7 = readI32(rxBuf + 6);
+    const int32_t originLonE7 = readI32(rxBuf + 10);
+    if (!bgX || !bgY || !bgClass || !bgWayStart || !bdX || !bdY || !bdStart) {
+      postMapEvent(false, rxId);
+      return;
+    }
+    // Проверка размеров: пути улиц, затем здания, всё до конца сообщения.
+    size_t scan = 14;
+    int wayPts = 0, bldPts = 0;
+    bool ok = true;
+    for (uint16_t w = 0; w < wayCount && ok; ++w) {
+      if (scan + 3 > rxBytes) { ok = false; break; }
+      const uint16_t n = (uint16_t)(rxBuf[scan + 1] | (rxBuf[scan + 2] << 8));
+      if (n < 2) { ok = false; break; }
+      scan += 3u + (size_t)n * 4u;
+      if (scan > rxBytes || wayPts + n > BG_MAX_POINTS) { ok = false; break; }
+      wayPts += n;
+    }
+    for (uint16_t i = 0; i < bldCount && ok; ++i) {
+      if (scan + 2 > rxBytes) { ok = false; break; }
+      const uint16_t n = (uint16_t)(rxBuf[scan] | (rxBuf[scan + 1] << 8));
+      if (n < 3) { ok = false; break; }
+      scan += 2u + (size_t)n * 4u;
+      if (scan > rxBytes || bldPts + n > BD_MAX_POINTS) { ok = false; break; }
+      bldPts += n;
+    }
+    if (!ok || scan != rxBytes) {
+      storage_log("NAVMAP bad bx points id=%lu bytes=%lu", (unsigned long)rxId,
+                  (unsigned long)rxBytes);
+      postMapEvent(false, rxId);
+      return;
+    }
+    size_t off = 14;
+    int t = 0;
+    for (uint16_t w = 0; w < wayCount; ++w) {
+      const uint8_t cls = rxBuf[off];
+      const uint16_t n = (uint16_t)(rxBuf[off + 1] | (rxBuf[off + 2] << 8));
+      off += 3;
+      bgWayStart[w] = (uint16_t)t;
+      for (uint16_t i = 0; i < n; ++i) {
+        bgX[t] = (int16_t)(rxBuf[off] | (rxBuf[off + 1] << 8));
+        bgY[t] = (int16_t)(rxBuf[off + 2] | (rxBuf[off + 3] << 8));
+        bgClass[t] = cls;
+        off += 4;
+        ++t;
+      }
+    }
+    bgWayStart[wayCount] = (uint16_t)t;
+    bgWayCount = (int)wayCount;
+    bgOriginLat = (double)originLatE7 / 1e7;
+    bgOriginLon = (double)originLonE7 / 1e7;
+    bgPointCount = t;
+    bgReady = true;
+
+    t = 0;
+    for (uint16_t i = 0; i < bldCount; ++i) {
+      const uint16_t n = (uint16_t)(rxBuf[off] | (rxBuf[off + 1] << 8));
+      off += 2;
+      bdStart[i] = (uint16_t)t;
+      for (uint16_t k = 0; k < n; ++k) {
+        bdX[t] = (int16_t)(rxBuf[off] | (rxBuf[off + 1] << 8));
+        bdY[t] = (int16_t)(rxBuf[off + 2] | (rxBuf[off + 3] << 8));
+        off += 4;
+        ++t;
+      }
+    }
+    bdStart[bldCount] = (uint16_t)t;
+    bdCount = (int)bldCount;
+    bdOriginLat = (double)originLatE7 / 1e7;
+    bdOriginLon = (double)originLonE7 / 1e7;
+    bdPointCount = t;
+    bdReady = true;
+
+    version++;
+    storage_log("NAVMAP bx id=%lu ways=%u pts=%d blds=%u bpts=%d", (unsigned long)rxId,
+                (unsigned)wayCount, wayPts, (unsigned)bldCount, bldPts);
+    postMapEvent(true, rxId);
     return;
   }
   if (rxKind == 2) {
@@ -726,7 +821,9 @@ bool nav_map_apply_command(const char* cmd, uint32_t now) {
                     cmd[2] == ' ';
   const bool isBd = tolower((unsigned char)cmd[0]) == 'b' && tolower((unsigned char)cmd[1]) == 'd' &&
                     cmd[2] == ' ';
-  if (!isScene && !isBg && !isBd) return false;
+  const bool isBx = tolower((unsigned char)cmd[0]) == 'b' && tolower((unsigned char)cmd[1]) == 'x' &&
+                    cmd[2] == ' ';
+  if (!isScene && !isBg && !isBd && !isBx) return false;
   const char* p = cmd + (isScene ? 4 : 3);
   uint32_t id = 0, bytes = 0, crc = 0;
   if (!parseUint(p, id) || !skipSpace(p)) return false;
@@ -735,7 +832,7 @@ bool nav_map_apply_command(const char* cmd, uint32_t now) {
   while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
   if (*p != '\0') return false;
 
-  const size_t limit = isScene ? SCENE_MAX_BYTES : (isBd ? BD_MAX_BYTES : BG_MAX_BYTES);
+  const size_t limit = isScene ? SCENE_MAX_BYTES : ((isBd || isBx) ? BD_MAX_BYTES : BG_MAX_BYTES);
   if (bytes < 4 || bytes > limit) {
     storage_log("NAVMAP bad params id=%lu bytes=%lu", (unsigned long)id, (unsigned long)bytes);
     return true;
@@ -744,7 +841,7 @@ bool nav_map_apply_command(const char* cmd, uint32_t now) {
   if (!rxBuf) { postMapEvent(false, id); return true; }
   // Кадр фона и сцена делят кольцо IMG: незавершённое сообщение другого
   // вида прерываем.
-  nav_bg_abort_rx(isScene ? "scene start" : (isBd ? "bd start" : "bg start"));
+  nav_bg_abort_rx(isScene ? "scene start" : (isBd ? "bd start" : (isBx ? "bx start" : "bg start")));
   if (rxActive) finishRx(false, "new message");
   rxId = id;
   rxBytes = bytes;
@@ -752,9 +849,10 @@ bool nav_map_apply_command(const char* cmd, uint32_t now) {
   rxCrc = 0xFFFFFFFFu;
   rxReceived = 0;
   rxActive = true;
-  rxKind = isScene ? 0 : (isBd ? 2 : 1);
+  rxKind = isScene ? 0 : (isBd ? 2 : (isBx ? 3 : 1));
   rxLastChunkAt = millis();
-  storage_log("%s start id=%lu bytes=%lu", isScene ? "NAVMAP" : (isBd ? "NAVMAP bd" : "NAVMAP bg"),
+  storage_log("%s start id=%lu bytes=%lu",
+              isScene ? "NAVMAP" : (isBd ? "NAVMAP bd" : (isBx ? "NAVMAP bx" : "NAVMAP bg")),
               (unsigned long)id, (unsigned long)bytes);
   return true;
 }

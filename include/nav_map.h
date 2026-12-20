@@ -23,6 +23,11 @@
 //       u8 class, u16 pointCount, pointCount × (int16 dxM, int16 dyM),
 //     где dxM/dyM — метры от origin (x на восток, y на юг), class 0 —
 //     крупные улицы, 1 — обычные, 2 — второстепенные/проезды.
+//   CMD `BX <id> <bytes> <crc32>` — карта вокруг экрана одним сообщением
+//   (тем же кольцом IMG): `u8 1, u8 0, u16 wayCount, u16 buildingCount,
+//   int32 originLatE7, int32 originLonE7`, затем wayCount × (u8 class, u16 n,
+//   n × int16 dx/dy), затем buildingCount × (u16 n, n × int16 dx/dy).
+//   Один заголовок и одно подтверждение вместо двух (`BG` + `BD`).
 //   CMD `BD <id> <bytes> <crc32>` — контуры зданий (тем же кольцом IMG).
 //   Тело: u8 version = 1, u8 flags, u16 count, int32 originLatE7,
 //   int32 originLonE7, затем count раз:
