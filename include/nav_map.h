@@ -23,6 +23,10 @@
 //       u8 class, u16 pointCount, pointCount × (int16 dxM, int16 dyM),
 //     где dxM/dyM — метры от origin (x на восток, y на юг), class 0 —
 //     крупные улицы, 1 — обычные, 2 — второстепенные/проезды.
+//   CMD `BD <id> <bytes> <crc32>` — контуры зданий (тем же кольцом IMG).
+//   Тело: u8 version = 1, u8 flags, u16 count, int32 originLatE7,
+//   int32 originLonE7, затем count раз:
+//     u16 pointCount, pointCount × (int16 dxM, int16 dyM).
 //   CMD `PS <latE7> <lonE7> <heading10> <speed10>` — текущая поза
 //   (heading в градусах × 10, скорость км/ч × 10).
 //   Ответ телефону через EVT: `MAP OK <id>` / `MAP ERR <id>`.
@@ -36,6 +40,9 @@ bool nav_map_debug_scene(const int32_t* latE7, const int32_t* lonE7, int count,
 
 // Тестовые фоновые улицы (сетка кварталов вокруг origin) — для проверки на столе.
 bool nav_map_debug_bg(int32_t originLatE7, int32_t originLonE7);
+
+// Тестовые здания (прямоугольники) — для проверки на столе.
+bool nav_map_debug_bd(int32_t originLatE7, int32_t originLonE7);
 
 // Сбросить состояние карты (вызывается при старте прошивки).
 void nav_map_init();

@@ -243,8 +243,12 @@ NV|RB|90|30|55|1250
   `u8 1, u8 0, u16 wayCount, int32 originLatE7, int32 originLonE7`, затем
   `wayCount × (u8 class, u16 pointCount, pointCount × (int16 dxM, int16 dyM))`.
   Улицы рисуются под маршрутом тремя классами; ответ тот же `MAP OK/ERR`.
+- CMD `BD <id> <bytes> <crc32>` — контуры зданий (тем же кольцом `IMG`):
+  `u8 1, u8 0, u16 count, int32 originLatE7, int32 originLonE7`, затем
+  `count × (u16 pointCount, pointCount × (int16 dxM, int16 dyM))`. Здания
+  рисуются под улицами: заливка + контур; ответ тот же `MAP OK/ERR`.
 - Отладка без телефона: команда `navmap` в консоли загружает тестовую сцену,
-  `navmap bg` — тестовую сетку улиц.
+  `navmap bg` — тестовую сетку улиц, `navmap bd` — тестовые здания.
 - `nav end`, обрыв линка и выключение канала гасят карту (`nav_map_clear`).
 
 ## Экран Phone

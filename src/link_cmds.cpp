@@ -54,6 +54,14 @@ bool hasBgPrefix(const char* cmd) {
          cmd[2] == ' ';
 }
 
+// Команда контуров зданий векторной карты: `BD <id> <bytes> <crc32>`.
+bool hasBdPrefix(const char* cmd) {
+  return strlen(cmd) >= 3 &&
+         (cmd[0] == 'B' || cmd[0] == 'b') &&
+         (cmd[1] == 'D' || cmd[1] == 'd') &&
+         cmd[2] == ' ';
+}
+
 // Команда позы для векторной карты: `PS <latE7> <lonE7> <heading10> <speed10>`.
 bool hasPosePrefix(const char* cmd) {
   return strlen(cmd) >= 3 &&
@@ -88,6 +96,9 @@ const char* link_cmds_handle(const char* cmd, uint32_t now) {
   }
   if (hasBgPrefix(cmd)) {
     return nav_map_apply_command(cmd, now) ? "bg start" : "bg bad";
+  }
+  if (hasBdPrefix(cmd)) {
+    return nav_map_apply_command(cmd, now) ? "bd start" : "bd bad";
   }
   if (hasPosePrefix(cmd)) {
     return nav_map_apply_pose(cmd) ? "pose" : "pose bad";
