@@ -73,8 +73,8 @@ bool nav_map_available();
 // Версия карты: растёт на новую сцену и позу — экран по ней перерисовывается.
 uint32_t nav_map_version();
 
-// Нарисовать карту в цель отрисовки (360×360, фон и маршрут со стрелкой).
-void nav_map_draw(lgfx::LGFX_Device& dst);
+// Скопировать готовый кадр карты в буфер кадра UI (360×360, swap565).
+void nav_map_draw(uint16_t* dstBuffer);
 
 // Прервать приём текущей сцены (например, пришёл кадр фона).
 void nav_map_abort_rx(const char* why);

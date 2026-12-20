@@ -15,6 +15,9 @@
 
 #include <ctype.h>
 #include <esp_heap_caps.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+#include <freertos/task.h>
 #include <math.h>
 #include <string.h>
 
@@ -56,16 +59,41 @@ double* sceneLat = nullptr;
 double* sceneLon = nullptr;
 int sceneCount = 0;
 bool sceneReady = false;
-uint32_t version = 0;
 // Индекс начала непройденной части маршрута: обрезка по текущей позе
 // (двигается только вперёд, чтобы шум GPS не возвращал пройденный участок).
 int sceneCutIndex = 0;
 
-// Поза: широта/долгота в 1e-7, курс (градусы × 10), скорость (км/ч × 10).
-double poseLat = 0, poseLon = 0;
-float poseHeading = 0;
-float poseSpeed = 0;
-bool havePose = false;
+// Поза принимается от UI-задачи и читается задачей рендера: 32-битные
+// поля обновляются атомарно, двойная широта/долгота хранится в E7 (int32).
+volatile int32_t poseLatE7 = 0, poseLonE7 = 0;
+volatile int32_t poseHeading10 = 0, poseSpeed10 = 0;
+volatile bool havePose = false;
+
+// Данные карты (сцена, улицы, здания) меняются редко и пишутся в UI-задаче,
+// а читаются задачей рендера — защищены мьютексом.
+SemaphoreHandle_t dataMutex = nullptr;
+
+// Кадр собирается в отдельной задаче на core 0: полный рендер (фон, здания,
+// улицы, маршрут) занимает десятки миллисекунд, и в UI-задаче он вызывал
+// фризы тача и анимаций. UI только отдаёт готовый буфер на экран (~2-3 мс).
+TaskHandle_t renderTaskHandle = nullptr;
+SemaphoreHandle_t frameMutex = nullptr;   // защищает буферы кадров
+uint16_t* frontBuf = nullptr;             // готовый кадр (читает UI)
+uint16_t* backBuf = nullptr;              // куда рисует задача рендера
+volatile uint32_t stateVersion = 0;       // меняется при новых данных/позе
+volatile uint32_t builtVersion = 0;       // версия готового кадра
+volatile bool frameReady = false;
+
+// Короткий RAII-захват dataMutex: данные карты пишет UI-задача, читает
+// задача рендера.
+struct DataLock {
+  bool held;
+  DataLock() : held(dataMutex && xSemaphoreTake(dataMutex, portMAX_DELAY) == pdTRUE) {}
+  ~DataLock() { if (held) xSemaphoreGive(dataMutex); }
+};
+
+// Сглаженный масштаб живёт в задаче рендера (UI его не трогает).
+float renderPxPerM = 0.9f;
 
 // Фоновые улицы: координаты точек в метрах от origin (x на восток, y на юг).
 // Класс каждого отрезка — у точки, с которой он начинается (wayClass[i]).
@@ -87,11 +115,6 @@ int bdCount = 0;
 int bdPointCount = 0;
 bool bdReady = false;
 
-// Масштаб карты: пикселей на метр. Зависит от скорости: чем медленнее
-// движение, тем ближе карта (лучше видно текущее положение и повороты), на
-// высокой скорости — обзор впереди. Радиус экрана 180 px, поэтому при
-// 0 км/ч (0.95 px/м) видно ~190 м вокруг, на 90 км/ч — ~360 м.
-float pxPerM = 0.9f;
 
 float targetScale(float speedKph) {
   static constexpr float kSpeed[] = {0, 15, 30, 50, 70, 90};
@@ -164,6 +187,7 @@ void postMapEvent(bool ok, uint32_t id) {
 void finishRx(bool ok, const char* why) {
   if (!rxActive) return;
   rxActive = false;
+  DataLock lock;
   if (!ok) {
     storage_log("NAVMAP aborted id=%lu (%s)", (unsigned long)rxId, why);
     postMapEvent(false, rxId);
@@ -265,7 +289,7 @@ void finishRx(bool ok, const char* why) {
     bdPointCount = t;
     bdReady = true;
 
-    version++;
+    stateVersion = stateVersion + 1;
     storage_log("NAVMAP bx id=%lu ways=%u pts=%d blds=%u bpts=%d", (unsigned long)rxId,
                 (unsigned)wayCount, wayPts, (unsigned)bldCount, bldPts);
     postMapEvent(true, rxId);
@@ -321,7 +345,7 @@ void finishRx(bool ok, const char* why) {
     bdOriginLon = (double)originLonE7 / 1e7;
     bdPointCount = t;
     bdReady = true;
-    version++;
+    stateVersion = stateVersion + 1;
     storage_log("NAVMAP bd id=%lu count=%u pts=%d", (unsigned long)rxId, (unsigned)count, total);
     postMapEvent(true, rxId);
     return;
@@ -381,7 +405,7 @@ void finishRx(bool ok, const char* why) {
     bgOriginLon = (double)originLonE7 / 1e7;
     bgPointCount = t;
     bgReady = true;
-    version++;
+    stateVersion = stateVersion + 1;
     storage_log("NAVMAP bg id=%lu ways=%u pts=%d", (unsigned long)rxId, (unsigned)wayCount, total);
     postMapEvent(true, rxId);
     return;
@@ -402,14 +426,13 @@ void finishRx(bool ok, const char* why) {
     sceneLon[i] = (double)readI32(rxBuf + 4 + i * 8 + 4) / 1e7;
   }
   sceneCount = (int)count;
-  sceneCutIndex = 0;
   if (!havePose) {
-    poseLat = sceneLat[0];
-    poseLon = sceneLon[0];
+    poseLatE7 = (int32_t)llround(sceneLat[0] * 1e7);
+    poseLonE7 = (int32_t)llround(sceneLon[0] * 1e7);
     havePose = true;
   }
   sceneReady = true;
-  version++;
+  stateVersion = stateVersion + 1;
   storage_log("NAVMAP scene id=%lu n=%u", (unsigned long)rxId, (unsigned)count);
   postMapEvent(true, rxId);
 }
@@ -444,22 +467,30 @@ void ensureBuffers() {
   }
 }
 
-// Локальные метры от текущей позы (плоская проекция).
+// Локальные метры от позы, снятой в начале кадра (рендер-задача).
+struct LocalPose {
+  double lat, lon;
+  float headingRad;
+};
+LocalPose framePose = {0, 0, 0};
+
+void takePose() {
+  framePose.lat = (double)poseLatE7 / 1e7;
+  framePose.lon = (double)poseLonE7 / 1e7;
+  framePose.headingRad = (float)poseHeading10 / 10.0f * 0.017453292519943295f;
+}
+
 float metersX(double lon, double lat) {
-  return (float)((lon - poseLon) * 111320.0 * cos(poseLat * 0.017453292519943295));
+  return (float)((lon - framePose.lon) * 111320.0 * cos(framePose.lat * 0.017453292519943295));
 }
 float metersY(double lat) {
-  return (float)(-(lat - poseLat) * 110540.0);
+  return (float)(-(lat - framePose.lat) * 110540.0);
 }
 
 void toScreen(float x, float y, float headingRad, float& sx, float& sy) {
-  // Мир: x на восток, y на юг; экран: x вправо, y вниз. Курс 0 — север
-  // вверху; при повороте по курсу вправо (по часовой) мир поворачивается
-  // против часовой. Вектор «вправо» на экране в мире = (cos h, sin h),
-  // «вниз» = (-sin h, cos h).
   const float c = cosf(headingRad), s = sinf(headingRad);
-  sx = CURSOR_X + (x * c + y * s) * pxPerM;
-  sy = CURSOR_Y + (-x * s + y * c) * pxPerM;
+  sx = CURSOR_X + (x * c + y * s) * renderPxPerM;
+  sy = CURSOR_Y + (-x * s + y * c) * renderPxPerM;
 }
 
 uint16_t rgb565(uint32_t c) {
@@ -694,9 +725,9 @@ void drawBuildingPolygon(uint16_t* buf, const float* xs, const float* ys, int n,
 
 void drawBackgroundBuildings(uint16_t* buf, float headingRad) {
   if (!bdReady || bdCount <= 0 || !bdX || !bdY || !bdStart) return;
-  const float originX = (float)((bdOriginLon - poseLon) * 111320.0 *
-                                cos(poseLat * 0.017453292519943295));
-  const float originY = (float)(-(bdOriginLat - poseLat) * 110540.0);
+  const float originX = (float)((bdOriginLon - framePose.lon) * 111320.0 *
+                                cos(framePose.lat * 0.017453292519943295));
+  const float originY = (float)(-(bdOriginLat - framePose.lat) * 110540.0);
   const float c = cosf(headingRad), s = sinf(headingRad);
   const uint16_t fillRgb = rgb565(0x0E1F36);
   const uint16_t edgeRgb = rgb565(0x1E3E62);
@@ -710,8 +741,8 @@ void drawBackgroundBuildings(uint16_t* buf, float headingRad) {
     for (int i = 0; i < n; ++i) {
       const float mx = originX + (float)bdX[first + i];
       const float my = originY + (float)bdY[first + i];
-      const float sx = CURSOR_X + (mx * c + my * s) * pxPerM;
-      const float sy = CURSOR_Y + (-mx * s + my * c) * pxPerM;
+      const float sx = CURSOR_X + (mx * c + my * s) * renderPxPerM;
+      const float sy = CURSOR_Y + (-mx * s + my * c) * renderPxPerM;
       xs[i] = sx;
       ys[i] = sy;
       if (sx > -20 && sx < SCREEN_WIDTH + 20 && sy > -20 && sy < SCREEN_HEIGHT + 20) anyVisible = true;
@@ -746,9 +777,9 @@ void drawBackgroundStreets(uint16_t* buf, float headingRad) {
   if (!bgReady || bgWayCount <= 0 || !bgX || !bgY || !bgClass || !bgWayStart) return;
   // Сдвиг origin относительно текущей позы (метры): точка пути =
   // origin + (dx, dy) − pose.
-  const float originX = (float)((bgOriginLon - poseLon) * 111320.0 *
-                                cos(poseLat * 0.017453292519943295));
-  const float originY = (float)(-(bgOriginLat - poseLat) * 110540.0);
+  const float originX = (float)((bgOriginLon - framePose.lon) * 111320.0 *
+                                cos(framePose.lat * 0.017453292519943295));
+  const float originY = (float)(-(bgOriginLat - framePose.lat) * 110540.0);
   const float c = cosf(headingRad), s = sinf(headingRad);
   for (int w = 0; w < bgWayCount; ++w) {
     const int first = bgWayStart[w];
@@ -762,8 +793,8 @@ void drawBackgroundStreets(uint16_t* buf, float headingRad) {
     for (int i = first; i < last; ++i) {
       const float mx = originX + (float)bgX[i];
       const float my = originY + (float)bgY[i];
-      const float sx = CURSOR_X + (mx * c + my * s) * pxPerM;
-      const float sy = CURSOR_Y + (-mx * s + my * c) * pxPerM;
+      const float sx = CURSOR_X + (mx * c + my * s) * renderPxPerM;
+      const float sy = CURSOR_Y + (-mx * s + my * c) * renderPxPerM;
       if (havePrev) {
         // Короткие сегменты пропускаем, соединяя предыдущую точку со
         // следующей значимой: улицы OSM часто идут точками через 1–2 м.
@@ -792,16 +823,15 @@ void fillBackground(uint16_t* buf) {
 
 }  // namespace
 
-// Фон и рабочий буфер: считаются один раз, при отрисовке фон копируется в
-// рабочий буфер и поверх него рисуются маршрут и стрелка.
-uint16_t* workBuf = nullptr;
-uint32_t renderedVersion = 0;
-bool renderedValid = false;
-
+void renderTask(void*);
 void ensureDrawBuffers() {
   const size_t pixels = (size_t)SCREEN_WIDTH * SCREEN_HEIGHT;
-  if (!workBuf) {
-    workBuf = static_cast<uint16_t*>(
+  if (!frontBuf) {
+    frontBuf = static_cast<uint16_t*>(
+        heap_caps_malloc(pixels * sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  }
+  if (!backBuf) {
+    backBuf = static_cast<uint16_t*>(
         heap_caps_malloc(pixels * sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
   }
 }
@@ -809,6 +839,14 @@ void ensureDrawBuffers() {
 void nav_map_init() {
   ensureBuffers();
   ensureDrawBuffers();
+  if (!dataMutex) dataMutex = xSemaphoreCreateMutex();
+  if (!frameMutex) frameMutex = xSemaphoreCreateMutex();
+  if (dataMutex && frameMutex && !renderTaskHandle) {
+    if (xTaskCreatePinnedToCore(renderTask, "navmap", 8192, nullptr, 1, &renderTaskHandle, 0) != pdPASS) {
+      renderTaskHandle = nullptr;
+      storage_log("NAVMAP render task failed");
+    }
+  }
   storage_log("NAVMAP ready max=%u", (unsigned)SCENE_MAX_BYTES);
 }
 
@@ -872,14 +910,12 @@ bool nav_map_apply_pose(const char* cmd) {
   while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
   if (*p != '\0') return false;
 
-  poseLat = (double)lat / 1e7;
-  poseLon = (double)lon / 1e7;
-  poseHeading = (float)heading / 10.0f;
-  poseSpeed = (float)speed / 10.0f;
-  const float target = targetScale(poseSpeed);
-  pxPerM += (target - pxPerM) * 0.3f;
+  poseLatE7 = lat;
+  poseLonE7 = lon;
+  poseHeading10 = heading;
+  poseSpeed10 = speed;
   havePose = true;
-  version++;
+  stateVersion = stateVersion + 1;
   return true;
 }
 
@@ -921,31 +957,24 @@ bool nav_map_receiving() { return rxActive; }
 
 bool nav_map_available() { return sceneReady && sceneCount >= 2; }
 
-uint32_t nav_map_version() { return version; }
+uint32_t nav_map_version() { return stateVersion; }
 
-void nav_map_draw(lgfx::LGFX_Device& dst) {
-  if (!sceneReady || sceneCount < 2 || !sceneLat || !sceneLon) return;
-  ensureDrawBuffers();
-  if (!workBuf) {
-    dst.fillScreen(TFT_BLACK);
-    return;
-  }
-  // Кадр карты перерисовывается только при изменении позы/данных: смена
-  // только HUD (расстояние, скорость) отдаёт готовый кадр без пересчёта.
-  if (renderedValid && renderedVersion == version) {
-    dst.pushImage(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, workBuf);
-    return;
-  }
-  fillBackground(workBuf);
-  const float headingRad = poseHeading * 0.017453292519943295f;
-  drawBackgroundBuildings(workBuf, headingRad);
-  drawBackgroundStreets(workBuf, headingRad);
+// Собирает текущий кадр в backBuf (выполняется в задаче рендера).
+void renderFrame() {
+  if (!backBuf || !sceneReady || sceneCount < 2 || !sceneLat || !sceneLon) return;
+  // Поза кадра: курс/скорость и сглаженный масштаб.
+  takePose();
+  const float speed = (float)poseSpeed10 / 10.0f;
+  const float target = targetScale(speed);
+  renderPxPerM += (target - renderPxPerM) * 0.3f;
+  const float headingRad = framePose.headingRad;
+
+  fillBackground(backBuf);
+  drawBackgroundBuildings(backBuf, headingRad);
+  drawBackgroundStreets(backBuf, headingRad);
   const uint16_t routeCore = rgb565(0xA6FF3D);
   const uint16_t routeGlow = rgb565(0x96FF3C);
 
-  // Обрезка маршрута по текущей позе: курсор в центре, линия рисуется только
-  // от проекции позы на маршрут до финиша (пройденный хвост не нужен).
-  // Проекция ищется в локальных метрах от позы, разрез только растёт.
   int routeStart = sceneCutIndex;
   float startX = 0, startY = 0;
   bool haveStart = false;
@@ -969,7 +998,6 @@ void nav_map_draw(lgfx::LGFX_Device& dst) {
       }
       ax = bx; ay = by;
     }
-    // Обрезка только если поза на маршруте (в пределах 40 м).
     if (bestSeg >= 0 && bestD2 <= 40.0f * 40.0f) {
       sceneCutIndex = bestSeg;
       routeStart = bestSeg;
@@ -979,9 +1007,6 @@ void nav_map_draw(lgfx::LGFX_Device& dst) {
     }
   }
 
-  // Два прохода по капсулам маршрута: сначала все ореолы (мягкое свечение
-  // сливается без швов на стыках), затем все ядра. Короткие сегменты
-  // пропускаются — соединение идёт от предыдущей значимой точки к следующей.
   for (int pass = 0; pass < 2; ++pass) {
     float prevX = 0, prevY = 0;
     bool havePrev = false;
@@ -1008,8 +1033,8 @@ void nav_map_draw(lgfx::LGFX_Device& dst) {
         const float minx = fminf(prevX, sx), maxx = fmaxf(prevX, sx);
         const float miny = fminf(prevY, sy), maxy = fmaxf(prevY, sy);
         if (maxx > -16 && minx < SCREEN_WIDTH + 16 && maxy > -16 && miny < SCREEN_HEIGHT + 16) {
-          if (pass == 0) drawCapsule(workBuf, prevX, prevY, sx, sy, 2.5f, 10.0f, routeGlow, routeGlow);
-          else drawCapsule(workBuf, prevX, prevY, sx, sy, 3.0f, 3.0f, routeCore, routeCore);
+          if (pass == 0) drawCapsule(backBuf, prevX, prevY, sx, sy, 2.5f, 10.0f, routeGlow, routeGlow);
+          else drawCapsule(backBuf, prevX, prevY, sx, sy, 3.0f, 3.0f, routeCore, routeCore);
         }
       }
       prevX = sx;
@@ -1030,17 +1055,65 @@ void nav_map_draw(lgfx::LGFX_Device& dst) {
       for (int y = (int)(dy - r); y <= (int)(dy + r); ++y) {
         for (int x = (int)(dx - r); x <= (int)(dx + r); ++x) {
           if (fabsf(x + 0.5f - dx) + fabsf(y + 0.5f - dy) <= r) {
-            setPixelSafe(workBuf, x, y, fill, 32);
+            setPixelSafe(backBuf, x, y, fill, 32);
           }
         }
       }
     }
   }
 
-  drawArrow(workBuf, CURSOR_X, CURSOR_Y, rgb565(0xFFFFFF), rgb565(0x020816));
-  renderedVersion = version;
-  renderedValid = true;
-  dst.pushImage(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, workBuf);
+  drawArrow(backBuf, CURSOR_X, CURSOR_Y, rgb565(0xFFFFFF), rgb565(0x020816));
+}
+
+void renderTask(void*) {
+  for (;;) {
+    if (stateVersion == builtVersion && frameReady) {
+      vTaskDelay(pdMS_TO_TICKS(8));
+      continue;
+    }
+    if (dataMutex && xSemaphoreTake(dataMutex, portMAX_DELAY) == pdTRUE) {
+      const uint32_t v = stateVersion;
+      if (sceneReady && sceneCount >= 2) {
+        renderFrame();
+        if (frameMutex && xSemaphoreTake(frameMutex, portMAX_DELAY) == pdTRUE) {
+          uint16_t* t = frontBuf;
+          frontBuf = backBuf;
+          backBuf = t;
+          frameReady = true;
+          builtVersion = v;
+          xSemaphoreGive(frameMutex);
+        }
+      } else {
+        builtVersion = v;
+      }
+      xSemaphoreGive(dataMutex);
+    }
+  }
+}
+
+// Копирует готовый кадр карты (frontBuf, в PSRAM) в текущий спрайт кадра UI.
+// PushImage по 360 строк в PSRAM занимает ~20 мс — это фриз; поэтому кадр
+// копируется построчно (memcpy строки 720 Б — ~3-4 мс суммарно), а
+// переключение frontBuf/backBuf идёт под коротким frameMutex только вокруг
+// смены указателя.
+void nav_map_draw(uint16_t* dstBuffer) {
+  if (!sceneReady || sceneCount < 2 || !frontBuf || !dstBuffer) return;
+  // Копируем под frameMutex, чтобы рендер-задача не подменила кадр посреди
+  // копирования. Без memset: буфер сразу перезаписывается.
+  if (frameMutex && xSemaphoreTake(frameMutex, portMAX_DELAY) == pdTRUE) {
+    if (frameReady) {
+      uint32_t t0 = micros();
+      // 32-битными словами: memcpy из PSRAM в PSRAM вдвое медленнее.
+      const size_t pixels = (size_t)SCREEN_WIDTH * SCREEN_HEIGHT;
+      uint32_t* d = reinterpret_cast<uint32_t*>(dstBuffer);
+      const uint32_t* src = reinterpret_cast<const uint32_t*>(frontBuf);
+      for (size_t i = 0; i < pixels / 2; ++i) d[i] = src[i];
+      if (pixels & 1) dstBuffer[pixels - 1] = frontBuf[pixels - 1];
+      const uint32_t dt = micros() - t0;
+      if (dt > 8000) storage_log("NAVMAP copy us=%lu", (unsigned long)dt);
+    }
+    xSemaphoreGive(frameMutex);
+  }
 }
 
 void nav_map_abort_rx(const char* why) {
@@ -1051,6 +1124,7 @@ bool nav_map_debug_scene(const int32_t* latE7, const int32_t* lonE7, int count,
                          int32_t poseLatE7, int32_t poseLonE7, float headingDeg) {
   if (!latE7 || !lonE7 || count < 2 || count > SCENE_MAX_POINTS) return false;
   ensureBuffers();
+  DataLock lock;
   if (!sceneLat || !sceneLon) return false;
   for (int i = 0; i < count; ++i) {
     sceneLat[i] = (double)latE7[i] / 1e7;
@@ -1058,14 +1132,14 @@ bool nav_map_debug_scene(const int32_t* latE7, const int32_t* lonE7, int count,
   }
   sceneCount = count;
   sceneCutIndex = 0;
-  poseLat = (double)poseLatE7 / 1e7;
-  poseLon = (double)poseLonE7 / 1e7;
-  poseHeading = headingDeg;
-  poseSpeed = 0;
-  pxPerM = targetScale(0);
+  poseLatE7 = poseLatE7;
+  poseLonE7 = poseLonE7;
+  poseHeading10 = (int32_t)llround(headingDeg * 10.0f);
+  poseSpeed10 = 0;
+  renderPxPerM = targetScale(0);
   havePose = true;
   sceneReady = true;
-  version++;
+  stateVersion = stateVersion + 1;
   return true;
 }
 
@@ -1073,6 +1147,7 @@ bool nav_map_debug_scene(const int32_t* latE7, const int32_t* lonE7, int count,
 // Позволяет проверить отрисовку улиц на столе (команда `navmap bg`).
 bool nav_map_debug_bg(int32_t originLatE7, int32_t originLonE7) {
   ensureBuffers();
+  DataLock lock;
   if (!bgX || !bgY || !bgClass || !bgWayStart) return false;
   const int grid = 8;
   int t = 0, ways = 0;
@@ -1100,13 +1175,14 @@ bool nav_map_debug_bg(int32_t originLatE7, int32_t originLonE7) {
   bgOriginLat = (double)originLatE7 / 1e7;
   bgOriginLon = (double)originLonE7 / 1e7;
   bgReady = true;
-  version++;
+  stateVersion = stateVersion + 1;
   return true;
 }
 
 // Тестовые здания без телефона: несколько прямоугольников вокруг origin.
 bool nav_map_debug_bd(int32_t originLatE7, int32_t originLonE7) {
   ensureBuffers();
+  DataLock lock;
   if (!bdX || !bdY || !bdStart) return false;
   int t = 0, n = 0;
   for (int gy = -3; gy <= 3 && n < BD_MAX_BUILDINGS; ++gy) {
@@ -1127,12 +1203,13 @@ bool nav_map_debug_bd(int32_t originLatE7, int32_t originLonE7) {
   bdOriginLat = (double)originLatE7 / 1e7;
   bdOriginLon = (double)originLonE7 / 1e7;
   bdReady = true;
-  version++;
+  stateVersion = stateVersion + 1;
   return true;
 }
 
 void nav_map_clear(const char* why) {
   if (rxActive) finishRx(false, "clear");
+  DataLock lock;
   sceneReady = false;
   sceneCount = 0;
   sceneCutIndex = 0;
@@ -1143,7 +1220,8 @@ void nav_map_clear(const char* why) {
   bdPointCount = 0;
   bdCount = 0;
   havePose = false;
-  renderedValid = false;
-  version++;
+  frameReady = false;
+  builtVersion = stateVersion;
+  stateVersion = stateVersion + 1;
   storage_log("NAVMAP cleared (%s)", why ? why : "?");
 }

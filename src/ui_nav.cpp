@@ -332,7 +332,12 @@ void draw_nav_screen(const NavView* prev, const NavView& v)
   const bool bg = v.hasBg || v.hasMap;
   if (v.hasMap) {
     // Векторная карта рисует кадр целиком (фон, улицы, маршрут, стрелку).
-    nav_map_draw(d);
+    uint16_t* buf = ui::target_buffer();
+    if (buf) {
+      nav_map_draw(buf);
+    } else {
+      d.fillScreen(TFT_BLACK);
+    }
   } else if (v.hasBg) {
     if (!nav_bg_draw(d)) {
       d.fillScreen(TFT_BLACK);

@@ -117,6 +117,12 @@ bool compositor_ready() { return canvasOk; }
 LGFX_Sprite* front_canvas() { return frontSprite; }
 LGFX_Sprite* back_canvas() { return backSprite; }
 
+uint16_t* target_buffer() {
+  if (!canvasOk) return nullptr;
+  LGFX_Sprite* s = drawSprite ? drawSprite : frontSprite;
+  return s ? static_cast<uint16_t*>(s->getBuffer()) : nullptr;
+}
+
 lgfx::LGFX_Device& target() {
   if (!canvasOk) return display_get();
   return drawSprite ? (lgfx::LGFX_Device&)*drawSprite
