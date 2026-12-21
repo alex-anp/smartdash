@@ -87,6 +87,15 @@ void flush_rect(const DirtyRect& r) {
 
 }  // namespace
 
+// Спрайты кадра создаются поверх выделенных нами буферов в PSRAM: буфер
+// спрайта можно поменять с буфером готового кадра карты без копирования.
+// При обычном createSprite() спрайт владеет буфером и освобождает его при
+// подмене, а здесь оба буфера переходят из рук в руки.
+void* allocCanvas() {
+  return heap_caps_malloc((size_t)SCREEN_WIDTH * SCREEN_HEIGHT * sizeof(uint16_t),
+                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+}
+
 void compositor_init() {
   if (!canvasOk) {
     // Оба спрайта одинаковы; панели важен только тот, что сейчас виден.
@@ -96,9 +105,17 @@ void compositor_init() {
     canvasB.setColorDepth(16);
     frontSprite = &canvasA;
     backSprite = &canvasB;
-    canvasOk = canvasA.createSprite(SCREEN_WIDTH, SCREEN_HEIGHT) != nullptr &&
-               canvasB.createSprite(SCREEN_WIDTH, SCREEN_HEIGHT) != nullptr;
-    if (!canvasOk) frontSprite = backSprite = nullptr;
+    void* a = allocCanvas();
+    void* b = allocCanvas();
+    if (a && b) {
+      canvasA.setBuffer(a, SCREEN_WIDTH, SCREEN_HEIGHT, 16);
+      canvasB.setBuffer(b, SCREEN_WIDTH, SCREEN_HEIGHT, 16);
+      canvasOk = true;
+    } else {
+      if (a) heap_caps_free(a);
+      if (b) heap_caps_free(b);
+      frontSprite = backSprite = nullptr;
+    }
   }
   if (!partialBuf) {
     partialBuf = static_cast<uint16_t*>(heap_caps_malloc(
@@ -121,6 +138,16 @@ uint16_t* target_buffer() {
   if (!canvasOk) return nullptr;
   LGFX_Sprite* s = drawSprite ? drawSprite : frontSprite;
   return s ? static_cast<uint16_t*>(s->getBuffer()) : nullptr;
+}
+
+uint16_t* swap_target_buffer(uint16_t* newBuf) {
+  if (!canvasOk || !newBuf) return nullptr;
+  LGFX_Sprite* s = drawSprite ? drawSprite : frontSprite;
+  if (!s) return nullptr;
+  uint16_t* old = static_cast<uint16_t*>(s->getBuffer());
+  if (!old || old == newBuf) return nullptr;
+  s->setBuffer(newBuf, SCREEN_WIDTH, SCREEN_HEIGHT, 16);
+  return old;
 }
 
 lgfx::LGFX_Device& target() {

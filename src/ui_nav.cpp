@@ -106,7 +106,12 @@ NavView nav_view(uint32_t now) {
     v.speed = g.speed_kmh > SPEED_GAUGE_MAX ? SPEED_GAUGE_MAX : g.speed_kmh;
     v.progress = g.progress;
     v.remain_m = g.remain_m;
-    v.stale = (uint32_t)(now - g.atMs) > NAV_STALE_MS;
+    // Пакет разбирается в этом же такте UI, но уже после захвата now: atMs
+    // может оказаться на несколько мс впереди, и беззнаковая разница дала бы
+    // огромное число и мгновенное «устарело». Знаковая разница трактует такое
+    // опережение как свежие данные.
+    const int32_t age = (int32_t)(now - g.atMs);
+    v.stale = age > (int32_t)NAV_STALE_MS;
   }
   return v;
 }
@@ -332,9 +337,22 @@ void draw_nav_screen(const NavView* prev, const NavView& v)
   const bool bg = v.hasBg || v.hasMap;
   if (v.hasMap) {
     // Векторная карта рисует кадр целиком (фон, улицы, маршрут, стрелку).
+    // Готовый кадр забирается подменой буфера спрайта — без копирования 252 КБ
+    // из PSRAM; прежний буфер спрайта уходит карте под следующий кадр.
     uint16_t* buf = ui::target_buffer();
     if (buf) {
-      nav_map_draw(buf);
+      if (!prev || !prev->hasMap) {
+        // Спрайт ещё не содержит карты: просим кадр и ждём его, иначе под HUD
+        // остался бы чужой экран.
+        nav_map_request_refresh();
+        nav_map_wait_frame(120);
+      }
+      uint16_t* fresh = nav_map_take_frame(buf);
+      if (fresh) {
+        ui::swap_target_buffer(fresh);
+      } else if (!prev || !prev->hasMap) {
+        d.fillScreen(TFT_BLACK);
+      }
     } else {
       d.fillScreen(TFT_BLACK);
     }

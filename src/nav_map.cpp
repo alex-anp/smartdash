@@ -2,11 +2,12 @@
  * Векторная навигационная карта экрана Nav.
  *
  * Поток:
- *   UI-задача: nav_map_apply_command() (команда SCN из CMD), nav_map_poll()
- *              (бинарные чанки сцены из характеристики IMG) и
+ *   UI-задача: nav_map_apply_command() (команды SCN/BG/BD/BX из CMD),
+ *              nav_map_poll() (бинарные чанки из характеристики IMG) и
  *              nav_map_apply_pose() (команда PS из CMD);
- *   отрисовка: nav_map_draw() каждый кадр экрана Nav — тёмный фон, линия
- *              маршрута капсулами с ореолом, стрелка-курсор в центре.
+ *   задача рендера на core 0: собирает кадр в backBuf и публикует его в
+ *              frontBuf; nav_map_take_frame() из UI лишь меняет буфер спрайта
+ *              на готовый кадр, без копирования.
  *
  * Координаты сцены — широта/долгота в 1e-7 градуса; проекция в локальные метры
  * от текущей позы делается при отрисовке.
@@ -36,9 +37,9 @@ constexpr int BG_MAX_WAYS = 1500;
 constexpr int BG_MAX_POINTS = 6000;
 constexpr int BD_MAX_BUILDINGS = 2500;
 constexpr int BD_MAX_POINTS = 12000;
-// Пауза между чанками, после которой сообщение считается потерянным. При
-// MTU 23 (после переподключения, до обмена MTU) сцена/улицы идут сотнями
-// мелких чанков; 900 мс не хватало, кадр обрывался по stall.
+// Пауза между чанками, после которой сообщение считается потерянным: при
+// MTU 23 (после переподключения, до обмена MTU) сцена идёт сотнями мелких
+// чанков.
 constexpr uint32_t SCENE_STALL_MS = 1800;
 
 // Приём сцены (пишет только UI-задача).
@@ -54,20 +55,32 @@ bool rxActive = false;
 // 2 — контуры зданий, 3 — улицы и здания одним сообщением (BX).
 uint8_t rxKind = 0;
 
-// Готовая сцена: широта/долгота в 1e-7 градуса.
-double* sceneLat = nullptr;
-double* sceneLon = nullptr;
-int sceneCount = 0;
-bool sceneReady = false;
+// Готовая сцена: широта/долгота в 1e-7 градуса. Два слота: UI-задача пишет в
+// неактивный, задача рендера читает снимок активного без долгого мьютекса.
+struct SceneData {
+  double* lat = nullptr;
+  double* lon = nullptr;
+  int count = 0;
+  bool ready = false;
+  uint32_t gen = 0;  // номер сцены: по нему рендер сбрасывает разрез маршрута
+};
+SceneData scenes[2];
+int activeScene = 0;
+
 // Индекс начала непройденной части маршрута: обрезка по текущей позе
 // (двигается только вперёд, чтобы шум GPS не возвращал пройденный участок).
+// Живёт в задаче рендера.
 int sceneCutIndex = 0;
+uint32_t cutSceneGen = 0;
+uint32_t nextSceneGen = 0;
 
-// Поза принимается от UI-задачи и читается задачей рендера: 32-битные
-// поля обновляются атомарно, двойная широта/долгота хранится в E7 (int32).
-volatile int32_t poseLatE7 = 0, poseLonE7 = 0;
-volatile int32_t poseHeading10 = 0, poseSpeed10 = 0;
-volatile bool havePose = false;
+// Поза: широта/долгота в 1e-7, курс (градусы × 10), скорость (км/ч × 10).
+// Снимок четырёх полей делается под poseMutex, чтобы кадр не смешал новую
+// широту со старым курсом.
+int32_t poseLatE7 = 0, poseLonE7 = 0;
+int32_t poseHeading10 = 0, poseSpeed10 = 0;
+bool havePose = false;
+SemaphoreHandle_t poseMutex = nullptr;
 
 // Данные карты (сцена, улицы, здания) меняются редко и пишутся в UI-задаче,
 // а читаются задачей рендера — защищены мьютексом.
@@ -81,8 +94,20 @@ SemaphoreHandle_t frameMutex = nullptr;   // защищает буферы ка�
 uint16_t* frontBuf = nullptr;             // готовый кадр (читает UI)
 uint16_t* backBuf = nullptr;              // куда рисует задача рендера
 volatile uint32_t stateVersion = 0;       // меняется при новых данных/позе
-volatile uint32_t builtVersion = 0;       // версия готового кадра
-volatile bool frameReady = false;
+volatile uint32_t builtVersion = 0;       // версия данных, из которой собран кадр
+volatile uint32_t frameSeq = 0;           // номер опубликованного кадра (для UI)
+volatile bool frameReady = false;         // frontBuf хотя бы раз собран
+volatile bool framePending = false;       // новый кадр ещё не забрала UI-задача
+// Какие слоты сейчас читает задача рендера: писатель выбирает другой слот.
+volatile bool renderBusy = false;
+volatile int renderScene = 0, renderBg = 0, renderBd = 0;
+
+// Счётчики задачи рендера за отчётный интервал (PERF): сколько кадров
+// собрано, среднее и максимальное время сборки.
+uint32_t renderReportAt = 0;
+uint32_t renderCount = 0;
+uint32_t renderUsSum = 0;
+uint32_t renderUsMax = 0;
 
 // Короткий RAII-захват dataMutex: данные карты пишет UI-задача, читает
 // задача рендера.
@@ -92,28 +117,65 @@ struct DataLock {
   ~DataLock() { if (held) xSemaphoreGive(dataMutex); }
 };
 
+// Короткий RAII-захват poseMutex: позу пишет UI-задача, читает рендер.
+struct PoseLock {
+  bool held;
+  PoseLock() : held(poseMutex && xSemaphoreTake(poseMutex, portMAX_DELAY) == pdTRUE) {}
+  ~PoseLock() { if (held) xSemaphoreGive(poseMutex); }
+};
+
 // Сглаженный масштаб живёт в задаче рендера (UI его не трогает).
 float renderPxPerM = 0.9f;
 
 // Фоновые улицы: координаты точек в метрах от origin (x на восток, y на юг).
 // Класс каждого отрезка — у точки, с которой он начинается (wayClass[i]).
-double bgOriginLat = 0, bgOriginLon = 0;
-int16_t* bgX = nullptr;
-int16_t* bgY = nullptr;
-uint8_t* bgClass = nullptr;
-uint16_t* bgWayStart = nullptr;  // bgWayCount + 1 смещений начала путей
-int bgWayCount = 0;
-int bgPointCount = 0;
-bool bgReady = false;
+// cosOriginLat — косинус широты origin: x пересчитан телефоном с ним, а
+// отрисовка идёт в системе позы со своим косинусом, поэтому при сдвиге
+// x умножается на их отношение.
+struct BgData {
+  double originLat = 0, originLon = 0;
+  double cosOriginLat = 1.0;
+  int16_t* x = nullptr;
+  int16_t* y = nullptr;
+  uint8_t* cls = nullptr;
+  uint16_t* wayStart = nullptr;  // wayCount + 1 смещений начала путей
+  int wayCount = 0;
+  int pointCount = 0;
+  bool ready = false;
+};
+BgData bgs[2];
+int activeBg = 0;
 
 // Контуры зданий: точки в метрах от своего origin, пути — замкнутые полигоны.
-double bdOriginLat = 0, bdOriginLon = 0;
-int16_t* bdX = nullptr;
-int16_t* bdY = nullptr;
-uint16_t* bdStart = nullptr;  // bdCount + 1 смещений начала контуров
-int bdCount = 0;
-int bdPointCount = 0;
-bool bdReady = false;
+struct BdData {
+  double originLat = 0, originLon = 0;
+  double cosOriginLat = 1.0;
+  int16_t* x = nullptr;
+  int16_t* y = nullptr;
+  uint16_t* start = nullptr;  // count + 1 смещений начала контуров
+  int count = 0;
+  int pointCount = 0;
+  bool ready = false;
+};
+BdData bds[2];
+int activeBd = 0;
+
+// Снимок всех данных карты для одного кадра (задача рендера).
+struct MapSnapshot {
+  SceneData scene;
+  BgData bg;
+  BdData bd;
+};
+
+int writeSceneSlotLocked() {
+  return renderBusy ? (renderScene == 0 ? 1 : 0) : (activeScene == 0 ? 1 : 0);
+}
+int writeBgSlotLocked() {
+  return renderBusy ? (renderBg == 0 ? 1 : 0) : (activeBg == 0 ? 1 : 0);
+}
+int writeBdSlotLocked() {
+  return renderBusy ? (renderBd == 0 ? 1 : 0) : (activeBd == 0 ? 1 : 0);
+}
 
 
 float targetScale(float speedKph) {
@@ -178,6 +240,12 @@ int32_t readI32(const uint8_t* p) {
                    ((uint32_t)p[3] << 24));
 }
 
+bool sceneSlotAllocated(const SceneData& s) { return s.lat && s.lon; }
+bool bgSlotAllocated(const BgData& b) {
+  return b.x && b.y && b.cls && b.wayStart;
+}
+bool bdSlotAllocated(const BdData& b) { return b.x && b.y && b.start; }
+
 void postMapEvent(bool ok, uint32_t id) {
   char msg[32];
   snprintf(msg, sizeof(msg), "MAP %s %lu", ok ? "OK" : "ERR", (unsigned long)id);
@@ -218,7 +286,11 @@ void finishRx(bool ok, const char* why) {
     }
     const int32_t originLatE7 = readI32(rxBuf + 6);
     const int32_t originLonE7 = readI32(rxBuf + 10);
-    if (!bgX || !bgY || !bgClass || !bgWayStart || !bdX || !bdY || !bdStart) {
+    const int ws = writeBgSlotLocked();
+    const int ds = writeBdSlotLocked();
+    BgData& bg = bgs[ws];
+    BdData& bd = bds[ds];
+    if (!bgSlotAllocated(bg) || !bdSlotAllocated(bd)) {
       postMapEvent(false, rxId);
       return;
     }
@@ -254,41 +326,45 @@ void finishRx(bool ok, const char* why) {
       const uint8_t cls = rxBuf[off];
       const uint16_t n = (uint16_t)(rxBuf[off + 1] | (rxBuf[off + 2] << 8));
       off += 3;
-      bgWayStart[w] = (uint16_t)t;
+      bg.wayStart[w] = (uint16_t)t;
       for (uint16_t i = 0; i < n; ++i) {
-        bgX[t] = (int16_t)(rxBuf[off] | (rxBuf[off + 1] << 8));
-        bgY[t] = (int16_t)(rxBuf[off + 2] | (rxBuf[off + 3] << 8));
-        bgClass[t] = cls;
+        bg.x[t] = (int16_t)(rxBuf[off] | (rxBuf[off + 1] << 8));
+        bg.y[t] = (int16_t)(rxBuf[off + 2] | (rxBuf[off + 3] << 8));
+        bg.cls[t] = cls;
         off += 4;
         ++t;
       }
     }
-    bgWayStart[wayCount] = (uint16_t)t;
-    bgWayCount = (int)wayCount;
-    bgOriginLat = (double)originLatE7 / 1e7;
-    bgOriginLon = (double)originLonE7 / 1e7;
-    bgPointCount = t;
-    bgReady = true;
+    bg.wayStart[wayCount] = (uint16_t)t;
+    bg.wayCount = (int)wayCount;
+    bg.originLat = (double)originLatE7 / 1e7;
+    bg.originLon = (double)originLonE7 / 1e7;
+    bg.cosOriginLat = cos(bg.originLat * 0.017453292519943295);
+    bg.pointCount = t;
+    bg.ready = true;
 
     t = 0;
     for (uint16_t i = 0; i < bldCount; ++i) {
       const uint16_t n = (uint16_t)(rxBuf[off] | (rxBuf[off + 1] << 8));
       off += 2;
-      bdStart[i] = (uint16_t)t;
+      bd.start[i] = (uint16_t)t;
       for (uint16_t k = 0; k < n; ++k) {
-        bdX[t] = (int16_t)(rxBuf[off] | (rxBuf[off + 1] << 8));
-        bdY[t] = (int16_t)(rxBuf[off + 2] | (rxBuf[off + 3] << 8));
+        bd.x[t] = (int16_t)(rxBuf[off] | (rxBuf[off + 1] << 8));
+        bd.y[t] = (int16_t)(rxBuf[off + 2] | (rxBuf[off + 3] << 8));
         off += 4;
         ++t;
       }
     }
-    bdStart[bldCount] = (uint16_t)t;
-    bdCount = (int)bldCount;
-    bdOriginLat = (double)originLatE7 / 1e7;
-    bdOriginLon = (double)originLonE7 / 1e7;
-    bdPointCount = t;
-    bdReady = true;
+    bd.start[bldCount] = (uint16_t)t;
+    bd.count = (int)bldCount;
+    bd.originLat = (double)originLatE7 / 1e7;
+    bd.originLon = (double)originLonE7 / 1e7;
+    bd.cosOriginLat = cos(bd.originLat * 0.017453292519943295);
+    bd.pointCount = t;
+    bd.ready = true;
 
+    activeBg = ws;
+    activeBd = ds;
     stateVersion = stateVersion + 1;
     storage_log("NAVMAP bx id=%lu ways=%u pts=%d blds=%u bpts=%d", (unsigned long)rxId,
                 (unsigned)wayCount, wayPts, (unsigned)bldCount, bldPts);
@@ -308,7 +384,9 @@ void finishRx(bool ok, const char* why) {
     }
     const int32_t originLatE7 = readI32(rxBuf + 4);
     const int32_t originLonE7 = readI32(rxBuf + 8);
-    if (!bdX || !bdY || !bdStart) { postMapEvent(false, rxId); return; }
+    const int ds = writeBdSlotLocked();
+    BdData& bd = bds[ds];
+    if (!bdSlotAllocated(bd)) { postMapEvent(false, rxId); return; }
     size_t scan = 12;
     int total = 0;
     bool ok = true;
@@ -331,20 +409,22 @@ void finishRx(bool ok, const char* why) {
     for (uint16_t i = 0; i < count; ++i) {
       const uint16_t n = (uint16_t)(rxBuf[off] | (rxBuf[off + 1] << 8));
       off += 2;
-      bdStart[i] = (uint16_t)t;
+      bd.start[i] = (uint16_t)t;
       for (uint16_t k = 0; k < n; ++k) {
-        bdX[t] = (int16_t)(rxBuf[off] | (rxBuf[off + 1] << 8));
-        bdY[t] = (int16_t)(rxBuf[off + 2] | (rxBuf[off + 3] << 8));
+        bd.x[t] = (int16_t)(rxBuf[off] | (rxBuf[off + 1] << 8));
+        bd.y[t] = (int16_t)(rxBuf[off + 2] | (rxBuf[off + 3] << 8));
         off += 4;
         ++t;
       }
     }
-    bdStart[count] = (uint16_t)t;
-    bdCount = (int)count;
-    bdOriginLat = (double)originLatE7 / 1e7;
-    bdOriginLon = (double)originLonE7 / 1e7;
-    bdPointCount = t;
-    bdReady = true;
+    bd.start[count] = (uint16_t)t;
+    bd.count = (int)count;
+    bd.originLat = (double)originLatE7 / 1e7;
+    bd.originLon = (double)originLonE7 / 1e7;
+    bd.cosOriginLat = cos(bd.originLat * 0.017453292519943295);
+    bd.pointCount = t;
+    bd.ready = true;
+    activeBd = ds;
     stateVersion = stateVersion + 1;
     storage_log("NAVMAP bd id=%lu count=%u pts=%d", (unsigned long)rxId, (unsigned)count, total);
     postMapEvent(true, rxId);
@@ -363,7 +443,9 @@ void finishRx(bool ok, const char* why) {
     }
     const int32_t originLatE7 = readI32(rxBuf + 4);
     const int32_t originLonE7 = readI32(rxBuf + 8);
-    if (!bgX || !bgY || !bgClass || !bgWayStart) { postMapEvent(false, rxId); return; }
+    const int ws = writeBgSlotLocked();
+    BgData& bg = bgs[ws];
+    if (!bgSlotAllocated(bg)) { postMapEvent(false, rxId); return; }
     size_t off = 12;
     int total = 0;
     bool ok = true;
@@ -388,23 +470,25 @@ void finishRx(bool ok, const char* why) {
       const uint8_t cls = rxBuf[off];
       const uint16_t n = (uint16_t)(rxBuf[off + 1] | (rxBuf[off + 2] << 8));
       off += 3;
-      bgWayStart[w] = (uint16_t)t;
+      bg.wayStart[w] = (uint16_t)t;
       for (uint16_t i = 0; i < n; ++i) {
         const int16_t dx = (int16_t)(rxBuf[off] | (rxBuf[off + 1] << 8));
         const int16_t dy = (int16_t)(rxBuf[off + 2] | (rxBuf[off + 3] << 8));
         off += 4;
-        bgX[t] = dx;
-        bgY[t] = dy;
-        bgClass[t] = cls;
+        bg.x[t] = dx;
+        bg.y[t] = dy;
+        bg.cls[t] = cls;
         ++t;
       }
     }
-    bgWayStart[wayCount] = (uint16_t)t;
-    bgWayCount = (int)wayCount;
-    bgOriginLat = (double)originLatE7 / 1e7;
-    bgOriginLon = (double)originLonE7 / 1e7;
-    bgPointCount = t;
-    bgReady = true;
+    bg.wayStart[wayCount] = (uint16_t)t;
+    bg.wayCount = (int)wayCount;
+    bg.originLat = (double)originLatE7 / 1e7;
+    bg.originLon = (double)originLonE7 / 1e7;
+    bg.cosOriginLat = cos(bg.originLat * 0.017453292519943295);
+    bg.pointCount = t;
+    bg.ready = true;
+    activeBg = ws;
     stateVersion = stateVersion + 1;
     storage_log("NAVMAP bg id=%lu ways=%u pts=%d", (unsigned long)rxId, (unsigned)wayCount, total);
     postMapEvent(true, rxId);
@@ -420,18 +504,25 @@ void finishRx(bool ok, const char* why) {
     postMapEvent(false, rxId);
     return;
   }
-  if (!sceneLat || !sceneLon) { postMapEvent(false, rxId); return; }
+  const int ss = writeSceneSlotLocked();
+  SceneData& scene = scenes[ss];
+  if (!sceneSlotAllocated(scene)) { postMapEvent(false, rxId); return; }
   for (int i = 0; i < (int)count; ++i) {
-    sceneLat[i] = (double)readI32(rxBuf + 4 + i * 8) / 1e7;
-    sceneLon[i] = (double)readI32(rxBuf + 4 + i * 8 + 4) / 1e7;
+    scene.lat[i] = (double)readI32(rxBuf + 4 + i * 8) / 1e7;
+    scene.lon[i] = (double)readI32(rxBuf + 4 + i * 8 + 4) / 1e7;
   }
-  sceneCount = (int)count;
-  if (!havePose) {
-    poseLatE7 = (int32_t)llround(sceneLat[0] * 1e7);
-    poseLonE7 = (int32_t)llround(sceneLon[0] * 1e7);
-    havePose = true;
+  scene.count = (int)count;
+  scene.ready = true;
+  scene.gen = ++nextSceneGen;
+  activeScene = ss;
+  {
+    PoseLock plock;
+    if (!havePose) {
+      poseLatE7 = (int32_t)llround(scene.lat[0] * 1e7);
+      poseLonE7 = (int32_t)llround(scene.lon[0] * 1e7);
+      havePose = true;
+    }
   }
-  sceneReady = true;
   stateVersion = stateVersion + 1;
   storage_log("NAVMAP scene id=%lu n=%u", (unsigned long)rxId, (unsigned)count);
   postMapEvent(true, rxId);
@@ -442,30 +533,47 @@ void ensureBuffers() {
     rxBuf = static_cast<uint8_t*>(
         heap_caps_malloc(BD_MAX_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
   }
-  if (!sceneLat) {
-    sceneLat = static_cast<double*>(
-        heap_caps_malloc(SCENE_MAX_POINTS * sizeof(double), MALLOC_CAP_SPIRAM));
-    sceneLon = static_cast<double*>(
-        heap_caps_malloc(SCENE_MAX_POINTS * sizeof(double), MALLOC_CAP_SPIRAM));
-  }
-  if (!bgX) {
-    bgX = static_cast<int16_t*>(
-        heap_caps_malloc(BG_MAX_POINTS * sizeof(int16_t), MALLOC_CAP_SPIRAM));
-    bgY = static_cast<int16_t*>(
-        heap_caps_malloc(BG_MAX_POINTS * sizeof(int16_t), MALLOC_CAP_SPIRAM));
-    bgClass = static_cast<uint8_t*>(heap_caps_malloc(BG_MAX_POINTS, MALLOC_CAP_SPIRAM));
-    bgWayStart = static_cast<uint16_t*>(
-        heap_caps_malloc((BG_MAX_WAYS + 1) * sizeof(uint16_t), MALLOC_CAP_SPIRAM));
-  }
-  if (!bdX) {
-    bdX = static_cast<int16_t*>(
-        heap_caps_malloc(BD_MAX_POINTS * sizeof(int16_t), MALLOC_CAP_SPIRAM));
-    bdY = static_cast<int16_t*>(
-        heap_caps_malloc(BD_MAX_POINTS * sizeof(int16_t), MALLOC_CAP_SPIRAM));
-    bdStart = static_cast<uint16_t*>(
-        heap_caps_malloc((BD_MAX_BUILDINGS + 1) * sizeof(uint16_t), MALLOC_CAP_SPIRAM));
+  for (int s = 0; s < 2; ++s) {
+    if (!scenes[s].lat) {
+      scenes[s].lat = static_cast<double*>(
+          heap_caps_malloc(SCENE_MAX_POINTS * sizeof(double), MALLOC_CAP_SPIRAM));
+    }
+    if (!scenes[s].lon) {
+      scenes[s].lon = static_cast<double*>(
+          heap_caps_malloc(SCENE_MAX_POINTS * sizeof(double), MALLOC_CAP_SPIRAM));
+    }
+    if (!bgs[s].x) {
+      bgs[s].x = static_cast<int16_t*>(
+          heap_caps_malloc(BG_MAX_POINTS * sizeof(int16_t), MALLOC_CAP_SPIRAM));
+    }
+    if (!bgs[s].y) {
+      bgs[s].y = static_cast<int16_t*>(
+          heap_caps_malloc(BG_MAX_POINTS * sizeof(int16_t), MALLOC_CAP_SPIRAM));
+    }
+    if (!bgs[s].cls) {
+      bgs[s].cls = static_cast<uint8_t*>(heap_caps_malloc(BG_MAX_POINTS, MALLOC_CAP_SPIRAM));
+    }
+    if (!bgs[s].wayStart) {
+      bgs[s].wayStart = static_cast<uint16_t*>(
+          heap_caps_malloc((BG_MAX_WAYS + 1) * sizeof(uint16_t), MALLOC_CAP_SPIRAM));
+    }
+    if (!bds[s].x) {
+      bds[s].x = static_cast<int16_t*>(
+          heap_caps_malloc(BD_MAX_POINTS * sizeof(int16_t), MALLOC_CAP_SPIRAM));
+    }
+    if (!bds[s].y) {
+      bds[s].y = static_cast<int16_t*>(
+          heap_caps_malloc(BD_MAX_POINTS * sizeof(int16_t), MALLOC_CAP_SPIRAM));
+    }
+    if (!bds[s].start) {
+      bds[s].start = static_cast<uint16_t*>(
+          heap_caps_malloc((BD_MAX_BUILDINGS + 1) * sizeof(uint16_t), MALLOC_CAP_SPIRAM));
+    }
   }
 }
+
+// Активная сцена для чтения (в UI-задаче под dataMutex, в рендере — из снимка).
+SceneData activeSceneData() { return scenes[activeScene]; }
 
 // Локальные метры от позы, снятой в начале кадра (рендер-задача).
 struct LocalPose {
@@ -473,11 +581,82 @@ struct LocalPose {
   float headingRad;
 };
 LocalPose framePose = {0, 0, 0};
+float frameSpeed = 0.0f;
 
-void takePose() {
-  framePose.lat = (double)poseLatE7 / 1e7;
-  framePose.lon = (double)poseLonE7 / 1e7;
-  framePose.headingRad = (float)poseHeading10 / 10.0f * 0.017453292519943295f;
+// Сглаживание позы: задача рендера плавно доводит показанную позу до
+// последнего PS за POSE_TAU_S. При редких пакетах позы карта едет
+// непрерывно, а не прыгает раз в секунду.
+constexpr float POSE_TAU_S = 0.15f;
+double shownLat = 0, shownLon = 0;
+float shownHeadingDeg = 0, shownSpeedKph = 0;
+bool shownValid = false;
+uint32_t lastFrameUs = 0;
+uint32_t lastPoseMs = 0;
+volatile bool poseSnapRequest = false;
+
+float wrapAngleDeg(float d) {
+  while (d > 180.0f) d -= 360.0f;
+  while (d < -180.0f) d += 360.0f;
+  return d;
+}
+
+bool readTargetPose(double& lat, double& lon, float& headingDeg, float& speedKph) {
+  int32_t ilat = 0, ilon = 0, ih = 0, isp = 0;
+  bool ok = false;
+  if (poseMutex && xSemaphoreTake(poseMutex, portMAX_DELAY) == pdTRUE) {
+    ok = havePose;
+    ilat = poseLatE7;
+    ilon = poseLonE7;
+    ih = poseHeading10;
+    isp = poseSpeed10;
+    xSemaphoreGive(poseMutex);
+  }
+  if (!ok) return false;
+  lat = (double)ilat / 1e7;
+  lon = (double)ilon / 1e7;
+  headingDeg = (float)ih / 10.0f;
+  speedKph = (float)isp / 10.0f;
+  return true;
+}
+
+bool poseAnimating() {
+  double tLat, tLon;
+  float tH, tSp;
+  if (!readTargetPose(tLat, tLon, tH, tSp)) return false;
+  if (poseSnapRequest || !shownValid) return true;
+  const double mLon = 111320.0 * cos(shownLat * 0.017453292519943295);
+  const double dLat = (tLat - shownLat) * 110540.0;
+  const double dLon = (tLon - shownLon) * mLon;
+  return fabs(dLat) > 0.15 || fabs(dLon) > 0.15 ||
+         fabsf(wrapAngleDeg(tH - shownHeadingDeg)) > 0.5f ||
+         fabsf(tSp - shownSpeedKph) > 0.2f;
+}
+
+void updateFramePose(float dt) {
+  double tLat, tLon;
+  float tH, tSp;
+  if (!readTargetPose(tLat, tLon, tH, tSp)) return;
+  if (poseSnapRequest) {
+    poseSnapRequest = false;
+    shownValid = false;
+  }
+  if (!shownValid) {
+    shownLat = tLat;
+    shownLon = tLon;
+    shownHeadingDeg = tH;
+    shownSpeedKph = tSp;
+    shownValid = true;
+  } else if (dt > 0.0f) {
+    const float k = 1.0f - expf(-dt / POSE_TAU_S);
+    shownLat += (tLat - shownLat) * k;
+    shownLon += (tLon - shownLon) * k;
+    shownHeadingDeg += wrapAngleDeg(tH - shownHeadingDeg) * k;
+    shownSpeedKph += (tSp - shownSpeedKph) * k;
+  }
+  framePose.lat = shownLat;
+  framePose.lon = shownLon;
+  framePose.headingRad = shownHeadingDeg * 0.017453292519943295f;
+  frameSpeed = shownSpeedKph;
 }
 
 float metersX(double lon, double lat) {
@@ -723,24 +902,27 @@ void drawBuildingPolygon(uint16_t* buf, const float* xs, const float* ys, int n,
   }
 }
 
-void drawBackgroundBuildings(uint16_t* buf, float headingRad) {
-  if (!bdReady || bdCount <= 0 || !bdX || !bdY || !bdStart) return;
-  const float originX = (float)((bdOriginLon - framePose.lon) * 111320.0 *
+void drawBackgroundBuildings(uint16_t* buf, const BdData& bd, float headingRad) {
+  if (!bd.ready || bd.count <= 0 || !bd.x || !bd.y || !bd.start) return;
+  const float originX = (float)((bd.originLon - framePose.lon) * 111320.0 *
                                 cos(framePose.lat * 0.017453292519943295));
-  const float originY = (float)(-(bdOriginLat - framePose.lat) * 110540.0);
+  const float originY = (float)(-(bd.originLat - framePose.lat) * 110540.0);
+  // Точки зданий закодированы с косинусом широты origin, а кадр строится в
+  // системе позы: разница косинусов даёт масштаб по x.
+  const float xScale = (float)(cos(framePose.lat * 0.017453292519943295) / bd.cosOriginLat);
   const float c = cosf(headingRad), s = sinf(headingRad);
   const uint16_t fillRgb = rgb565(0x0E1F36);
   const uint16_t edgeRgb = rgb565(0x1E3E62);
   static float xs[64], ys[64];
-  for (int b = 0; b < bdCount; ++b) {
-    const int first = bdStart[b];
-    const int last = bdStart[b + 1];
+  for (int b = 0; b < bd.count; ++b) {
+    const int first = bd.start[b];
+    const int last = bd.start[b + 1];
     const int n = last - first;
     if (n < 3 || n > 64) continue;
     bool anyVisible = false;
     for (int i = 0; i < n; ++i) {
-      const float mx = originX + (float)bdX[first + i];
-      const float my = originY + (float)bdY[first + i];
+      const float mx = originX + (float)bd.x[first + i] * xScale;
+      const float my = originY + (float)bd.y[first + i];
       const float sx = CURSOR_X + (mx * c + my * s) * renderPxPerM;
       const float sy = CURSOR_Y + (-mx * s + my * c) * renderPxPerM;
       xs[i] = sx;
@@ -773,26 +955,27 @@ uint16_t bgStreetColor(uint8_t cls) {
 
 // Фоновые улицы: координаты точек уже в метрах от origin (обновляются при
 // смене origin), поэтому при движении пересчитывается только сдвиг/поворот.
-void drawBackgroundStreets(uint16_t* buf, float headingRad) {
-  if (!bgReady || bgWayCount <= 0 || !bgX || !bgY || !bgClass || !bgWayStart) return;
+void drawBackgroundStreets(uint16_t* buf, const BgData& bg, float headingRad) {
+  if (!bg.ready || bg.wayCount <= 0 || !bg.x || !bg.y || !bg.cls || !bg.wayStart) return;
   // Сдвиг origin относительно текущей позы (метры): точка пути =
   // origin + (dx, dy) − pose.
-  const float originX = (float)((bgOriginLon - framePose.lon) * 111320.0 *
+  const float originX = (float)((bg.originLon - framePose.lon) * 111320.0 *
                                 cos(framePose.lat * 0.017453292519943295));
-  const float originY = (float)(-(bgOriginLat - framePose.lat) * 110540.0);
+  const float originY = (float)(-(bg.originLat - framePose.lat) * 110540.0);
+  const float xScale = (float)(cos(framePose.lat * 0.017453292519943295) / bg.cosOriginLat);
   const float c = cosf(headingRad), s = sinf(headingRad);
-  for (int w = 0; w < bgWayCount; ++w) {
-    const int first = bgWayStart[w];
-    const int last = bgWayStart[w + 1];
+  for (int w = 0; w < bg.wayCount; ++w) {
+    const int first = bg.wayStart[w];
+    const int last = bg.wayStart[w + 1];
     if (last - first < 2) continue;
-    const uint8_t cls = bgClass[first];
+    const uint8_t cls = bg.cls[first];
     const uint16_t col = bgStreetColor(cls);
     const float rc = cls == 0 ? 2.6f : cls == 1 ? 1.8f : 1.1f;
     float prevX = 0, prevY = 0;
     bool havePrev = false;
     for (int i = first; i < last; ++i) {
-      const float mx = originX + (float)bgX[i];
-      const float my = originY + (float)bgY[i];
+      const float mx = originX + (float)bg.x[i] * xScale;
+      const float my = originY + (float)bg.y[i];
       const float sx = CURSOR_X + (mx * c + my * s) * renderPxPerM;
       const float sy = CURSOR_Y + (-mx * s + my * c) * renderPxPerM;
       if (havePrev) {
@@ -841,10 +1024,12 @@ void nav_map_init() {
   ensureDrawBuffers();
   if (!dataMutex) dataMutex = xSemaphoreCreateMutex();
   if (!frameMutex) frameMutex = xSemaphoreCreateMutex();
-  if (dataMutex && frameMutex && !renderTaskHandle) {
+  if (!poseMutex) poseMutex = xSemaphoreCreateMutex();
+  if (dataMutex && frameMutex && poseMutex && !renderTaskHandle) {
     if (xTaskCreatePinnedToCore(renderTask, "navmap", 8192, nullptr, 1, &renderTaskHandle, 0) != pdPASS) {
       renderTaskHandle = nullptr;
       storage_log("NAVMAP render task failed");
+      return;
     }
   }
   storage_log("NAVMAP ready max=%u", (unsigned)SCENE_MAX_BYTES);
@@ -910,11 +1095,19 @@ bool nav_map_apply_pose(const char* cmd) {
   while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
   if (*p != '\0') return false;
 
-  poseLatE7 = lat;
-  poseLonE7 = lon;
-  poseHeading10 = heading;
-  poseSpeed10 = speed;
-  havePose = true;
+  {
+    PoseLock plock;
+    poseLatE7 = lat;
+    poseLonE7 = lon;
+    poseHeading10 = heading;
+    poseSpeed10 = speed;
+    havePose = true;
+  }
+  // Пакет раз в несколько секунд (первый после старта, после переподключения
+  // или большой разрыв) — не едем к нему плавно, а сразу встаём в точку.
+  const uint32_t nowMs = millis();
+  if (lastPoseMs == 0 || (uint32_t)(nowMs - lastPoseMs) > 1500) poseSnapRequest = true;
+  lastPoseMs = nowMs;
   stateVersion = stateVersion + 1;
   return true;
 }
@@ -955,38 +1148,57 @@ void nav_map_poll() {
 
 bool nav_map_receiving() { return rxActive; }
 
-bool nav_map_available() { return sceneReady && sceneCount >= 2; }
+bool nav_map_available() {
+  DataLock lock;
+  const SceneData s = activeSceneData();
+  return s.ready && s.count >= 2;
+}
 
-uint32_t nav_map_version() { return stateVersion; }
+// Версия готового кадра: UI перерисовывает карту только когда задача рендера
+// собрала новый кадр.
+uint32_t nav_map_version() { return frameSeq; }
 
-// Собирает текущий кадр в backBuf (выполняется в задаче рендера).
-void renderFrame() {
-  if (!backBuf || !sceneReady || sceneCount < 2 || !sceneLat || !sceneLon) return;
-  // Поза кадра: курс/скорость и сглаженный масштаб.
-  takePose();
-  const float speed = (float)poseSpeed10 / 10.0f;
-  const float target = targetScale(speed);
+// Собирает текущий кадр в backBuf по снимку данных (выполняется в задаче
+// рендера). Снимок делается под dataMutex, а сам рендер идёт уже без него,
+// чтобы приём новых данных в UI-задаче не ждал кадра.
+bool renderFrame(const MapSnapshot& snap) {
+  const SceneData& scene = snap.scene;
+  if (!backBuf || !scene.ready || scene.count < 2 || !scene.lat || !scene.lon) return false;
+  // Новая сцена — свой разрез маршрута с начала и масштаб с нулевой скорости.
+  if (scene.gen != cutSceneGen) {
+    cutSceneGen = scene.gen;
+    sceneCutIndex = 0;
+    renderPxPerM = targetScale(0);
+  }
+  // Поза кадра: сглаженные позиция/курс/скорость и масштаб.
+  const uint32_t nowUs = micros();
+  float dt = lastFrameUs ? (float)(nowUs - lastFrameUs) / 1e6f : 0.03f;
+  lastFrameUs = nowUs;
+  if (dt > 0.05f) dt = 0.05f;
+  updateFramePose(dt);
+  const float target = targetScale(frameSpeed);
   renderPxPerM += (target - renderPxPerM) * 0.3f;
   const float headingRad = framePose.headingRad;
 
   fillBackground(backBuf);
-  drawBackgroundBuildings(backBuf, headingRad);
-  drawBackgroundStreets(backBuf, headingRad);
+  drawBackgroundBuildings(backBuf, snap.bd, headingRad);
+  drawBackgroundStreets(backBuf, snap.bg, headingRad);
   const uint16_t routeCore = rgb565(0xA6FF3D);
   const uint16_t routeGlow = rgb565(0x96FF3C);
 
-  int routeStart = sceneCutIndex;
+  const int sceneCount = scene.count;
+  const int routeStart = (sceneCutIndex >= 0 && sceneCutIndex < sceneCount) ? sceneCutIndex : 0;
   float startX = 0, startY = 0;
   bool haveStart = false;
-  if (sceneCount >= 2 && sceneCutIndex < sceneCount - 1) {
+  if (sceneCount >= 2 && routeStart < sceneCount - 1) {
     float bestD2 = 1e18f;
     int bestSeg = -1;
     float bestPx = 0, bestPy = 0;
-    float ax = metersX(sceneLon[sceneCutIndex], sceneLat[sceneCutIndex]);
-    float ay = metersY(sceneLat[sceneCutIndex]);
-    for (int i = sceneCutIndex; i < sceneCount - 1; ++i) {
-      const float bx = metersX(sceneLon[i + 1], sceneLat[i + 1]);
-      const float by = metersY(sceneLat[i + 1]);
+    float ax = metersX(scene.lon[routeStart], scene.lat[routeStart]);
+    float ay = metersY(scene.lat[routeStart]);
+    for (int i = routeStart; i < sceneCount - 1; ++i) {
+      const float bx = metersX(scene.lon[i + 1], scene.lat[i + 1]);
+      const float by = metersY(scene.lat[i + 1]);
       const float dx = bx - ax, dy = by - ay;
       const float len2 = dx * dx + dy * dy;
       float t = len2 > 1e-6f ? (-(ax * dx + ay * dy)) / len2 : 0.0f;
@@ -1000,7 +1212,6 @@ void renderFrame() {
     }
     if (bestSeg >= 0 && bestD2 <= 40.0f * 40.0f) {
       sceneCutIndex = bestSeg;
-      routeStart = bestSeg;
       startX = bestPx;
       startY = bestPy;
       haveStart = true;
@@ -1016,15 +1227,15 @@ void renderFrame() {
       havePrev = true;
       firstIndex = routeStart + 1;
     } else if (routeStart < sceneCount) {
-      const float mx = metersX(sceneLon[routeStart], sceneLat[routeStart]);
-      const float my = metersY(sceneLat[routeStart]);
+      const float mx = metersX(scene.lon[routeStart], scene.lat[routeStart]);
+      const float my = metersY(scene.lat[routeStart]);
       toScreen(mx, my, headingRad, prevX, prevY);
       havePrev = true;
       firstIndex = routeStart + 1;
     }
     for (int i = firstIndex; i < sceneCount; ++i) {
-      const float mx = metersX(sceneLon[i], sceneLat[i]);
-      const float my = metersY(sceneLat[i]);
+      const float mx = metersX(scene.lon[i], scene.lat[i]);
+      const float my = metersY(scene.lat[i]);
       float sx, sy;
       toScreen(mx, my, headingRad, sx, sy);
       if (havePrev) {
@@ -1045,8 +1256,8 @@ void renderFrame() {
 
   // Точка назначения — маленький ромб в конце маршрута, если виден.
   {
-    const float mx = metersX(sceneLon[sceneCount - 1], sceneLat[sceneCount - 1]);
-    const float my = metersY(sceneLat[sceneCount - 1]);
+    const float mx = metersX(scene.lon[sceneCount - 1], scene.lat[sceneCount - 1]);
+    const float my = metersY(scene.lat[sceneCount - 1]);
     float dx, dy;
     toScreen(mx, my, headingRad, dx, dy);
     if (dx > 12 && dx < SCREEN_WIDTH - 12 && dy > 12 && dy < SCREEN_HEIGHT - 12) {
@@ -1063,57 +1274,130 @@ void renderFrame() {
   }
 
   drawArrow(backBuf, CURSOR_X, CURSOR_Y, rgb565(0xFFFFFF), rgb565(0x020816));
+  return true;
 }
 
 void renderTask(void*) {
   for (;;) {
-    if (stateVersion == builtVersion && frameReady) {
+    bool haveScene = false;
+    bool haveSnap = false;
+    bool idle = false;
+    uint32_t v = 0;
+    int sSlot = 0, bSlot = 0, dSlot = 0;
+    MapSnapshot snap;
+    const bool animating = poseAnimating();
+    if (dataMutex && xSemaphoreTake(dataMutex, portMAX_DELAY) == pdTRUE) {
+      v = stateVersion;
+      sSlot = activeScene;
+      bSlot = activeBg;
+      dSlot = activeBd;
+      snap.scene = scenes[sSlot];
+      snap.bg = bgs[bSlot];
+      snap.bd = bds[dSlot];
+      haveScene = snap.scene.ready && snap.scene.count >= 2;
+      haveSnap = haveScene && snap.scene.lat && snap.scene.lon && frontBuf && backBuf;
+      // renderBusy ставится до чтения данных в UI-задаче: писатель тогда
+      // выберет другой слот и не тронет снимки, которые рендер уже держит.
+      // Пока поза едет к цели, кадр пересобирается на каждом такте задачи.
+      idle = v == builtVersion && !(haveScene && animating) && (frameReady || !haveScene);
+      if (!idle && haveSnap) {
+        renderBusy = true;
+        renderScene = sSlot;
+        renderBg = bSlot;
+        renderBd = dSlot;
+      }
+      xSemaphoreGive(dataMutex);
+    }
+    if (idle) {
       vTaskDelay(pdMS_TO_TICKS(8));
       continue;
     }
-    if (dataMutex && xSemaphoreTake(dataMutex, portMAX_DELAY) == pdTRUE) {
-      const uint32_t v = stateVersion;
-      if (sceneReady && sceneCount >= 2) {
-        renderFrame();
-        if (frameMutex && xSemaphoreTake(frameMutex, portMAX_DELAY) == pdTRUE) {
-          uint16_t* t = frontBuf;
-          frontBuf = backBuf;
-          backBuf = t;
-          frameReady = true;
-          builtVersion = v;
-          xSemaphoreGive(frameMutex);
-        }
-      } else {
-        builtVersion = v;
+    bool rendered = false;
+    if (haveSnap) {
+      const uint32_t r0 = micros();
+      rendered = renderFrame(snap);
+      const uint32_t rdt = micros() - r0;
+      if (rendered) {
+        renderCount++;
+        renderUsSum += rdt;
+        if (rdt > renderUsMax) renderUsMax = rdt;
       }
-      xSemaphoreGive(dataMutex);
+      bool publish = false;
+      if (rendered && dataMutex && xSemaphoreTake(dataMutex, portMAX_DELAY) == pdTRUE) {
+        // Пока кадр рисовался, могла прийти очистка или новая сцена: старый
+        // снимок публиковать нельзя, следующий такт возьмёт актуальный.
+        const SceneData& cur = scenes[activeScene];
+        publish = cur.ready && cur.gen == snap.scene.gen;
+        xSemaphoreGive(dataMutex);
+      }
+      if (publish && frameMutex && xSemaphoreTake(frameMutex, portMAX_DELAY) == pdTRUE) {
+        uint16_t* t = frontBuf;
+        frontBuf = backBuf;
+        backBuf = t;
+        frameReady = true;
+        framePending = true;
+        builtVersion = v;
+        frameSeq = frameSeq + 1;
+        xSemaphoreGive(frameMutex);
+      }
+      renderBusy = false;
+    } else if (!haveScene) {
+      builtVersion = v;
+    }
+    // Уступаем процессор idle-задаче core 0 (сторожевой таймер) и остальным
+    // задачам, даже если поза обновляется непрерывно.
+    vTaskDelay(pdMS_TO_TICKS(rendered ? 1 : 8));
+    const uint32_t nowMs = millis();
+    if (nowMs - renderReportAt >= 5000) {
+      renderReportAt = nowMs;
+      if (renderCount) {
+        storage_log("NAVMAP rps n=%lu avg=%lu max=%lu us",
+                    (unsigned long)renderCount,
+                    (unsigned long)(renderUsSum / renderCount),
+                    (unsigned long)renderUsMax);
+      }
+      renderCount = 0;
+      renderUsSum = 0;
+      renderUsMax = 0;
     }
   }
 }
 
-// Копирует готовый кадр карты (frontBuf, в PSRAM) в текущий спрайт кадра UI.
-// PushImage по 360 строк в PSRAM занимает ~20 мс — это фриз; поэтому кадр
-// копируется построчно (memcpy строки 720 Б — ~3-4 мс суммарно), а
-// переключение frontBuf/backBuf идёт под коротким frameMutex только вокруг
-// смены указателя.
-void nav_map_draw(uint16_t* dstBuffer) {
-  if (!sceneReady || sceneCount < 2 || !frontBuf || !dstBuffer) return;
-  // Копируем под frameMutex, чтобы рендер-задача не подменила кадр посреди
-  // копирования. Без memset: буфер сразу перезаписывается.
-  if (frameMutex && xSemaphoreTake(frameMutex, portMAX_DELAY) == pdTRUE) {
-    if (frameReady) {
-      uint32_t t0 = micros();
-      // 32-битными словами: memcpy из PSRAM в PSRAM вдвое медленнее.
-      const size_t pixels = (size_t)SCREEN_WIDTH * SCREEN_HEIGHT;
-      uint32_t* d = reinterpret_cast<uint32_t*>(dstBuffer);
-      const uint32_t* src = reinterpret_cast<const uint32_t*>(frontBuf);
-      for (size_t i = 0; i < pixels / 2; ++i) d[i] = src[i];
-      if (pixels & 1) dstBuffer[pixels - 1] = frontBuf[pixels - 1];
-      const uint32_t dt = micros() - t0;
-      if (dt > 8000) storage_log("NAVMAP copy us=%lu", (unsigned long)dt);
+// Отдаёт свежий кадр карты прямо в буфер спрайта UI без копирования: буфер
+// спрайта (spare) остаётся у карты как место под следующий кадр, а готовый
+// кадр переходит спрайту. Возвращает nullptr, если нового кадра нет.
+uint16_t* nav_map_take_frame(uint16_t* spare) {
+  uint16_t* fresh = nullptr;
+  if (!spare || !frameMutex) return nullptr;
+  if (xSemaphoreTake(frameMutex, portMAX_DELAY) == pdTRUE) {
+    if (framePending && frontBuf && frontBuf != spare) {
+      fresh = frontBuf;
+      frontBuf = spare;
+      framePending = false;
     }
     xSemaphoreGive(frameMutex);
   }
+  return fresh;
+}
+
+// Просит задачу рендера собрать кадр заново, если нового готового нет.
+void nav_map_request_refresh() {
+  if (!frameMutex) return;
+  if (xSemaphoreTake(frameMutex, portMAX_DELAY) == pdTRUE) {
+    if (!framePending && stateVersion == builtVersion) stateVersion = stateVersion + 1;
+    xSemaphoreGive(frameMutex);
+  }
+}
+
+// Ожидание нового кадра для синхронной отрисовки (переход по экранам и
+// подготовка кадра карусели): ждёт, пока задача рендера опубликует кадр.
+bool nav_map_wait_frame(uint32_t timeoutMs) {
+  const uint32_t start = millis();
+  while ((uint32_t)(millis() - start) < timeoutMs) {
+    if (framePending) return true;
+    vTaskDelay(pdMS_TO_TICKS(1));
+  }
+  return framePending;
 }
 
 void nav_map_abort_rx(const char* why) {
@@ -1121,24 +1405,31 @@ void nav_map_abort_rx(const char* why) {
 }
 
 bool nav_map_debug_scene(const int32_t* latE7, const int32_t* lonE7, int count,
-                         int32_t poseLatE7, int32_t poseLonE7, float headingDeg) {
+                         int32_t debugPoseLatE7, int32_t debugPoseLonE7, float headingDeg) {
   if (!latE7 || !lonE7 || count < 2 || count > SCENE_MAX_POINTS) return false;
   ensureBuffers();
   DataLock lock;
-  if (!sceneLat || !sceneLon) return false;
+  const int ss = writeSceneSlotLocked();
+  SceneData& scene = scenes[ss];
+  if (!sceneSlotAllocated(scene)) return false;
   for (int i = 0; i < count; ++i) {
-    sceneLat[i] = (double)latE7[i] / 1e7;
-    sceneLon[i] = (double)lonE7[i] / 1e7;
+    scene.lat[i] = (double)latE7[i] / 1e7;
+    scene.lon[i] = (double)lonE7[i] / 1e7;
   }
-  sceneCount = count;
-  sceneCutIndex = 0;
-  poseLatE7 = poseLatE7;
-  poseLonE7 = poseLonE7;
-  poseHeading10 = (int32_t)llround(headingDeg * 10.0f);
-  poseSpeed10 = 0;
-  renderPxPerM = targetScale(0);
-  havePose = true;
-  sceneReady = true;
+  scene.count = count;
+  scene.ready = true;
+  scene.gen = ++nextSceneGen;
+  activeScene = ss;
+  {
+    PoseLock plock;
+    poseLatE7 = debugPoseLatE7;
+    poseLonE7 = debugPoseLonE7;
+    poseHeading10 = (int32_t)llround(headingDeg * 10.0f);
+    poseSpeed10 = 0;
+    havePose = true;
+  }
+  poseSnapRequest = true;
+  lastPoseMs = millis();
   stateVersion = stateVersion + 1;
   return true;
 }
@@ -1148,7 +1439,9 @@ bool nav_map_debug_scene(const int32_t* latE7, const int32_t* lonE7, int count,
 bool nav_map_debug_bg(int32_t originLatE7, int32_t originLonE7) {
   ensureBuffers();
   DataLock lock;
-  if (!bgX || !bgY || !bgClass || !bgWayStart) return false;
+  const int ws = writeBgSlotLocked();
+  BgData& bg = bgs[ws];
+  if (!bgSlotAllocated(bg)) return false;
   const int grid = 8;
   int t = 0, ways = 0;
   const int16_t step = 80;  // 80 м между улицами
@@ -1156,25 +1449,27 @@ bool nav_map_debug_bg(int32_t originLatE7, int32_t originLonE7) {
     const int16_t off = (int16_t)((i - grid / 2) * step);
     // вертикальная улица
     if (t + 2 <= BG_MAX_POINTS && ways < BG_MAX_WAYS) {
-      bgWayStart[ways] = (uint16_t)t;
-      bgX[t] = off; bgY[t] = -4 * step; bgClass[t] = (i % 2 == 0) ? 0 : 1; ++t;
-      bgX[t] = off; bgY[t] = 4 * step; bgClass[t] = (i % 2 == 0) ? 0 : 1; ++t;
+      bg.wayStart[ways] = (uint16_t)t;
+      bg.x[t] = off; bg.y[t] = -4 * step; bg.cls[t] = (i % 2 == 0) ? 0 : 1; ++t;
+      bg.x[t] = off; bg.y[t] = 4 * step; bg.cls[t] = (i % 2 == 0) ? 0 : 1; ++t;
       ++ways;
     }
     // горизонтальная улица
     if (t + 2 <= BG_MAX_POINTS && ways < BG_MAX_WAYS) {
-      bgWayStart[ways] = (uint16_t)t;
-      bgX[t] = -4 * step; bgY[t] = off; bgClass[t] = (i % 2 == 0) ? 0 : 1; ++t;
-      bgX[t] = 4 * step; bgY[t] = off; bgClass[t] = (i % 2 == 0) ? 0 : 1; ++t;
+      bg.wayStart[ways] = (uint16_t)t;
+      bg.x[t] = -4 * step; bg.y[t] = off; bg.cls[t] = (i % 2 == 0) ? 0 : 1; ++t;
+      bg.x[t] = 4 * step; bg.y[t] = off; bg.cls[t] = (i % 2 == 0) ? 0 : 1; ++t;
       ++ways;
     }
   }
-  bgWayStart[ways] = (uint16_t)t;
-  bgWayCount = ways;
-  bgPointCount = t;
-  bgOriginLat = (double)originLatE7 / 1e7;
-  bgOriginLon = (double)originLonE7 / 1e7;
-  bgReady = true;
+  bg.wayStart[ways] = (uint16_t)t;
+  bg.wayCount = ways;
+  bg.pointCount = t;
+  bg.originLat = (double)originLatE7 / 1e7;
+  bg.originLon = (double)originLonE7 / 1e7;
+  bg.cosOriginLat = cos(bg.originLat * 0.017453292519943295);
+  bg.ready = true;
+  activeBg = ws;
   stateVersion = stateVersion + 1;
   return true;
 }
@@ -1183,26 +1478,30 @@ bool nav_map_debug_bg(int32_t originLatE7, int32_t originLonE7) {
 bool nav_map_debug_bd(int32_t originLatE7, int32_t originLonE7) {
   ensureBuffers();
   DataLock lock;
-  if (!bdX || !bdY || !bdStart) return false;
+  const int ds = writeBdSlotLocked();
+  BdData& bd = bds[ds];
+  if (!bdSlotAllocated(bd)) return false;
   int t = 0, n = 0;
   for (int gy = -3; gy <= 3 && n < BD_MAX_BUILDINGS; ++gy) {
     for (int gx = -3; gx <= 3 && n < BD_MAX_BUILDINGS; ++gx) {
       const int16_t x = (int16_t)(gx * 80 + 15);
       const int16_t y = (int16_t)(gy * 80 + 15);
       if (t + 4 > BD_MAX_POINTS) break;
-      bdStart[n++] = (uint16_t)t;
-      bdX[t] = x; bdY[t] = y; ++t;
-      bdX[t] = (int16_t)(x + 45); bdY[t] = y; ++t;
-      bdX[t] = (int16_t)(x + 45); bdY[t] = (int16_t)(y + 35); ++t;
-      bdX[t] = x; bdY[t] = (int16_t)(y + 35); ++t;
+      bd.start[n++] = (uint16_t)t;
+      bd.x[t] = x; bd.y[t] = y; ++t;
+      bd.x[t] = (int16_t)(x + 45); bd.y[t] = y; ++t;
+      bd.x[t] = (int16_t)(x + 45); bd.y[t] = (int16_t)(y + 35); ++t;
+      bd.x[t] = x; bd.y[t] = (int16_t)(y + 35); ++t;
     }
   }
-  bdStart[n] = (uint16_t)t;
-  bdCount = n;
-  bdPointCount = t;
-  bdOriginLat = (double)originLatE7 / 1e7;
-  bdOriginLon = (double)originLonE7 / 1e7;
-  bdReady = true;
+  bd.start[n] = (uint16_t)t;
+  bd.count = n;
+  bd.pointCount = t;
+  bd.originLat = (double)originLatE7 / 1e7;
+  bd.originLon = (double)originLonE7 / 1e7;
+  bd.cosOriginLat = cos(bd.originLat * 0.017453292519943295);
+  bd.ready = true;
+  activeBd = ds;
   stateVersion = stateVersion + 1;
   return true;
 }
@@ -1210,18 +1509,41 @@ bool nav_map_debug_bd(int32_t originLatE7, int32_t originLonE7) {
 void nav_map_clear(const char* why) {
   if (rxActive) finishRx(false, "clear");
   DataLock lock;
-  sceneReady = false;
-  sceneCount = 0;
+  activeScene = 0;
+  scenes[0].ready = false;
+  scenes[0].count = 0;
+  scenes[0].gen = 0;
+  scenes[1].ready = false;
+  scenes[1].count = 0;
+  scenes[1].gen = 0;
   sceneCutIndex = 0;
-  bgReady = false;
-  bgPointCount = 0;
-  bgWayCount = 0;
-  bdReady = false;
-  bdPointCount = 0;
-  bdCount = 0;
-  havePose = false;
+  cutSceneGen = 0;
+  activeBg = 0;
+  bgs[0].ready = false;
+  bgs[0].pointCount = 0;
+  bgs[0].wayCount = 0;
+  bgs[1].ready = false;
+  bgs[1].pointCount = 0;
+  bgs[1].wayCount = 0;
+  activeBd = 0;
+  bds[0].ready = false;
+  bds[0].pointCount = 0;
+  bds[0].count = 0;
+  bds[1].ready = false;
+  bds[1].pointCount = 0;
+  bds[1].count = 0;
+  {
+    PoseLock plock;
+    havePose = false;
+  }
+  shownValid = false;
+  poseSnapRequest = true;
+  lastPoseMs = 0;
+  lastFrameUs = 0;
   frameReady = false;
+  framePending = false;
   builtVersion = stateVersion;
   stateVersion = stateVersion + 1;
+  frameSeq = frameSeq + 1;
   storage_log("NAVMAP cleared (%s)", why ? why : "?");
 }

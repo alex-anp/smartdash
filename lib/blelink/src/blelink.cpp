@@ -114,8 +114,9 @@ volatile size_t evtWrite = 0;
 volatile size_t evtRead = 0;
 
 SemaphoreHandle_t imgMutex = nullptr;
-// Кольцо чанков IMG в PSRAM: 64 × 512 = 32 КБ, внутренней RAM на него не
-// хватает (её занимает BLE-стек). Выделяется при инициализации.
+// Кольцо чанков IMG в внутренней DRAM: 64 × 512 = 32 КБ. PSRAM здесь нельзя:
+// колбэк BLE-хоста пишет в кольцо асинхронно с записью во флеш из других задач,
+// а во время записи во флеш кэш PSRAM выключается. Выделяется при инициализации.
 uint8_t* imgRing = nullptr;
 uint16_t* imgRingLen = nullptr;
 volatile size_t imgWrite = 0;
@@ -318,7 +319,7 @@ void ImgCharacteristic::writeEvent(const uint8_t* val, uint16_t len, NimBLEConnI
     imgDropped++;
     return;
   }
-  if (!imgRing || xSemaphoreTake(imgMutex, 0) != pdTRUE) {
+  if (!imgRing || !imgRingLen || xSemaphoreTake(imgMutex, 0) != pdTRUE) {
     imgDropped++;
     return;
   }
@@ -918,12 +919,16 @@ void blelink_init(BleLinkHost* h) {
   evtMutex = xSemaphoreCreateMutex();
   imgMutex = xSemaphoreCreateMutex();
   infoMutex = xSemaphoreCreateMutex();
-  if (!imgRing) {
+  if (!imgRing || !imgRingLen) {
     imgRing = static_cast<uint8_t*>(
-        heap_caps_malloc(IMG_RING * BLELINK_IMG_CHUNK_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        heap_caps_malloc(IMG_RING * BLELINK_IMG_CHUNK_MAX, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
     imgRingLen = static_cast<uint16_t*>(
-        heap_caps_malloc(IMG_RING * sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        heap_caps_malloc(IMG_RING * sizeof(uint16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
     if (!imgRing || !imgRingLen) {
+      if (imgRing) heap_caps_free(imgRing);
+      if (imgRingLen) heap_caps_free(imgRingLen);
+      imgRing = nullptr;
+      imgRingLen = nullptr;
       alog("LINK no memory for img ring");
     }
   }
@@ -1106,7 +1111,7 @@ bool blelink_inject_command(const char* text) {
 }
 
 bool blelink_take_img_chunk(uint8_t* dst, size_t cap, size_t* outLen) {
-  if (!dst || cap < 4 || !imgRing) return false;
+  if (!dst || cap < 4 || !imgRing || !imgRingLen) return false;
   bool got = false;
   if (xSemaphoreTake(imgMutex, portMAX_DELAY) != pdTRUE) return false;
   if (imgRead != imgWrite) {

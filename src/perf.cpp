@@ -102,10 +102,14 @@ void report() {
   TaskHandle_t hElm = xTaskGetHandle("elm");
   TaskHandle_t hLink = xTaskGetHandle("blelink");
   TaskHandle_t hLog = xTaskGetHandle("logger");
-  storage_log("STACK elm=%u link=%u logger=%u B | wdt_core0=panic",
+  TaskHandle_t hNavBg = xTaskGetHandle("navbg");
+  TaskHandle_t hNavMap = xTaskGetHandle("navmap");
+  storage_log("STACK elm=%u link=%u logger=%u navbg=%u navmap=%u B | wdt_core0=panic",
               hElm ? (unsigned)uxTaskGetStackHighWaterMark(hElm) * sizeof(StackType_t) : 0,
               hLink ? (unsigned)uxTaskGetStackHighWaterMark(hLink) * sizeof(StackType_t) : 0,
-              hLog ? (unsigned)uxTaskGetStackHighWaterMark(hLog) * sizeof(StackType_t) : 0);
+              hLog ? (unsigned)uxTaskGetStackHighWaterMark(hLog) * sizeof(StackType_t) : 0,
+              hNavBg ? (unsigned)uxTaskGetStackHighWaterMark(hNavBg) * sizeof(StackType_t) : 0,
+              hNavMap ? (unsigned)uxTaskGetStackHighWaterMark(hNavMap) * sizeof(StackType_t) : 0);
   // Внутренняя DRAM: свободно сейчас и минимум с загрузки. Минимум показывает
   // настоящий пик (AP + HTTP + BLE), который по статике из отчёта сборки не
   // виден. PSRAM печатается отдельной строкой: полноэкранные спрайты живут там.
