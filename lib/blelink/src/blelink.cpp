@@ -38,6 +38,7 @@
 #include <stdio.h>
 
 #include <NimBLEDevice.h>
+#include <atomic>
 
 namespace {
 
@@ -113,14 +114,17 @@ char evtRing[EVT_RING][BLELINK_TEXT_MAX + 1];
 volatile size_t evtWrite = 0;
 volatile size_t evtRead = 0;
 
-SemaphoreHandle_t imgMutex = nullptr;
 // Кольцо чанков IMG в внутренней DRAM: 64 × 512 = 32 КБ. PSRAM здесь нельзя:
 // колбэк BLE-хоста пишет в кольцо асинхронно с записью во флеш из других задач,
 // а во время записи во флеш кэш PSRAM выключается. Выделяется при инициализации.
+// У кольца один писатель (колбэк BLE-хоста) и один читатель (UI-задача),
+// поэтому индексы атомарные, без мьютекса: мьютекс с нулевым ожиданием в
+// колбэке терял бы чанк при одновременном чтении из UI и обрывал бы приём
+// всей сцены.
 uint8_t* imgRing = nullptr;
 uint16_t* imgRingLen = nullptr;
-volatile size_t imgWrite = 0;
-volatile size_t imgRead = 0;
+std::atomic<size_t> imgWrite{0};
+std::atomic<size_t> imgRead{0};
 
 // Снимок состояния для чтения STATE и для blelink_get_info(): меняется из
 // двух задач, поэтому под мьютексом. Счётчики отдельно — у каждого один
@@ -319,20 +323,19 @@ void ImgCharacteristic::writeEvent(const uint8_t* val, uint16_t len, NimBLEConnI
     imgDropped++;
     return;
   }
-  if (!imgRing || !imgRingLen || xSemaphoreTake(imgMutex, 0) != pdTRUE) {
+  if (!imgRing || !imgRingLen) {
     imgDropped++;
     return;
   }
-  const size_t next = (imgWrite + 1) % IMG_RING;
-  if (next == imgRead) {
-    xSemaphoreGive(imgMutex);
+  const size_t w = imgWrite.load(std::memory_order_relaxed);
+  const size_t next = (w + 1) % IMG_RING;
+  if (next == imgRead.load(std::memory_order_acquire)) {
     imgDropped++;
     return;
   }
-  memcpy(imgRing + imgWrite * BLELINK_IMG_CHUNK_MAX, val, len);
-  imgRingLen[imgWrite] = len;
-  imgWrite = next;
-  xSemaphoreGive(imgMutex);
+  memcpy(imgRing + w * BLELINK_IMG_CHUNK_MAX, val, len);
+  imgRingLen[w] = len;
+  imgWrite.store(next, std::memory_order_release);
   imgChunks++;
 }
 
@@ -532,11 +535,8 @@ void handlePeerUp() {
   }
   // На новом линке кольцо чанков фона начинается с чистого листа: недописанный
   // кадр прошлого соединения не должен склеиться с первым чанком нового.
-  if (xSemaphoreTake(imgMutex, portMAX_DELAY) == pdTRUE) {
-    imgRead = 0;
-    imgWrite = 0;
-    xSemaphoreGive(imgMutex);
-  }
+  imgWrite.store(0, std::memory_order_release);
+  imgRead.store(0, std::memory_order_release);
   const NimBLEAddress addr(desc.peer_id_addr);
   if (xSemaphoreTake(infoMutex, portMAX_DELAY) == pdTRUE) {
     copyText(peerAddr, sizeof(peerAddr), addr.toString().c_str());
@@ -785,11 +785,8 @@ void applyEnable() {
       evtWrite = 0;
       xSemaphoreGive(evtMutex);
     }
-    if (xSemaphoreTake(imgMutex, portMAX_DELAY) == pdTRUE) {
-      imgRead = 0;
-      imgWrite = 0;
-      xSemaphoreGive(imgMutex);
-    }
+    imgWrite.store(0, std::memory_order_release);
+    imgRead.store(0, std::memory_order_release);
     host->radioAcquire();
     status = LinkStatus::WaitRadio;
     alog("LINK mode on: request radio");
@@ -917,7 +914,6 @@ void blelink_init(BleLinkHost* h) {
   host = h;
   cmdMutex = xSemaphoreCreateMutex();
   evtMutex = xSemaphoreCreateMutex();
-  imgMutex = xSemaphoreCreateMutex();
   infoMutex = xSemaphoreCreateMutex();
   if (!imgRing || !imgRingLen) {
     imgRing = static_cast<uint8_t*>(
@@ -1112,17 +1108,15 @@ bool blelink_inject_command(const char* text) {
 
 bool blelink_take_img_chunk(uint8_t* dst, size_t cap, size_t* outLen) {
   if (!dst || cap < 4 || !imgRing || !imgRingLen) return false;
+  const size_t r = imgRead.load(std::memory_order_relaxed);
+  if (r == imgWrite.load(std::memory_order_acquire)) return false;
+  const size_t len = imgRingLen[r];
   bool got = false;
-  if (xSemaphoreTake(imgMutex, portMAX_DELAY) != pdTRUE) return false;
-  if (imgRead != imgWrite) {
-    const size_t len = imgRingLen[imgRead];
-    if (len <= cap) {
-      memcpy(dst, imgRing + imgRead * BLELINK_IMG_CHUNK_MAX, len);
-      if (outLen) *outLen = len;
-      got = true;
-    }
-    imgRead = (imgRead + 1) % IMG_RING;
+  if (len <= cap) {
+    memcpy(dst, imgRing + r * BLELINK_IMG_CHUNK_MAX, len);
+    if (outLen) *outLen = len;
+    got = true;
   }
-  xSemaphoreGive(imgMutex);
+  imgRead.store((r + 1) % IMG_RING, std::memory_order_release);
   return got;
 }

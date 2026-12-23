@@ -55,11 +55,15 @@ bool rxActive = false;
 // 2 — контуры зданий, 3 — улицы и здания одним сообщением (BX).
 uint8_t rxKind = 0;
 
-// Готовая сцена: широта/долгота в 1e-7 градуса. Два слота: UI-задача пишет в
-// неактивный, задача рендера читает снимок активного без долгого мьютекса.
+// Готовая сцена: точки в метрах от origin сцены (x на восток, y на юг).
+// Два слота: UI-задача пишет в неактивный, задача рендера читает снимок
+// активного без долгого мьютекса.
 struct SceneData {
-  double* lat = nullptr;
-  double* lon = nullptr;
+  float* x = nullptr;
+  float* y = nullptr;
+  double originLat = 0, originLon = 0;
+  double cosOriginLat = 1.0;
+  int32_t originLatE7 = 0, originLonE7 = 0;
   int count = 0;
   bool ready = false;
   uint32_t gen = 0;  // номер сцены: по нему рендер сбрасывает разрез маршрута
@@ -93,6 +97,8 @@ TaskHandle_t renderTaskHandle = nullptr;
 SemaphoreHandle_t frameMutex = nullptr;   // защищает буферы кадров
 uint16_t* frontBuf = nullptr;             // готовый кадр (читает UI)
 uint16_t* backBuf = nullptr;              // куда рисует задача рендера
+float* routeSx = nullptr;                 // экранные координаты точек маршрута на кадр
+float* routeSy = nullptr;
 volatile uint32_t stateVersion = 0;       // меняется при новых данных/позе
 volatile uint32_t builtVersion = 0;       // версия данных, из которой собран кадр
 volatile uint32_t frameSeq = 0;           // номер опубликованного кадра (для UI)
@@ -108,6 +114,11 @@ uint32_t renderReportAt = 0;
 uint32_t renderCount = 0;
 uint32_t renderUsSum = 0;
 uint32_t renderUsMax = 0;
+// Разбивка времени кадра по этапам (для оценки, что именно тормозит).
+uint32_t renderSecFill = 0, renderSecBd = 0, renderSecBg = 0, renderSecRoute = 0,
+         renderSecArrow = 0;
+uint32_t renderSecFillSum = 0, renderSecBdSum = 0, renderSecBgSum = 0,
+         renderSecRouteSum = 0, renderSecArrowSum = 0;
 
 // Короткий RAII-захват dataMutex: данные карты пишет UI-задача, читает
 // задача рендера.
@@ -125,7 +136,7 @@ struct PoseLock {
 };
 
 // Сглаженный масштаб живёт в задаче рендера (UI его не трогает).
-float renderPxPerM = 0.9f;
+float renderPxPerM = 4.5f;
 
 // Фоновые улицы: координаты точек в метрах от origin (x на восток, y на юг).
 // Класс каждого отрезка — у точки, с которой он начинается (wayClass[i]).
@@ -179,8 +190,10 @@ int writeBdSlotLocked() {
 
 
 float targetScale(float speedKph) {
+  // Крупнее на всех скоростях: на месте виден почти один перекрёсток
+  // (радиус ~40 м), на 90 км/ч — ~180 м вместо прежних ~360 м.
   static constexpr float kSpeed[] = {0, 15, 30, 50, 70, 90};
-  static constexpr float kScale[] = {0.95f, 0.88f, 0.8f, 0.68f, 0.58f, 0.5f};
+  static constexpr float kScale[] = {4.5f, 3.0f, 2.2f, 1.6f, 1.25f, 1.0f};
   if (speedKph <= kSpeed[0]) return kScale[0];
   const int n = (int)(sizeof(kSpeed) / sizeof(kSpeed[0]));
   if (speedKph >= kSpeed[n - 1]) return kScale[n - 1];
@@ -240,7 +253,7 @@ int32_t readI32(const uint8_t* p) {
                    ((uint32_t)p[3] << 24));
 }
 
-bool sceneSlotAllocated(const SceneData& s) { return s.lat && s.lon; }
+bool sceneSlotAllocated(const SceneData& s) { return s.x && s.y; }
 bool bgSlotAllocated(const BgData& b) {
   return b.x && b.y && b.cls && b.wayStart;
 }
@@ -507,10 +520,23 @@ void finishRx(bool ok, const char* why) {
   const int ss = writeSceneSlotLocked();
   SceneData& scene = scenes[ss];
   if (!sceneSlotAllocated(scene)) { postMapEvent(false, rxId); return; }
+  const int32_t originLatE7 = readI32(rxBuf + 4);
+  const int32_t originLonE7 = readI32(rxBuf + 4 + 4);
+  const double originLat = (double)originLatE7 / 1e7;
+  const double originLon = (double)originLonE7 / 1e7;
+  const double cosOrigin = cos(originLat * 0.017453292519943295);
+  const double mLon = 111320.0 * cosOrigin;
   for (int i = 0; i < (int)count; ++i) {
-    scene.lat[i] = (double)readI32(rxBuf + 4 + i * 8) / 1e7;
-    scene.lon[i] = (double)readI32(rxBuf + 4 + i * 8 + 4) / 1e7;
+    const int32_t latE7 = readI32(rxBuf + 4 + i * 8);
+    const int32_t lonE7 = readI32(rxBuf + 4 + i * 8 + 4);
+    scene.x[i] = (float)((double)(lonE7 - originLonE7) / 1e7 * mLon);
+    scene.y[i] = (float)(-(double)(latE7 - originLatE7) / 1e7 * 110540.0);
   }
+  scene.originLat = originLat;
+  scene.originLon = originLon;
+  scene.cosOriginLat = cosOrigin;
+  scene.originLatE7 = originLatE7;
+  scene.originLonE7 = originLonE7;
   scene.count = (int)count;
   scene.ready = true;
   scene.gen = ++nextSceneGen;
@@ -518,8 +544,8 @@ void finishRx(bool ok, const char* why) {
   {
     PoseLock plock;
     if (!havePose) {
-      poseLatE7 = (int32_t)llround(scene.lat[0] * 1e7);
-      poseLonE7 = (int32_t)llround(scene.lon[0] * 1e7);
+      poseLatE7 = originLatE7;
+      poseLonE7 = originLonE7;
       havePose = true;
     }
   }
@@ -534,13 +560,13 @@ void ensureBuffers() {
         heap_caps_malloc(BD_MAX_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
   }
   for (int s = 0; s < 2; ++s) {
-    if (!scenes[s].lat) {
-      scenes[s].lat = static_cast<double*>(
-          heap_caps_malloc(SCENE_MAX_POINTS * sizeof(double), MALLOC_CAP_SPIRAM));
+    if (!scenes[s].x) {
+      scenes[s].x = static_cast<float*>(
+          heap_caps_malloc(SCENE_MAX_POINTS * sizeof(float), MALLOC_CAP_SPIRAM));
     }
-    if (!scenes[s].lon) {
-      scenes[s].lon = static_cast<double*>(
-          heap_caps_malloc(SCENE_MAX_POINTS * sizeof(double), MALLOC_CAP_SPIRAM));
+    if (!scenes[s].y) {
+      scenes[s].y = static_cast<float*>(
+          heap_caps_malloc(SCENE_MAX_POINTS * sizeof(float), MALLOC_CAP_SPIRAM));
     }
     if (!bgs[s].x) {
       bgs[s].x = static_cast<int16_t*>(
@@ -593,6 +619,7 @@ bool shownValid = false;
 uint32_t lastFrameUs = 0;
 uint32_t lastPoseMs = 0;
 volatile bool poseSnapRequest = false;
+volatile bool scaleSnapRequest = false;
 
 float wrapAngleDeg(float d) {
   while (d > 180.0f) d -= 360.0f;
@@ -659,15 +686,11 @@ void updateFramePose(float dt) {
   frameSpeed = shownSpeedKph;
 }
 
-float metersX(double lon, double lat) {
-  return (float)((lon - framePose.lon) * 111320.0 * cos(framePose.lat * 0.017453292519943295));
-}
-float metersY(double lat) {
-  return (float)(-(lat - framePose.lat) * 110540.0);
-}
+// Косинус широты текущей позы: нужен и для перевода долготы в метры, и для
+// масштаба фона. Считается один раз на кадр, а не на каждую точку маршрута.
+double frameCosLat = 1.0;
 
-void toScreen(float x, float y, float headingRad, float& sx, float& sy) {
-  const float c = cosf(headingRad), s = sinf(headingRad);
+void toScreen(float x, float y, float c, float s, float& sx, float& sy) {
   sx = CURSOR_X + (x * c + y * s) * renderPxPerM;
   sy = CURSOR_Y + (-x * s + y * c) * renderPxPerM;
 }
@@ -822,10 +845,10 @@ void drawCapsule(uint16_t* buf, float ax, float ay, float bx, float by,
 void drawArrow(uint16_t* buf, float cx, float cy, uint16_t fillRgb, uint16_t strokeRgb) {
   for (int pass = 0; pass < 2; ++pass) {
     const uint16_t col = pass ? fillRgb : strokeRgb;
-    const float tipY = cy - (pass ? 12.0f : 14.5f);
-    const float baseY = cy + (pass ? 9.5f : 12.0f);
-    const float notchY = cy + (pass ? 2.0f : 3.0f);
-    const float halfW = pass ? 8.0f : 10.5f;
+    const float tipY = cy - (pass ? 17.0f : 20.0f);
+    const float baseY = cy + (pass ? 13.5f : 17.0f);
+    const float notchY = cy + (pass ? 2.8f : 4.0f);
+    const float halfW = pass ? 11.5f : 14.5f;
     int y0 = (int)floorf(tipY), y1 = (int)ceilf(baseY);
     y0 = y0 < 0 ? 0 : y0;
     y1 = y1 >= SCREEN_HEIGHT ? SCREEN_HEIGHT - 1 : y1;
@@ -904,12 +927,11 @@ void drawBuildingPolygon(uint16_t* buf, const float* xs, const float* ys, int n,
 
 void drawBackgroundBuildings(uint16_t* buf, const BdData& bd, float headingRad) {
   if (!bd.ready || bd.count <= 0 || !bd.x || !bd.y || !bd.start) return;
-  const float originX = (float)((bd.originLon - framePose.lon) * 111320.0 *
-                                cos(framePose.lat * 0.017453292519943295));
+  const float originX = (float)((bd.originLon - framePose.lon) * 111320.0 * frameCosLat);
   const float originY = (float)(-(bd.originLat - framePose.lat) * 110540.0);
   // Точки зданий закодированы с косинусом широты origin, а кадр строится в
   // системе позы: разница косинусов даёт масштаб по x.
-  const float xScale = (float)(cos(framePose.lat * 0.017453292519943295) / bd.cosOriginLat);
+  const float xScale = (float)(frameCosLat / bd.cosOriginLat);
   const float c = cosf(headingRad), s = sinf(headingRad);
   const uint16_t fillRgb = rgb565(0x0E1F36);
   const uint16_t edgeRgb = rgb565(0x1E3E62);
@@ -959,10 +981,9 @@ void drawBackgroundStreets(uint16_t* buf, const BgData& bg, float headingRad) {
   if (!bg.ready || bg.wayCount <= 0 || !bg.x || !bg.y || !bg.cls || !bg.wayStart) return;
   // Сдвиг origin относительно текущей позы (метры): точка пути =
   // origin + (dx, dy) − pose.
-  const float originX = (float)((bg.originLon - framePose.lon) * 111320.0 *
-                                cos(framePose.lat * 0.017453292519943295));
+  const float originX = (float)((bg.originLon - framePose.lon) * 111320.0 * frameCosLat);
   const float originY = (float)(-(bg.originLat - framePose.lat) * 110540.0);
-  const float xScale = (float)(cos(framePose.lat * 0.017453292519943295) / bg.cosOriginLat);
+  const float xScale = (float)(frameCosLat / bg.cosOriginLat);
   const float c = cosf(headingRad), s = sinf(headingRad);
   for (int w = 0; w < bg.wayCount; ++w) {
     const int first = bg.wayStart[w];
@@ -970,7 +991,13 @@ void drawBackgroundStreets(uint16_t* buf, const BgData& bg, float headingRad) {
     if (last - first < 2) continue;
     const uint8_t cls = bg.cls[first];
     const uint16_t col = bgStreetColor(cls);
-    const float rc = cls == 0 ? 2.6f : cls == 1 ? 1.8f : 1.1f;
+    // Ширина улицы следует за масштабом (в метрах), но ограничена по
+    // пикселям: на сильном приближении не раздувается, на дальнем не исчезает.
+    const float baseR = cls == 0 ? 2.6f : cls == 1 ? 1.8f : 1.1f;
+    const float maxR = cls == 0 ? 8.0f : cls == 1 ? 6.5f : 4.5f;
+    float rc = baseR * renderPxPerM;
+    if (rc > maxR) rc = maxR;
+    if (rc < 0.8f) rc = 0.8f;
     float prevX = 0, prevY = 0;
     bool havePrev = false;
     for (int i = first; i < last; ++i) {
@@ -1016,6 +1043,14 @@ void ensureDrawBuffers() {
   if (!backBuf) {
     backBuf = static_cast<uint16_t*>(
         heap_caps_malloc(pixels * sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  }
+  if (!routeSx) {
+    routeSx = static_cast<float*>(
+        heap_caps_malloc(SCENE_MAX_POINTS * sizeof(float), MALLOC_CAP_SPIRAM));
+  }
+  if (!routeSy) {
+    routeSy = static_cast<float*>(
+        heap_caps_malloc(SCENE_MAX_POINTS * sizeof(float), MALLOC_CAP_SPIRAM));
   }
 }
 
@@ -1163,12 +1198,14 @@ uint32_t nav_map_version() { return frameSeq; }
 // чтобы приём новых данных в UI-задаче не ждал кадра.
 bool renderFrame(const MapSnapshot& snap) {
   const SceneData& scene = snap.scene;
-  if (!backBuf || !scene.ready || scene.count < 2 || !scene.lat || !scene.lon) return false;
-  // Новая сцена — свой разрез маршрута с начала и масштаб с нулевой скорости.
+  if (!backBuf || !routeSx || !routeSy || !scene.ready || scene.count < 2 || !scene.x || !scene.y)
+    return false;
+  // Новая сцена — свой разрез маршрута с начала, но масштаб НЕ сбрасываем:
+  // он зависит только от скорости; иначе каждое обновление сцены (обрезка
+  // хвоста, догрузка улиц) давало бы скачок зума на постоянной скорости.
   if (scene.gen != cutSceneGen) {
     cutSceneGen = scene.gen;
     sceneCutIndex = 0;
-    renderPxPerM = targetScale(0);
   }
   // Поза кадра: сглаженные позиция/курс/скорость и масштаб.
   const uint32_t nowUs = micros();
@@ -1176,13 +1213,30 @@ bool renderFrame(const MapSnapshot& snap) {
   lastFrameUs = nowUs;
   if (dt > 0.05f) dt = 0.05f;
   updateFramePose(dt);
+  frameCosLat = cos(framePose.lat * 0.017453292519943295);
   const float target = targetScale(frameSpeed);
-  renderPxPerM += (target - renderPxPerM) * 0.3f;
+  if (scaleSnapRequest) {
+    scaleSnapRequest = false;
+    renderPxPerM = target;
+  } else {
+    renderPxPerM += (target - renderPxPerM) * 0.3f;
+  }
   const float headingRad = framePose.headingRad;
+  const float hc = cosf(headingRad), hs = sinf(headingRad);
+  const float sceneOriginX =
+      (float)((scene.originLon - framePose.lon) * 111320.0 * frameCosLat);
+  const float sceneOriginY = (float)(-(scene.originLat - framePose.lat) * 110540.0);
+  const float sceneXScale = (float)(frameCosLat / scene.cosOriginLat);
+  auto pointX = [&](int i) { return sceneOriginX + scene.x[i] * sceneXScale; };
+  auto pointY = [&](int i) { return sceneOriginY + scene.y[i]; };
 
+  const uint32_t ts0 = micros();
   fillBackground(backBuf);
+  const uint32_t ts1 = micros();
   drawBackgroundBuildings(backBuf, snap.bd, headingRad);
+  const uint32_t ts2 = micros();
   drawBackgroundStreets(backBuf, snap.bg, headingRad);
+  const uint32_t ts3 = micros();
   const uint16_t routeCore = rgb565(0xA6FF3D);
   const uint16_t routeGlow = rgb565(0x96FF3C);
 
@@ -1194,11 +1248,11 @@ bool renderFrame(const MapSnapshot& snap) {
     float bestD2 = 1e18f;
     int bestSeg = -1;
     float bestPx = 0, bestPy = 0;
-    float ax = metersX(scene.lon[routeStart], scene.lat[routeStart]);
-    float ay = metersY(scene.lat[routeStart]);
+    float ax = pointX(routeStart);
+    float ay = pointY(routeStart);
     for (int i = routeStart; i < sceneCount - 1; ++i) {
-      const float bx = metersX(scene.lon[i + 1], scene.lat[i + 1]);
-      const float by = metersY(scene.lat[i + 1]);
+      const float bx = pointX(i + 1);
+      const float by = pointY(i + 1);
       const float dx = bx - ax, dy = by - ay;
       const float len2 = dx * dx + dy * dy;
       float t = len2 > 1e-6f ? (-(ax * dx + ay * dy)) / len2 : 0.0f;
@@ -1218,29 +1272,34 @@ bool renderFrame(const MapSnapshot& snap) {
     }
   }
 
+  // Проецируем точки маршрута один раз на кадр: два прохода рисования
+  // (ореол, затем ядро) читают уже готовые экранные координаты.
+  for (int i = routeStart; i < sceneCount; ++i) {
+    toScreen(pointX(i), pointY(i), hc, hs, routeSx[i], routeSy[i]);
+  }
+
   for (int pass = 0; pass < 2; ++pass) {
+    // Ореол широкий (10 px), поэтому его можно вести по более редким точкам:
+    // короткие сегменты склеиваются в хорду. Ядро маршрута — по точному порогу.
+    const float skip2 = pass == 0 ? 64.0f : 6.0f;
     float prevX = 0, prevY = 0;
     bool havePrev = false;
     int firstIndex = routeStart;
     if (haveStart) {
-      toScreen(startX, startY, headingRad, prevX, prevY);
+      toScreen(startX, startY, hc, hs, prevX, prevY);
       havePrev = true;
       firstIndex = routeStart + 1;
     } else if (routeStart < sceneCount) {
-      const float mx = metersX(scene.lon[routeStart], scene.lat[routeStart]);
-      const float my = metersY(scene.lat[routeStart]);
-      toScreen(mx, my, headingRad, prevX, prevY);
+      prevX = routeSx[routeStart];
+      prevY = routeSy[routeStart];
       havePrev = true;
       firstIndex = routeStart + 1;
     }
     for (int i = firstIndex; i < sceneCount; ++i) {
-      const float mx = metersX(scene.lon[i], scene.lat[i]);
-      const float my = metersY(scene.lat[i]);
-      float sx, sy;
-      toScreen(mx, my, headingRad, sx, sy);
+      const float sx = routeSx[i], sy = routeSy[i];
       if (havePrev) {
         const float dx = sx - prevX, dy = sy - prevY;
-        if (i + 1 < sceneCount && dx * dx + dy * dy < 6.0f) continue;
+        if (i + 1 < sceneCount && dx * dx + dy * dy < skip2) continue;
         const float minx = fminf(prevX, sx), maxx = fmaxf(prevX, sx);
         const float miny = fminf(prevY, sy), maxy = fmaxf(prevY, sy);
         if (maxx > -16 && minx < SCREEN_WIDTH + 16 && maxy > -16 && miny < SCREEN_HEIGHT + 16) {
@@ -1254,12 +1313,14 @@ bool renderFrame(const MapSnapshot& snap) {
     }
   }
 
+  const uint32_t ts4 = micros();
+
   // Точка назначения — маленький ромб в конце маршрута, если виден.
   {
-    const float mx = metersX(scene.lon[sceneCount - 1], scene.lat[sceneCount - 1]);
-    const float my = metersY(scene.lat[sceneCount - 1]);
+    const float mx = pointX(sceneCount - 1);
+    const float my = pointY(sceneCount - 1);
     float dx, dy;
-    toScreen(mx, my, headingRad, dx, dy);
+    toScreen(mx, my, hc, hs, dx, dy);
     if (dx > 12 && dx < SCREEN_WIDTH - 12 && dy > 12 && dy < SCREEN_HEIGHT - 12) {
       const float r = 6.0f;
       const uint16_t fill = rgb565(0xA6FF3D);
@@ -1274,6 +1335,12 @@ bool renderFrame(const MapSnapshot& snap) {
   }
 
   drawArrow(backBuf, CURSOR_X, CURSOR_Y, rgb565(0xFFFFFF), rgb565(0x020816));
+  const uint32_t ts5 = micros();
+  renderSecFill = ts1 - ts0;
+  renderSecBd = ts2 - ts1;
+  renderSecBg = ts3 - ts2;
+  renderSecRoute = ts4 - ts3;
+  renderSecArrow = ts5 - ts4;
   return true;
 }
 
@@ -1295,7 +1362,8 @@ void renderTask(void*) {
       snap.bg = bgs[bSlot];
       snap.bd = bds[dSlot];
       haveScene = snap.scene.ready && snap.scene.count >= 2;
-      haveSnap = haveScene && snap.scene.lat && snap.scene.lon && frontBuf && backBuf;
+      haveSnap = haveScene && snap.scene.x && snap.scene.y && frontBuf && backBuf &&
+                 routeSx && routeSy;
       // renderBusy ставится до чтения данных в UI-задаче: писатель тогда
       // выберет другой слот и не тронет снимки, которые рендер уже держит.
       // Пока поза едет к цели, кадр пересобирается на каждом такте задачи.
@@ -1321,6 +1389,11 @@ void renderTask(void*) {
         renderCount++;
         renderUsSum += rdt;
         if (rdt > renderUsMax) renderUsMax = rdt;
+        renderSecFillSum += renderSecFill;
+        renderSecBdSum += renderSecBd;
+        renderSecBgSum += renderSecBg;
+        renderSecRouteSum += renderSecRoute;
+        renderSecArrowSum += renderSecArrow;
       }
       bool publish = false;
       if (rendered && dataMutex && xSemaphoreTake(dataMutex, portMAX_DELAY) == pdTRUE) {
@@ -1351,14 +1424,24 @@ void renderTask(void*) {
     if (nowMs - renderReportAt >= 5000) {
       renderReportAt = nowMs;
       if (renderCount) {
-        storage_log("NAVMAP rps n=%lu avg=%lu max=%lu us",
+        storage_log("NAVMAP rps n=%lu avg=%lu max=%lu us | fill=%lu bd=%lu bg=%lu route=%lu arrow=%lu us",
                     (unsigned long)renderCount,
                     (unsigned long)(renderUsSum / renderCount),
-                    (unsigned long)renderUsMax);
+                    (unsigned long)renderUsMax,
+                    (unsigned long)(renderSecFillSum / renderCount),
+                    (unsigned long)(renderSecBdSum / renderCount),
+                    (unsigned long)(renderSecBgSum / renderCount),
+                    (unsigned long)(renderSecRouteSum / renderCount),
+                    (unsigned long)(renderSecArrowSum / renderCount));
       }
       renderCount = 0;
       renderUsSum = 0;
       renderUsMax = 0;
+      renderSecFillSum = 0;
+      renderSecBdSum = 0;
+      renderSecBgSum = 0;
+      renderSecRouteSum = 0;
+      renderSecArrowSum = 0;
     }
   }
 }
@@ -1412,10 +1495,21 @@ bool nav_map_debug_scene(const int32_t* latE7, const int32_t* lonE7, int count,
   const int ss = writeSceneSlotLocked();
   SceneData& scene = scenes[ss];
   if (!sceneSlotAllocated(scene)) return false;
+  const int32_t originLatE7 = latE7[0];
+  const int32_t originLonE7 = lonE7[0];
+  const double originLat = (double)originLatE7 / 1e7;
+  const double originLon = (double)originLonE7 / 1e7;
+  const double cosOrigin = cos(originLat * 0.017453292519943295);
+  const double mLon = 111320.0 * cosOrigin;
   for (int i = 0; i < count; ++i) {
-    scene.lat[i] = (double)latE7[i] / 1e7;
-    scene.lon[i] = (double)lonE7[i] / 1e7;
+    scene.x[i] = (float)((double)(lonE7[i] - originLonE7) / 1e7 * mLon);
+    scene.y[i] = (float)(-(double)(latE7[i] - originLatE7) / 1e7 * 110540.0);
   }
+  scene.originLat = originLat;
+  scene.originLon = originLon;
+  scene.cosOriginLat = cosOrigin;
+  scene.originLatE7 = originLatE7;
+  scene.originLonE7 = originLonE7;
   scene.count = count;
   scene.ready = true;
   scene.gen = ++nextSceneGen;
@@ -1538,6 +1632,7 @@ void nav_map_clear(const char* why) {
   }
   shownValid = false;
   poseSnapRequest = true;
+  scaleSnapRequest = true;
   lastPoseMs = 0;
   lastFrameUs = 0;
   frameReady = false;

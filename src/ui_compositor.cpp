@@ -41,10 +41,10 @@ bool frameSilent = false;
 // целым кадром.
 bool framePartialOk = true;
 
-// Частичный вывод нельзя отдавать построчно из PSRAM: на этой QSPI-панели
-// такой путь даёт битые пиксели. Копируем полосу «грязного» прямоугольника в
-// небольшой бустер внутренней DMA-памяти и отдаём её одним блоком — тем же
-// путём, которым работает полный кадр.
+// Вывод из PSRAM нельзя отдавать напрямую в QSPI-панель: при одновременной
+// записи PSRAM (задача рендера карты) GDMA сбоит и на экране идут
+// горизонтальные полосы. Копируем полосу в буфер внутренней DMA-памяти и
+// отдаём его одним блоком — этим путём идут и частичные области, и полный кадр.
 constexpr int PARTIAL_SLICE_H = 32;
 uint16_t* partialBuf = nullptr;
 
@@ -58,31 +58,38 @@ DirtyRect dirtyRects[DIRTY_RECT_MAX];
 uint8_t dirtyRectCount = 0;
 bool needFullFlush = false;
 
-void flush_full() {
-  dirtyRectCount = 0;
-  needFullFlush = false;
-  if (!canvasOk) return;
-  if (frameSilent) return;  // кадр собирается для анимации, на панель рано
-  display_get().clearClipRect();  // полный кадр не должен попасть под старый clip
-  frontSprite->pushSprite(0, 0);
-}
-
-// Вывести один «грязный» прямоугольник одним DMA-блоком. Источник — внутренняя
-// память, поэтому LovyanGFX не идёт построчным CPU-путем из PSRAM (он давал
-// битые сектора на дуге). Ширина буфера равна ширине передаваемой полосы,
-// как и у полного кадра, — это проверенный путь.
+// Вывести один прямоугольник спрайта полосами через внутренний DMA-буфер.
 void flush_rect(const DirtyRect& r) {
   if (!partialBuf) { needFullFlush = true; return; }
   auto& disp = display_get();
   const uint16_t* src = static_cast<const uint16_t*>(frontSprite->getBuffer());
   for (int y = r.y; y < r.y + r.h; y += PARTIAL_SLICE_H) {
     const int rows = min(PARTIAL_SLICE_H, r.y + r.h - y);
-    for (int row = 0; row < rows; ++row) {
-      memcpy(partialBuf + row * r.w, src + (y + row) * SCREEN_WIDTH + r.x,
-             (size_t)r.w * sizeof(uint16_t));
+    if (r.x == 0 && r.w == SCREEN_WIDTH) {
+      memcpy(partialBuf, src + (size_t)y * SCREEN_WIDTH,
+             (size_t)rows * SCREEN_WIDTH * sizeof(uint16_t));
+    } else {
+      for (int row = 0; row < rows; ++row) {
+        memcpy(partialBuf + row * r.w, src + (y + row) * SCREEN_WIDTH + r.x,
+               (size_t)r.w * sizeof(uint16_t));
+      }
     }
     disp.pushImageDMA(r.x, y, r.w, rows, partialBuf);
   }
+}
+
+void flush_full() {
+  dirtyRectCount = 0;
+  needFullFlush = false;
+  if (!canvasOk) return;
+  if (frameSilent) return;  // кадр собирается для анимации, на панель рано
+  display_get().clearClipRect();  // полный кадр не должен попасть под старый clip
+  if (partialBuf) {
+    const DirtyRect all{0, 0, SCREEN_WIDTH, SCREEN_HEIGHT};
+    flush_rect(all);
+    return;
+  }
+  frontSprite->pushSprite(0, 0);
 }
 
 }  // namespace

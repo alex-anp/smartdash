@@ -318,7 +318,18 @@ void nav_bg_poll() {
   // Сцена векторной карты принимается из того же кольца IMG: пока она
   // собирается, чанки забирает nav_map_poll().
   if (nav_map_receiving()) return;
-  if (!rxActive || !rxBuf) return;
+  if (!rxActive) {
+    // Ни одно сообщение не принимается: запоздавшие чанки прерванной сцены
+    // или кадра выбрасываем, иначе они забивают кольцо IMG и блокируют
+    // очередь записи телефона (на слабом линке это выглядит как зависание).
+    uint8_t chunk[BLELINK_IMG_CHUNK_MAX];
+    size_t len = 0;
+    for (int i = 0; i < 24; ++i) {
+      if (!blelink_take_img_chunk(chunk, sizeof(chunk), &len)) break;
+    }
+    return;
+  }
+  if (!rxBuf) return;
   // Телефон перестал присылать чанки (потеря на радиоканале): кадр уже не
   // собрать, сообщаем ERR, чтобы телефон сразу начал следующий кадр.
   if ((uint32_t)(millis() - rxLastChunkAt) > RX_STALL_MS) {
