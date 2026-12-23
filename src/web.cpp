@@ -887,6 +887,20 @@ String settingsPage(bool saved) {
   }
   p += "</fieldset>";
 
+  p += "<fieldset><legend>Navigation</legend>";
+  {
+    static const char* const themeNames[SETTINGS_NAV_THEME_COUNT] = {"Classic", "Blue",
+                                                                      "Gray"};
+    SelectOption opts[SETTINGS_NAV_THEME_COUNT];
+    for (int i = 0; i < SETTINGS_NAV_THEME_COUNT; i++)
+      opts[i] = {SETTINGS_NAV_THEME[i], themeNames[i]};
+    p += selectField("nav_theme", "MAP THEME", opts, SETTINGS_NAV_THEME_COUNT,
+                     gSettings.navTheme);
+  }
+  p += "<p class='hint'>Colors of the vector map on the Nav screen: background, "
+       "buildings, streets, route line and position arrow.</p>";
+  p += "</fieldset>";
+
   p += "<fieldset><legend>Log</legend>";
   p += onOffField("log_elm", "ELM LOG", gSettings.logElm);
   p += "<p class='hint'>Recording starts and stops immediately: the file is closed, "
@@ -955,6 +969,7 @@ void handle_settings_post() {
   parseFloat("volt_hi", next.voltHigh);
   parseInt("rotation", next.rotation);
   parseInt("brightness", next.brightness);
+  parseInt("nav_theme", next.navTheme);
   // Флаг журнала: отсутствие поля (например, страница из кэша браузера)
   // означает «не трогать», а не «включить».
   auto parseFlag = [&ok](const char* key, bool& dst) {

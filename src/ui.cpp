@@ -566,7 +566,10 @@ static void initUi() {
 
 // Веб-форма сохранила новые значения. Обработка идёт в loopUi(), чтобы не
 // рисовать из обработчика HTTP и не гнать полный кадр на каждое поле формы.
-static void settingsChanged() { settingsRedrawPending = true; }
+static void settingsChanged() {
+  settingsRedrawPending = true;
+  nav_map_set_theme((uint8_t)gSettings.navTheme);
+}
 
 static void webStateChanged() { ui::screen_for(ui::Id::About).invalidate(); }
 

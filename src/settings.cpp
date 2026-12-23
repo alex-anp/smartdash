@@ -88,6 +88,8 @@ void settings_normalize() {
   gSettings.rotation = snapInt(gSettings.rotation, 0, 270, 90);
   gSettings.brightness = snapTo(SETTINGS_BRIGHTNESS, SETTINGS_BRIGHTNESS_COUNT,
                                 gSettings.brightness);
+  gSettings.navTheme = snapTo(SETTINGS_NAV_THEME, SETTINGS_NAV_THEME_COUNT,
+                              gSettings.navTheme);
   gSettings.model[SETTINGS_MODEL_LEN - 1] = '\0';
 }
 
@@ -105,6 +107,7 @@ void settings_init() {
   gSettings.logElm = true;
   gSettings.rotation = DISPLAY_ROTATION;
   gSettings.brightness = DISPLAY_BRIGHTNESS;
+  gSettings.navTheme = 0;
   snprintf(gSettings.model, sizeof(gSettings.model), "%s", VEHICLE_NAME);
 
   Preferences p;
@@ -143,6 +146,7 @@ void settings_init() {
   }
   gSettings.rotation = (int)p.getUInt("cfg_rotation", (uint32_t)gSettings.rotation);
   gSettings.brightness = (int)p.getUInt("cfg_brightness", (uint32_t)gSettings.brightness);
+  gSettings.navTheme = (int)p.getUInt("cfg_nav_theme", (uint32_t)gSettings.navTheme);
   String savedModel = p.getString("cfg_model", gSettings.model);
   p.end();
 
@@ -166,6 +170,7 @@ void settings_save() {
   p.putUInt("cfg_log_elm", gSettings.logElm ? 1u : 0u);
   p.putUInt("cfg_rotation", (uint32_t)gSettings.rotation);
   p.putUInt("cfg_brightness", (uint32_t)gSettings.brightness);
+  p.putUInt("cfg_nav_theme", (uint32_t)gSettings.navTheme);
   p.putString("cfg_model", gSettings.model);
   p.end();
   settings_apply_log();

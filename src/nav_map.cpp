@@ -191,6 +191,7 @@ struct MapSnapshot {
   SceneData scene;
   BgData bg;
   BdData bd;
+  uint8_t theme = 0;
 };
 
 int writeSceneSlotLocked() {
@@ -940,7 +941,51 @@ void drawBuildingPolygon(uint16_t* buf, const float* xs, const float* ys, int n,
   }
 }
 
-void drawBackgroundBuildings(uint16_t* buf, const BdData& bd, float headingRad) {
+// Палитра темы векторной карты. Индекс — значение настройки navTheme
+// (SETTINGS_NAV_THEME в include/settings.h): 0 — классическая, 1 — синяя по
+// референсу, 2 — серая по второму референсу.
+struct MapTheme {
+  uint32_t background;
+  uint32_t buildingFill;
+  uint32_t buildingEdge;
+  uint32_t streetMajor;
+  uint32_t streetNormal;
+  uint32_t streetMinor;
+  uint32_t route;
+  uint32_t routeGlow;
+  uint32_t destination;
+  uint32_t arrowFill;
+  uint32_t arrowStroke;
+};
+
+const MapTheme kThemes[] = {
+    // Классическая: тёмно-синий фон, синие улицы, салатовый маршрут, белая
+    // стрелка с тёмной обводкой.
+    {0x0A1838, 0x0E1F36, 0x1E3E62, 0x4A9BE8, 0x2F6FA8, 0x1E4668,
+     0xA6FF3D, 0x96FF3C, 0xA6FF3D, 0xFFFFFF, 0x020816},
+    // Синяя по референсу: серо-синий фон, светлые здания, тёмные улицы,
+    // голубой маршрут, голубая стрелка с белой обводкой.
+    {0x3B4E6C, 0x4C6987, 0x33445A, 0x2E3442, 0x303B4D, 0x344357,
+     0x0D8CF5, 0x1479D0, 0x0D8CF5, 0x0D8CF5, 0xFFFFFF},
+    // Серая по второму референсу: тёмно-серый фон, более тёмные здания,
+    // светлые серые крупные улицы, серо-голубые обычные, зелёный маршрут,
+    // белая стрелка с серой обводкой.
+    {0x4B4B4B, 0x3E3E44, 0x5A5A60, 0x8A8A8A, 0x6E7778, 0x5C6668,
+     0x34C400, 0x2EA800, 0x34C400, 0xFFFFFF, 0x9E9E9E},
+};
+constexpr uint8_t NAV_THEME_COUNT = sizeof(kThemes) / sizeof(kThemes[0]);
+
+// Тема, запрошенная UI-задачей; задача рендера сравнивает её с builtTheme и
+// при расхождении собирает кадр заново. Невалидный индекс — классическая тема.
+volatile uint8_t requestedTheme = 0;
+uint8_t builtTheme = 0xFF;
+
+const MapTheme& themeFor(uint8_t idx) {
+  return kThemes[idx < NAV_THEME_COUNT ? idx : 0];
+}
+
+void drawBackgroundBuildings(uint16_t* buf, const BdData& bd, float headingRad,
+                             const MapTheme& theme) {
   if (!bd.ready || bd.count <= 0 || !bd.x || !bd.y || !bd.start) return;
   const float originX = (float)((bd.originLon - framePose.lon) * 111320.0 * frameCosLat);
   const float originY = (float)(-(bd.originLat - framePose.lat) * 110540.0);
@@ -948,8 +993,8 @@ void drawBackgroundBuildings(uint16_t* buf, const BdData& bd, float headingRad) 
   // системе позы: разница косинусов даёт масштаб по x.
   const float xScale = (float)(frameCosLat / bd.cosOriginLat);
   const float c = cosf(headingRad), s = sinf(headingRad);
-  const uint16_t fillRgb = rgb565(0x0E1F36);
-  const uint16_t edgeRgb = rgb565(0x1E3E62);
+  const uint16_t fillRgb = rgb565(theme.buildingFill);
+  const uint16_t edgeRgb = rgb565(theme.buildingEdge);
   static float xs[64], ys[64];
   for (int b = 0; b < bd.count; ++b) {
     const int first = bd.start[b];
@@ -982,17 +1027,18 @@ void drawBackgroundBuildings(uint16_t* buf, const BdData& bd, float headingRad) 
 }
 
 // Цвета фоновых улиц по классам: 0 — крупные, 1 — обычные, 2 — проезды.
-uint16_t bgStreetColor(uint8_t cls) {
+uint16_t bgStreetColor(uint8_t cls, const MapTheme& theme) {
   switch (cls) {
-    case 0: return rgb565(0x4A9BE8);
-    case 1: return rgb565(0x2F6FA8);
-    default: return rgb565(0x1E4668);
+    case 0: return rgb565(theme.streetMajor);
+    case 1: return rgb565(theme.streetNormal);
+    default: return rgb565(theme.streetMinor);
   }
 }
 
 // Фоновые улицы: координаты точек уже в метрах от origin (обновляются при
 // смене origin), поэтому при движении пересчитывается только сдвиг/поворот.
-void drawBackgroundStreets(uint16_t* buf, const BgData& bg, float headingRad) {
+void drawBackgroundStreets(uint16_t* buf, const BgData& bg, float headingRad,
+                           const MapTheme& theme) {
   if (!bg.ready || bg.wayCount <= 0 || !bg.x || !bg.y || !bg.cls || !bg.wayStart) return;
   // Сдвиг origin относительно текущей позы (метры): точка пути =
   // origin + (dx, dy) − pose.
@@ -1005,7 +1051,7 @@ void drawBackgroundStreets(uint16_t* buf, const BgData& bg, float headingRad) {
     const int last = bg.wayStart[w + 1];
     if (last - first < 2) continue;
     const uint8_t cls = bg.cls[first];
-    const uint16_t col = bgStreetColor(cls);
+    const uint16_t col = bgStreetColor(cls, theme);
     // Ширина улицы следует за масштабом (в метрах), но ограничена по
     // пикселям: на сильном приближении не раздувается, на дальнем не исчезает.
     const float baseR = cls == 0 ? 2.6f : cls == 1 ? 1.8f : 1.1f;
@@ -1039,9 +1085,9 @@ void drawBackgroundStreets(uint16_t* buf, const BgData& bg, float headingRad) {
   }
 }
 
-// Ровный тёмно-синий фон без градиента: один цвет на весь экран.
-void fillBackground(uint16_t* buf) {
-  const uint16_t c = bswap16(rgb565(0x0A1838));
+// Ровный фон без градиента: один цвет выбранной темы на весь экран.
+void fillBackground(uint16_t* buf, const MapTheme& theme) {
+  const uint16_t c = bswap16(rgb565(theme.background));
   uint16_t* p = buf;
   for (int i = 0; i < SCREEN_WIDTH * SCREEN_HEIGHT; ++i) *p++ = c;
 }
@@ -1068,6 +1114,8 @@ void ensureDrawBuffers() {
         heap_caps_malloc(SCENE_MAX_POINTS * sizeof(float), MALLOC_CAP_SPIRAM));
   }
 }
+
+void nav_map_set_theme(uint8_t theme) { requestedTheme = theme; }
 
 void nav_map_init() {
   ensureBuffers();
@@ -1249,14 +1297,15 @@ bool renderFrame(const MapSnapshot& snap) {
   auto pointY = [&](int i) { return sceneOriginY + scene.y[i]; };
 
   const uint32_t ts0 = micros();
-  fillBackground(backBuf);
+  const MapTheme& theme = themeFor(snap.theme);
+  fillBackground(backBuf, theme);
   const uint32_t ts1 = micros();
-  drawBackgroundBuildings(backBuf, snap.bd, headingRad);
+  drawBackgroundBuildings(backBuf, snap.bd, headingRad, theme);
   const uint32_t ts2 = micros();
-  drawBackgroundStreets(backBuf, snap.bg, headingRad);
+  drawBackgroundStreets(backBuf, snap.bg, headingRad, theme);
   const uint32_t ts3 = micros();
-  const uint16_t routeCore = rgb565(0xA6FF3D);
-  const uint16_t routeGlow = rgb565(0x96FF3C);
+  const uint16_t routeCore = rgb565(theme.route);
+  const uint16_t routeGlow = rgb565(theme.routeGlow);
 
   const int sceneCount = scene.count;
   if (sceneCutIndex < 0) sceneCutIndex = 0;
@@ -1357,7 +1406,7 @@ bool renderFrame(const MapSnapshot& snap) {
     toScreen(mx, my, hc, hs, dx, dy);
     if (dx > 12 && dx < SCREEN_WIDTH - 12 && dy > 12 && dy < SCREEN_HEIGHT - 12) {
       const float r = 6.0f;
-      const uint16_t fill = rgb565(0xA6FF3D);
+      const uint16_t fill = rgb565(theme.destination);
       for (int y = (int)(dy - r); y <= (int)(dy + r); ++y) {
         for (int x = (int)(dx - r); x <= (int)(dx + r); ++x) {
           if (fabsf(x + 0.5f - dx) + fabsf(y + 0.5f - dy) <= r) {
@@ -1368,7 +1417,8 @@ bool renderFrame(const MapSnapshot& snap) {
     }
   }
 
-  drawArrow(backBuf, CURSOR_X, CURSOR_Y, rgb565(0xFFFFFF), rgb565(0x020816));
+  drawArrow(backBuf, CURSOR_X, CURSOR_Y, rgb565(theme.arrowFill),
+            rgb565(theme.arrowStroke));
   const uint32_t ts5 = micros();
   renderSecFill = ts1 - ts0;
   renderSecBd = ts2 - ts1;
@@ -1387,6 +1437,7 @@ void renderTask(void*) {
     int sSlot = 0, bSlot = 0, dSlot = 0;
     MapSnapshot snap;
     const bool animating = poseAnimating();
+    const uint8_t theme = requestedTheme;
     if (dataMutex && xSemaphoreTake(dataMutex, portMAX_DELAY) == pdTRUE) {
       v = stateVersion;
       sSlot = activeScene;
@@ -1395,13 +1446,16 @@ void renderTask(void*) {
       snap.scene = scenes[sSlot];
       snap.bg = bgs[bSlot];
       snap.bd = bds[dSlot];
+      snap.theme = theme;
       haveScene = snap.scene.ready && snap.scene.count >= 2;
       haveSnap = haveScene && snap.scene.x && snap.scene.y && frontBuf && backBuf &&
                  routeSx && routeSy;
       // renderBusy ставится до чтения данных в UI-задаче: писатель тогда
       // выберет другой слот и не тронет снимки, которые рендер уже держит.
-      // Пока поза едет к цели, кадр пересобирается на каждом такте задачи.
-      idle = v == builtVersion && !(haveScene && animating) && (frameReady || !haveScene);
+      // Пока поза едет к цели, кадр пересобирается на каждом такте задачи;
+      // смена темы пересобирает кадр и в покое.
+      idle = v == builtVersion && !(haveScene && animating) &&
+             (frameReady || !haveScene) && (!haveScene || theme == builtTheme);
       if (!idle && haveSnap) {
         renderBusy = true;
         renderScene = sSlot;
@@ -1444,6 +1498,7 @@ void renderTask(void*) {
         frameReady = true;
         framePending = true;
         builtVersion = v;
+        builtTheme = snap.theme;
         frameSeq = frameSeq + 1;
         xSemaphoreGive(frameMutex);
       }

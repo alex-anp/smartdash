@@ -49,6 +49,10 @@ bool nav_map_debug_bg(int32_t originLatE7, int32_t originLonE7);
 // Тестовые здания (прямоугольники) — для проверки на столе.
 bool nav_map_debug_bd(int32_t originLatE7, int32_t originLonE7);
 
+// Индекс текущей темы векторной карты экрана Nav. Вызывается UI-задачей;
+// задача рендера замечает смену индекса и собирает кадр заново.
+void nav_map_set_theme(uint8_t theme);
+
 // Сбросить состояние карты (вызывается при старте прошивки).
 void nav_map_init();
 

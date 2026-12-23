@@ -36,6 +36,12 @@ constexpr int SETTINGS_RPM_RED_COUNT = sizeof(SETTINGS_RPM_RED) / sizeof(int);
 constexpr int SETTINGS_BRIGHTNESS[] = {10, 20, 30, 40, 50, 60, 70, 80, 90, 100};
 constexpr int SETTINGS_BRIGHTNESS_COUNT = sizeof(SETTINGS_BRIGHTNESS) / sizeof(int);
 
+// Фиксированный список тем векторной карты экрана Nav. Индексы совпадают с
+// палитрами в src/nav_map.cpp: 0 — классическая, 1 — синяя по референсу,
+// 2 — серая по второму референсу.
+constexpr int SETTINGS_NAV_THEME[] = {0, 1, 2};
+constexpr int SETTINGS_NAV_THEME_COUNT = sizeof(SETTINGS_NAV_THEME) / sizeof(int);
+
 struct Settings {
   int rpmMax;           // верхняя граница шкалы тахометра (фиксированный список)
   int rpmRed;           // начало красной зоны, об/мин; зелёная — до rpmRed - 2000
@@ -51,6 +57,7 @@ struct Settings {
   bool logElm;          // /elm.log (диагностика ELM и канала с телефоном)
   int rotation;         // поворот экрана, градусы: 0 / 90 / 180 / 270
   int brightness;       // яркость подсветки, проценты (фиксированный список)
+  int navTheme;         // тема векторной карты Nav (фиксированный список)
   char model[SETTINGS_MODEL_LEN];  // подпись на экране About
 };
 
