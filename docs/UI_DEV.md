@@ -442,7 +442,7 @@ class TripScreen final : public ui::Screen {
 | **Diag** | `DiagCache` растворился во `DiagView` (9 строк/цветов/процентов + ключ центра + состояние связи); `allowsPartial()` = true; `DIRTY_RECT_MAX` остаётся 24 (21 прямоугольник худший кадр) |
 | **Drag** | `tick()` обязателен: `drag_feed()` и `storage_drag_sample()` на каждом сэмпле; `frame()` — полный кадр, ограничение 100 мс только в `Running`; смена `DragState` — `invalidate()` |
 | **Nav** | только `NV|`-подсказка: `nav_view()` собирает `NavGuidance` (`nav_get()`, версия `nav_version()`) либо пустое состояние; differ сравнивает поля, `frame()` — полный кадр, сброс кэша — в `leave()`; после 5 с открытого экрана `tick()` сам включает канал с телефоном (`NAV_AUTO_LINK_MS`) |
-| **Dash** | делался последним: дуга (инкрементальный `update_rpm`), сегменты скорости, нижний блок, sweep, сглаживание; `allowsPartial()` = false, пока идёт sweep |
+| **Dash** | делался последним: дуга (инкрементальный `update_rpm`), сегменты скорости, нижний блок, sweep, сглаживание; `allowsPartial()` = false, пока идёт sweep; после 5 с открытого экрана `tick()` сам выключает канал с телефоном (`DASH_AUTO_LINK_MS`) и возвращает радио ELM |
 
 ## Где что живёт
 

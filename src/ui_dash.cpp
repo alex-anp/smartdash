@@ -15,6 +15,7 @@
 #include "elm327.h"
 #include "settings.h"
 #include "sim.h"
+#include "storage.h"
 #include "ui_compositor.h"
 
 namespace ui {
@@ -24,6 +25,11 @@ namespace {
 // Dash: крупное табло по центру круга, подпись рисуется один раз в статике.
 constexpr SpeedGauge DASH_SPEED_GAUGE = {
     SCREEN_CENTER_X, SCREEN_CENTER_Y - 56, 56, 96, 10, 14, 18, 2};
+
+// Через сколько секунд открытого Dash канал с телефоном выключается сам и радио
+// возвращается адаптеру ELM. На главном экране нужны данные OBD, поэтому
+// задержавшийся линк с телефоном не должен держать радио.
+constexpr uint32_t DASH_AUTO_LINK_MS = 5000;
 
 // Инерция стрелки тахометра: дуга рисуется по сглаженному значению, а не по
 // сырому cur.rpm. Падение медленнее роста. Сглаживание идёт каждый тик UI, а не
@@ -147,7 +153,30 @@ class DashScreen final : public ui::Screen {
   // поверх полного кадра, и кусками было бы дороже.
   bool allowsPartial() const override { return sweep_done; }
   void invalidate() override { drawnValid_ = false; }
+  void enter(ui::Id) override {
+    linkOn_ = false;
+    linkOffRequested_ = false;
+  }
+  void leave(ui::Id) override {
+    linkOn_ = false;
+    linkOffRequested_ = false;
+  }
   void tick(const ui::Frame& f) override {
+    // Открытый Dash через DASH_AUTO_LINK_MS сам выключает канал с телефоном:
+    // радио возвращается адаптеру ELM. Таймер идёт, только пока канал включён,
+    // и сбрасывается, когда он уже выключен.
+    if (!blelink_is_enabled()) {
+      linkOn_ = false;
+      linkOffRequested_ = false;
+    } else if (!linkOn_) {
+      linkOn_ = true;
+      linkOffRequested_ = false;
+      linkOnSince_ = f.now;
+    } else if (!linkOffRequested_ && f.now - linkOnSince_ >= DASH_AUTO_LINK_MS) {
+      blelink_set_enabled(false);
+      storage_log("UI dash auto link off");
+      linkOffRequested_ = true;
+    }
     // Сглаживание идёт каждый такт, а не только по новым снимкам: иначе
     // стрелка дёргалась бы на «пропущенных» тактах.
     view_ = dash_view(f.now, !drawnValid_);
@@ -165,6 +194,9 @@ class DashScreen final : public ui::Screen {
   DashView view_{};
   DashView drawn_{};
   bool drawnValid_ = false;
+  bool linkOn_ = false;
+  bool linkOffRequested_ = false;
+  uint32_t linkOnSince_ = 0;
 };
 
 }  // namespace
