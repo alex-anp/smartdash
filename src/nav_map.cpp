@@ -71,12 +71,27 @@ struct SceneData {
 SceneData scenes[2];
 int activeScene = 0;
 
-// Индекс начала непройденной части маршрута: обрезка по текущей позе
-// (двигается только вперёд, чтобы шум GPS не возвращал пройденный участок).
+// Индекс начала непройденной части маршрута и доля сегмента (0…1), где стоит
+// срез. Обрезка по текущей позе двигается только вперёд, чтобы шум GPS не
+// возвращал пройденный участок. Пока маршрут не захвачен (новая сцена),
+// ближайшая точка ищется по всей сцене; после захвата — только вперёд в
+// пределах небольшого окна по длине маршрута: так пересечение петли или
+// эстакады не перескакивает на более позднюю ветку и петля не исчезает.
 // Живёт в задаче рендера.
 int sceneCutIndex = 0;
+float sceneCutT = 0.0f;
 uint32_t cutSceneGen = 0;
 uint32_t nextSceneGen = 0;
+bool routeLocked = false;
+uint32_t lastCutMs = 0;
+
+// Радиус поиска текущей точки на маршруте, допуск выбора более ранней ветки
+// при почти одинаковом расстоянии и окно продвижения среза вперёд по длине
+// маршрута (запас + пройденное с прошлого кадра расстояние по скорости).
+constexpr float ROUTE_MATCH_RADIUS_M = 40.0f;
+constexpr float ROUTE_TIE_TOLERANCE_M = 3.0f;
+constexpr float ROUTE_LOOKAHEAD_MARGIN_M = 20.0f;
+constexpr float ROUTE_LOOKAHEAD_SPEED_FACTOR = 1.5f;
 
 // Поза: широта/долгота в 1e-7, курс (градусы × 10), скорость (км/ч × 10).
 // Снимок четырёх полей делается под poseMutex, чтобы кадр не смешал новую
@@ -1206,6 +1221,9 @@ bool renderFrame(const MapSnapshot& snap) {
   if (scene.gen != cutSceneGen) {
     cutSceneGen = scene.gen;
     sceneCutIndex = 0;
+    sceneCutT = 0.0f;
+    routeLocked = false;
+    lastCutMs = 0;
   }
   // Поза кадра: сглаженные позиция/курс/скорость и масштаб.
   const uint32_t nowUs = micros();
@@ -1241,75 +1259,91 @@ bool renderFrame(const MapSnapshot& snap) {
   const uint16_t routeGlow = rgb565(0x96FF3C);
 
   const int sceneCount = scene.count;
-  const int routeStart = (sceneCutIndex >= 0 && sceneCutIndex < sceneCount) ? sceneCutIndex : 0;
-  float startX = 0, startY = 0;
-  bool haveStart = false;
-  if (sceneCount >= 2 && routeStart < sceneCount - 1) {
-    float bestD2 = 1e18f;
-    int bestSeg = -1;
-    float bestPx = 0, bestPy = 0;
-    float ax = pointX(routeStart);
-    float ay = pointY(routeStart);
-    for (int i = routeStart; i < sceneCount - 1; ++i) {
+  if (sceneCutIndex < 0) sceneCutIndex = 0;
+  if (sceneCutIndex > sceneCount - 2) sceneCutIndex = sceneCount - 2;
+  if (sceneCutT < 0.0f) sceneCutT = 0.0f;
+  if (sceneCutT > 1.0f) sceneCutT = 1.0f;
+
+  // Продвижение среза только вперёд: после захвата маршрута смотрим лишь на
+  // небольшое окно по длине от текущей точки. Пройденное с прошлого кадра
+  // расстояние оценивается по скорости, чтобы резкий скачок позы не оставил
+  // срез позади.
+  const uint32_t nowMs = millis();
+  const uint32_t elapsedMs = lastCutMs ? (uint32_t)(nowMs - lastCutMs) : 0;
+  lastCutMs = nowMs;
+  const float lookaheadM =
+      ROUTE_LOOKAHEAD_MARGIN_M +
+      fabsf(frameSpeed) * ((float)elapsedMs / 1000.0f / 3.6f) *
+          ROUTE_LOOKAHEAD_SPEED_FACTOR;
+
+  int bestSeg = -1;
+  float bestT = 0.0f;
+  float bestDist = 1e18f;
+  if (sceneCount >= 2) {
+    float cumulative = 0.0f;
+    for (int i = sceneCutIndex; i < sceneCount - 1; ++i) {
+      if (routeLocked && i > sceneCutIndex && cumulative > lookaheadM) break;
       const float bx = pointX(i + 1);
       const float by = pointY(i + 1);
+      const float ax = pointX(i);
+      const float ay = pointY(i);
       const float dx = bx - ax, dy = by - ay;
       const float len2 = dx * dx + dy * dy;
       float t = len2 > 1e-6f ? (-(ax * dx + ay * dy)) / len2 : 0.0f;
       if (t < 0) t = 0; else if (t > 1) t = 1;
+      if (routeLocked && i == sceneCutIndex && t < sceneCutT) t = sceneCutT;
       const float px = ax + t * dx, py = ay + t * dy;
-      const float d2 = px * px + py * py;
-      if (d2 < bestD2) {
-        bestD2 = d2; bestSeg = i; bestPx = px; bestPy = py;
+      const float dist = sqrtf(px * px + py * py);
+      // Более поздний сегмент должен быть заметно ближе: при пересечении петли
+      // или эстакады почти одинаковое расстояние остаётся за ранней веткой.
+      if (bestSeg < 0 || dist < bestDist - ROUTE_TIE_TOLERANCE_M) {
+        bestSeg = i;
+        bestT = t;
+        bestDist = dist;
       }
-      ax = bx; ay = by;
+      const float segLen = sqrtf(len2);
+      cumulative += (i == sceneCutIndex ? (1.0f - sceneCutT) * segLen : segLen);
     }
-    if (bestSeg >= 0 && bestD2 <= 40.0f * 40.0f) {
+    if (bestSeg >= 0 && bestDist <= ROUTE_MATCH_RADIUS_M) {
       sceneCutIndex = bestSeg;
-      startX = bestPx;
-      startY = bestPy;
-      haveStart = true;
+      sceneCutT = bestT;
+      routeLocked = true;
     }
   }
 
+  // Точка среза всегда лежит на текущем сегменте и начинает линию маршрута;
+  // следующая рисуемая точка — его конец, поэтому линия не может уйти назад.
+  const float saX = pointX(sceneCutIndex);
+  const float saY = pointY(sceneCutIndex);
+  const float sbX = pointX(sceneCutIndex + 1);
+  const float sbY = pointY(sceneCutIndex + 1);
+  const float startX = saX + (sbX - saX) * sceneCutT;
+  const float startY = saY + (sbY - saY) * sceneCutT;
+
   // Проецируем точки маршрута один раз на кадр: два прохода рисования
   // (ореол, затем ядро) читают уже готовые экранные координаты.
-  for (int i = routeStart; i < sceneCount; ++i) {
+  for (int i = sceneCutIndex; i < sceneCount; ++i) {
     toScreen(pointX(i), pointY(i), hc, hs, routeSx[i], routeSy[i]);
   }
 
   for (int pass = 0; pass < 2; ++pass) {
-    // Ореол широкий (10 px), поэтому его можно вести по более редким точкам:
+    // Ореол шире ядра (6 px), поэтому его можно вести по более редким точкам:
     // короткие сегменты склеиваются в хорду. Ядро маршрута — по точному порогу.
     const float skip2 = pass == 0 ? 64.0f : 6.0f;
     float prevX = 0, prevY = 0;
-    bool havePrev = false;
-    int firstIndex = routeStart;
-    if (haveStart) {
-      toScreen(startX, startY, hc, hs, prevX, prevY);
-      havePrev = true;
-      firstIndex = routeStart + 1;
-    } else if (routeStart < sceneCount) {
-      prevX = routeSx[routeStart];
-      prevY = routeSy[routeStart];
-      havePrev = true;
-      firstIndex = routeStart + 1;
-    }
-    for (int i = firstIndex; i < sceneCount; ++i) {
+    toScreen(startX, startY, hc, hs, prevX, prevY);
+    for (int i = sceneCutIndex + 1; i < sceneCount; ++i) {
       const float sx = routeSx[i], sy = routeSy[i];
-      if (havePrev) {
-        const float dx = sx - prevX, dy = sy - prevY;
-        if (i + 1 < sceneCount && dx * dx + dy * dy < skip2) continue;
-        const float minx = fminf(prevX, sx), maxx = fmaxf(prevX, sx);
-        const float miny = fminf(prevY, sy), maxy = fmaxf(prevY, sy);
-        if (maxx > -16 && minx < SCREEN_WIDTH + 16 && maxy > -16 && miny < SCREEN_HEIGHT + 16) {
-          if (pass == 0) drawCapsule(backBuf, prevX, prevY, sx, sy, 2.5f, 10.0f, routeGlow, routeGlow);
-          else drawCapsule(backBuf, prevX, prevY, sx, sy, 3.0f, 3.0f, routeCore, routeCore);
-        }
+      const float dx = sx - prevX, dy = sy - prevY;
+      if (i + 1 < sceneCount && dx * dx + dy * dy < skip2) continue;
+      const float minx = fminf(prevX, sx), maxx = fmaxf(prevX, sx);
+      const float miny = fminf(prevY, sy), maxy = fmaxf(prevY, sy);
+      if (maxx > -16 && minx < SCREEN_WIDTH + 16 && maxy > -16 && miny < SCREEN_HEIGHT + 16) {
+        if (pass == 0) drawCapsule(backBuf, prevX, prevY, sx, sy, 2.5f, 6.0f, routeGlow, routeGlow);
+        else drawCapsule(backBuf, prevX, prevY, sx, sy, 3.0f, 3.0f, routeCore, routeCore);
       }
       prevX = sx;
       prevY = sy;
-      havePrev = true;
     }
   }
 
@@ -1611,7 +1645,10 @@ void nav_map_clear(const char* why) {
   scenes[1].count = 0;
   scenes[1].gen = 0;
   sceneCutIndex = 0;
+  sceneCutT = 0.0f;
   cutSceneGen = 0;
+  routeLocked = false;
+  lastCutMs = 0;
   activeBg = 0;
   bgs[0].ready = false;
   bgs[0].pointCount = 0;
