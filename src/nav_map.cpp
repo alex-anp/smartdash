@@ -861,10 +861,10 @@ void drawCapsule(uint16_t* buf, float ax, float ay, float bx, float by,
 void drawArrow(uint16_t* buf, float cx, float cy, uint16_t fillRgb, uint16_t strokeRgb) {
   for (int pass = 0; pass < 2; ++pass) {
     const uint16_t col = pass ? fillRgb : strokeRgb;
-    const float tipY = cy - (pass ? 17.0f : 20.0f);
-    const float baseY = cy + (pass ? 13.5f : 17.0f);
-    const float notchY = cy + (pass ? 2.8f : 4.0f);
-    const float halfW = pass ? 11.5f : 14.5f;
+    const float tipY = cy - (pass ? 15.5f : 20.0f);
+    const float baseY = cy + (pass ? 12.5f : 17.0f);
+    const float notchY = cy + (pass ? 2.5f : 4.0f);
+    const float halfW = pass ? 9.7f : 14.5f;
     int y0 = (int)floorf(tipY), y1 = (int)ceilf(baseY);
     y0 = y0 < 0 ? 0 : y0;
     y1 = y1 >= SCREEN_HEIGHT ? SCREEN_HEIGHT - 1 : y1;

@@ -10,6 +10,7 @@
  */
 #include "ui_internal.h"
 
+#include <math.h>
 #include <string.h>
 
 #include "config.h"
@@ -184,6 +185,57 @@ constexpr int NAV_LINKED_STATUS_Y = 338;
 // Monitor незачем; тап Connect по-прежнему доступен в окне Phone.
 constexpr uint32_t NAV_AUTO_LINK_MS = 5000;
 
+// Один нижний сегмент-подложка под прогрессбаром, остатком и статусом: затемняет
+// пиксели спрайта чёрным с прозрачностью NAV_BACKING_ALPHA (из 32), чтобы текст,
+// полоса прогресса и статус не терялись на карте и фоне. Сегмент доходит до
+// нижнего края экрана и обрезается круглой панелью, поэтому его низ повторяет
+// дугу экрана.
+constexpr int NAV_PANEL_W = 280;
+constexpr int NAV_PANEL_R = 18;
+constexpr int NAV_BACKING_ALPHA = 16;  // 50% чёрного
+
+inline uint16_t navBswap16(uint16_t v) { return (uint16_t)((v >> 8) | (v << 8)); }
+
+inline uint32_t navSpread565(uint16_t c) {
+  return (c | ((uint32_t)c << 16)) & 0x07E0F81F;
+}
+
+// Залить скруглённый прямоугольник чёрным с прозрачностью в буфере цели
+// отрисовки (он хранится в порядке swap565, как буферы спрайтов). Края
+// сглаживаются по расстоянию до границы скругления.
+void draw_nav_backing(int x, int y, int w, int h) {
+  uint16_t* buf = ui::target_buffer();
+  if (!buf || w <= 0 || h <= 0) return;
+  int x0 = x, y0 = y, x1 = x + w, y1 = y + h;
+  if (x0 < 0) x0 = 0;
+  if (y0 < 0) y0 = 0;
+  if (x1 > SCREEN_WIDTH) x1 = SCREEN_WIDTH;
+  if (y1 > SCREEN_HEIGHT) y1 = SCREEN_HEIGHT;
+  if (x0 >= x1 || y0 >= y1) return;
+  const float cx = x + w * 0.5f;
+  const float cy = y + h * 0.5f;
+  const float hw = w * 0.5f;
+  const float hh = h * 0.5f;
+  const float r = fminf((float)NAV_PANEL_R, fminf(hw, hh));
+  for (int py = y0; py < y1; ++py) {
+    const float qy = fabsf(py + 0.5f - cy) - (hh - r);
+    for (int px = x0; px < x1; ++px) {
+      const float qx = fabsf(px + 0.5f - cx) - (hw - r);
+      const float ox = qx > 0.0f ? qx : 0.0f;
+      const float oy = qy > 0.0f ? qy : 0.0f;
+      const float outside = sqrtf(ox * ox + oy * oy) + fminf(fmaxf(qx, qy), 0.0f) - r;
+      const float cover = fminf(fmaxf(0.5f - outside, 0.0f), 1.0f);
+      if (cover <= 0.0f) continue;
+      const int a = (int)(NAV_BACKING_ALPHA * cover + 0.5f);
+      if (a <= 0) continue;
+      uint16_t* cell = buf + py * SCREEN_WIDTH + px;
+      uint32_t v = navSpread565(navBswap16(*cell));
+      v = ((v * (uint32_t)(32 - a)) >> 5) & 0x07E0F81F;
+      *cell = navBswap16((uint16_t)(v | (v >> 16)));
+    }
+  }
+}
+
 // Значок манёвра: синий скруглённый квадрат с белой стрелкой внутри. Стрелки —
 // маски 56x56 по размеру стрелки в значке, рисуются 1:1 без масштабирования.
 constexpr int NAV_BADGE_W = 80;                  // сторона подложки
@@ -332,23 +384,25 @@ void draw_nav_progress(lgfx::LGFX_Device& d, uint8_t progress, bool dim,
 // выключение канала и отключение телефона по-прежнему доступны в окне Phone
 // Monitor, а после NAV_AUTO_LINK_MS на открытом экране Nav канал включается сам.
 //
-// Если телефон прислал фон-карту, она копируется в кадр первой, а весь UI
-// рисуется прозрачным текстом и без чёрных заливок; без фона экран заливается
-// чёрным.
+// Если телефон прислал фон-карту, она копируется в кадр первой, а UI рисуется
+// прозрачным текстом; нижние элементы (остаток, полоса прогресса с процентами
+// и статус телефона) лежат на одном чёрном полупрозрачном нижнем сегменте,
+// чтобы читаться на пёстром фоне. Без фона экран заливается чёрным.
 void draw_nav_screen(const NavView* prev, const NavView& v)
 {
   auto &d = g();
+  const bool bg = v.hasBg || v.hasMap;
 
   // Изменилась только фаза внизу — перерисовываем сегменты, а не кадр.
-  // С векторной картой фазу не трогаем: перерисовка куска затёрла бы карту.
-  if (prev && !v.hasMap && prev->busyPhase >= 0 && v.busyPhase >= 0 &&
+  // С фоном или векторной картой фазу не трогаем: перерисовка куска затёрла бы
+  // карту и подложку под статусом.
+  if (prev && !bg && prev->busyPhase >= 0 && v.busyPhase >= 0 &&
       prev->busyPhase != v.busyPhase && sameNavViewExceptBusy(*prev, v)) {
     drawBusySegmentsOnly(v.busyPhase);
     flushDirty();
     return;
   }
 
-  const bool bg = v.hasBg || v.hasMap;
   if (v.hasMap) {
     // Векторная карта рисует кадр целиком (фон, улицы, маршрут, стрелку).
     // Готовый кадр забирается подменой буфера спрайта — без копирования 252 КБ
@@ -387,6 +441,15 @@ void draw_nav_screen(const NavView* prev, const NavView& v)
   const int remainY = linked ? NAV_LINKED_REMAIN_Y : NAV_REMAIN_Y;
   const int barY = linked ? NAV_LINKED_BAR_Y : NAV_BAR_Y;
   const int statusY = linked ? NAV_LINKED_STATUS_Y : NAV_STATUS_Y;
+
+  // Один нижний сегмент под всем блоком прогресса/остатка/статуса: верх с
+  // отступом над полосой прогресса (или над статусом, когда подсказки нет),
+  // низ уходит за круглый край экрана.
+  if (bg) {
+    const int panelTop = v.haveGuide ? barY - 13 : statusY - 20;
+    draw_nav_backing(SCREEN_CENTER_X - NAV_PANEL_W / 2, panelTop, NAV_PANEL_W,
+                     SCREEN_HEIGHT - panelTop);
+  }
 
   // Пока телефон не подключён, сверху стоят заголовок и слово манёвра с
   // разделителем. С подключённым телефоном служебные строки скрыты.
