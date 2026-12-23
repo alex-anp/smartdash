@@ -17,6 +17,7 @@
 #include "nav_arrows.h"
 #include "nav_bg.h"
 #include "nav_map.h"
+#include "storage.h"
 #include "ui_compositor.h"
 
 namespace ui {
@@ -123,45 +124,45 @@ NavView nav_view(uint32_t now) {
 //        TURN RIGHT                     <- манёвр словом
 //   ────────────────────────────────
 //   ┌──────┐         ┌───┐
-//   │  ↱   │         │042│          <- стрелка манёвра слева, меньшее
-//   └──────┘         └───┘              табло скорости справа
+//   │  ↱   │         │042│          <- стрелка манёвра у левого края,
+//   └──────┘         └───┘              меньшее табло скорости у правого
 //     150 m           km/h           <- расстояние под стрелкой
 //
-//                                    
-//       LEFT 2.4 km                 <- остаток до финиша
+//    To Finish 2.4 km               <- остаток до финиша
 //   ██████████░░░░░░░░░░░░░░  37%   <- прогресс маршрута внизу
 //   ────────────────────────────────
 //              PHONE ON
 //
-// Манёвр и расстояние — самая важная пара в дороге, поэтому они в левой
-// половине и крупно; скорость из пакета навигатора справа, семисегментным
-// рендером, как на Dash и Drag. Верхняя часть поджата вверх, скорость меньше
-// и сдвинута вверх-вправо, а прогресс и остаток стоят подальше вниз: середина
-// экрана остаётся свободной. Статус телефона внизу.
+// Манёвр и расстояние — самая важная пара в дороге, поэтому они у левого края
+// и крупно; скорость из пакета навигатора у правого края, семисегментным
+// рендером, как на Dash и Drag. Обе группы отцентрированы по вертикали
+// относительно оси экрана. Остаток и прогресс стоят внизу, статус телефона под
+// ними.
 
 // Геометрия. Раскладка повторяет компоновку экрана:
-//   заголовок NAV (y=26), манёвр словом (y=54), линия 68,
-//   слева значок манёвра 80x80 (центр x=76, y=118) и расстояние (y=178),
-//   справа табло скорости (центр x=286, y=107) и «km/h» (y=153),
-//   остаток маршрута (y=256), полоса прогресса с процентами (y=274),
+//   заголовок NAV (y=26), манёвр словом Font4 (y=52), линия 68,
+//   слева значок манёвра 80x80 (центр x=56, y=163) и расстояние (y=224),
+//   справа табло скорости (центр x=306, y=167) и «km/h» (y=213),
+//   полоса прогресса с процентами (y=266), остаток «To Finish …» (y=288),
 //   линия 294, статус телефона (y=312), подсказка свайпа (y=338).
 //
 // Верхние строки поджаты: линия 68 короче (240 px), потому что круг на этой
-// высоте уже. Слева значок и расстояние сдвинуты к краю, справа табло меньше
-// (32x56, сегмент 5 px) и поднято к верхнему правому углу. Внизу сначала
-// остаток до финиша, под ним полоса прогресса: на y=280 свободная ширина круга
-// около 300 px, поэтому полоса 170 px с процентами (Font2 без масштаба, до
-// 33 px у «100%») занимает 170+8+33 = 211 и уверенно помещается.
+// высоте уже. Слева значок и расстояние стоят у самого края, справа табло
+// меньше (32x56, сегмент 5 px) и тоже прижато к краю. Обе группы — значок с
+// расстоянием (123…237) и табло с подписью (139…221) — центрированы на
+// y=180. Внизу полоса прогресса, под ней остаток «To Finish …»: полоса 170 px
+// с процентами (Font2 без масштаба, до 33 px у «100%») занимает 170+8+33 = 211
+// и уверенно помещается в круге.
 constexpr int NAV_HEADER_Y = 26;    // заголовок NAV MOD
-constexpr int NAV_MANEUVER_Y = 54;  // строка манёвра словом
-constexpr int NAV_LEFT_CX = 76;     // центр значка и расстояния слева
-constexpr int NAV_RIGHT_CX = 286;   // центр табло скорости справа
-constexpr int NAV_MANEUV_Y = 118;   // центр значка манёвра
-constexpr int NAV_DIST_Y = 178;     // центр строки расстояния до манёвра
-constexpr int NAV_SPEED_Y = 107;    // центр табло скорости
-constexpr int NAV_UNIT_Y = 153;     // подпись km/h под табло
-constexpr int NAV_REMAIN_Y = 256;   // остаток маршрута над полосой
-constexpr int NAV_BAR_Y = 274;      // полоса прогресса в самом низу
+constexpr int NAV_MANEUVER_Y = 52;  // строка манёвра словом
+constexpr int NAV_LEFT_CX = 56;     // центр значка и расстояния у левого края
+constexpr int NAV_RIGHT_CX = 306;   // центр табло скорости у правого края
+constexpr int NAV_MANEUV_Y = 163;   // центр значка манёвра
+constexpr int NAV_DIST_Y = 224;     // центр строки расстояния до манёвра
+constexpr int NAV_SPEED_Y = 167;    // центр табло скорости
+constexpr int NAV_UNIT_Y = 213;     // подпись km/h под табло
+constexpr int NAV_REMAIN_Y = 288;   // остаток маршрута под полосой
+constexpr int NAV_BAR_Y = 266;      // полоса прогресса
 constexpr int NAV_BAR_H = 10;
 constexpr int NAV_BAR_W = 170;
 constexpr int NAV_PCT_GAP = 8;      // зазор между полосой и процентами
@@ -169,6 +170,18 @@ constexpr int NAV_RULE_TOP = 68;    // разделитель под слово�
 constexpr int NAV_RULE_BOTTOM = 294; // разделитель над статусом телефона
 constexpr int NAV_STATUS_Y = 312;
 constexpr int NAV_HINT_Y = 338;
+
+// Подключённый телефон: экран очищается от служебных надписей — заголовка,
+// слова манёвра, подсказки свайпа и разделителей. Статус линка уходит к низу
+// экрана, полоса прогресса и остаток под ней опускаются в освободившееся место.
+constexpr int NAV_LINKED_REMAIN_Y = 312;
+constexpr int NAV_LINKED_BAR_Y = 286;
+constexpr int NAV_LINKED_STATUS_Y = 338;
+
+// Через сколько секунд открытого экрана Nav канал с телефоном включается сам.
+// На экране навигации телефон нужен для подсказки, поэтому ждать свайпа в Phone
+// Monitor незачем; тап Connect по-прежнему доступен в окне Phone.
+constexpr uint32_t NAV_AUTO_LINK_MS = 5000;
 
 // Значок манёвра: синий скруглённый квадрат с белой стрелкой внутри. Стрелки —
 // маски 56x56 по размеру стрелки в значке, рисуются 1:1 без масштабирования.
@@ -234,12 +247,12 @@ void format_nav_dist(uint32_t m, char* out, size_t len)
 }
 
 // Остаток маршрута — та же единица, что у расстояния до манёвра, но с подписью
-// слева, чтобы строка читалась как «осталось всего»: "LEFT 2.4 km".
+// слева, чтобы строка читалась как «осталось всего»: "To Finish 2.4 km".
 void format_nav_remain(uint32_t m, char* out, size_t len)
 {
   char dist[16];
   format_nav_dist(m, dist, sizeof(dist));
-  snprintf(out, len, "LEFT %s", dist);
+  snprintf(out, len, "To Finish %s", dist);
 }
 
 // Подсказка манёвра словом: пакет передаёт только код, а на экране нужно
@@ -295,15 +308,15 @@ void draw_nav_badge(lgfx::LGFX_Device& d, int cx, int cy, const char* const* row
 // «полоса + проценты». Проценты рисуются следом справа и на центр не влияют:
 // иначе при смене разрядности (37% -> 100%) полоса уезжала бы с оси.
 void draw_nav_progress(lgfx::LGFX_Device& d, uint8_t progress, bool dim,
-                       const char* pct, bool overBackground)
+                       const char* pct, bool overBackground, int barY)
 {
   const int barX = SCREEN_CENTER_X - NAV_BAR_W / 2;
-  d.drawRoundRect(barX, NAV_BAR_Y, NAV_BAR_W, NAV_BAR_H, NAV_BAR_H / 2, UI_DIM);
+  d.drawRoundRect(barX, barY, NAV_BAR_W, NAV_BAR_H, NAV_BAR_H / 2, UI_DIM);
   const int innerX = barX + 2;
   const int innerW = NAV_BAR_W - 4;
   const int fillW = innerW * (int)progress / 100;
   if (fillW > 0)
-    d.fillRoundRect(innerX, NAV_BAR_Y + 2, fillW, NAV_BAR_H - 4, (NAV_BAR_H - 4) / 2,
+    d.fillRoundRect(innerX, barY + 2, fillW, NAV_BAR_H - 4, (NAV_BAR_H - 4) / 2,
                     dim ? UI_DIM : TFT_WHITE);
   // Проценты — Font2 без масштаба: их ширина уже посчитана textWidth(), а
   // третий аргумент drawString() — индекс шрифта, а не масштаб (см. расстояние).
@@ -311,16 +324,16 @@ void draw_nav_progress(lgfx::LGFX_Device& d, uint8_t progress, bool dim,
   if (overBackground) d.setTextColor(dim ? UI_DIM : UI_SUBTLE);
   else d.setTextColor(dim ? UI_DIM : UI_SUBTLE, TFT_BLACK);
   d.drawString(pct, barX + NAV_BAR_W + NAV_PCT_GAP + pctW / 2,
-               NAV_BAR_Y + NAV_BAR_H / 2, &fonts::Font2);
+               barY + NAV_BAR_H / 2, &fonts::Font2);
 }
 
-// Экран навигации пассивен: ни подключение, ни отключение телефона отсюда не
-// делаются — только показ подсказки навигатора и статус радио внизу. Управление
-// радио — в окне Phone Monitor.
+// Экран навигации показывает подсказку навигатора и статус радио внизу;
+// выключение канала и отключение телефона по-прежнему доступны в окне Phone
+// Monitor, а после NAV_AUTO_LINK_MS на открытом экране Nav канал включается сам.
 //
 // Если телефон прислал фон-карту, она копируется в кадр первой, а весь UI
-// рисуется прозрачным текстом и без чёрных заливок; без фона экран, как и
-// раньше, заливается чёрным.
+// рисуется прозрачным текстом и без чёрных заливок; без фона экран заливается
+// чёрным.
 void draw_nav_screen(const NavView* prev, const NavView& v)
 {
   auto &d = g();
@@ -369,21 +382,29 @@ void draw_nav_screen(const NavView* prev, const NavView& v)
   const bool linked = v.linked;
   char buf[48];
 
-  // Заголовок как на About и на Drag/Trip: шрифт Font2 size 2, а не крупные
-  // цифры. Слово MOD ставит Nav в один ряд с замерами — экран показывает режим,
-  // а не отдельную величину, и крупный заголовок тут только спорил со стрелкой.
   d.setTextDatum(middle_center);
-  d.setTextColor(TFT_WHITE);
-  d.drawString("NAV MOD", SCREEN_CENTER_X, NAV_HEADER_Y, 2);
+  const int remainY = linked ? NAV_LINKED_REMAIN_Y : NAV_REMAIN_Y;
+  const int barY = linked ? NAV_LINKED_BAR_Y : NAV_BAR_Y;
+  const int statusY = linked ? NAV_LINKED_STATUS_Y : NAV_STATUS_Y;
 
-  // Вторая строка — направление манёвра словом. Она же служит подписью к
-  // стрелке: крупная иконка и мелкое слово повторяют друг друга намеренно —
-  // стрелка читается сразу, слово уточняет разворот и прибытие.
-  if (bg) d.setTextColor(UI_SUBTLE);
-  else d.setTextColor(UI_SUBTLE, TFT_BLACK);
-  d.drawString(v.haveGuide ? nav_maneuver_text(v.maneuver) : "",
-               SCREEN_CENTER_X, NAV_MANEUVER_Y, 2);
-  drawRule(d, NAV_RULE_TOP, 60, 240);
+  // Пока телефон не подключён, сверху стоят заголовок и слово манёвра с
+  // разделителем. С подключённым телефоном служебные строки скрыты.
+  if (!linked) {
+    // Заголовок как на About и на Drag/Trip: шрифт Font2 size 2, а не крупные
+    // цифры. Слово MOD ставит Nav в один ряд с замерами — экран показывает режим,
+    // а не отдельную величину, и крупный заголовок тут только спорил со стрелкой.
+    d.setTextColor(TFT_WHITE);
+    d.drawString("NAV MOD", SCREEN_CENTER_X, NAV_HEADER_Y, 2);
+
+    // Вторая строка — направление манёвра словом. Она же служит подписью к
+    // стрелке: крупная иконка и слово повторяют друг друга намеренно —
+    // стрелка читается сразу, слово уточняет разворот и прибытие.
+    if (bg) d.setTextColor(UI_SUBTLE);
+    else d.setTextColor(UI_SUBTLE, TFT_BLACK);
+    d.drawString(v.haveGuide ? nav_maneuver_text(v.maneuver) : "",
+                 SCREEN_CENTER_X, NAV_MANEUVER_Y, &fonts::Font4);
+    drawRule(d, NAV_RULE_TOP, 60, 240);
+  }
 
   if (v.haveGuide)
   {
@@ -420,10 +441,10 @@ void draw_nav_screen(const NavView* prev, const NavView& v)
     format_nav_remain(v.remain_m, remain, sizeof(remain));
     if (bg) d.setTextColor(main);
     else d.setTextColor(main, TFT_BLACK);
-    d.drawString(remain, SCREEN_CENTER_X, NAV_REMAIN_Y, 2);
+    d.drawString(remain, SCREEN_CENTER_X, remainY, 2);
 
     snprintf(buf, sizeof(buf), "%u%%", (unsigned)v.progress);
-    draw_nav_progress(d, v.progress, v.stale, buf, bg);
+    draw_nav_progress(d, v.progress, v.stale, buf, bg, barY);
   }
   else
   {
@@ -435,11 +456,11 @@ void draw_nav_screen(const NavView* prev, const NavView& v)
     else d.setTextColor(UI_DIM, TFT_BLACK);
     const char* line1 = linked ? "no navigation yet" : "phone not connected";
     const char* line2 = linked ? "start a route in ScooterNav" : "open PHONE to connect";
-    d.drawString(line1, SCREEN_CENTER_X, 168, 2);
-    d.drawString(line2, SCREEN_CENTER_X, 196, 1);
+    d.drawString(line1, SCREEN_CENTER_X, 164, &fonts::Font4);
+    d.drawString(line2, SCREEN_CENTER_X, 196, &fonts::Font2);
   }
 
-  drawRule(d, NAV_RULE_BOTTOM, 60, 240);
+  if (!linked && !v.haveGuide) drawRule(d, NAV_RULE_BOTTOM, 60, 240);
 
   // Статус телефона внизу: два состояния — отключён и подключён. Промежуточные
   // (реклама, подключение) показываются сегментами, пока линк не поднялся.
@@ -449,20 +470,20 @@ void draw_nav_screen(const NavView* prev, const NavView& v)
   if (linked)
   {
     hideBusyLine();
-    d.drawString("PHONE ON", SCREEN_CENTER_X, NAV_STATUS_Y, 2);
+    d.drawString("PHONE ON", SCREEN_CENTER_X, statusY, 2);
   }
   else if (st == LinkStatus::Off)
   {
     hideBusyLine();
-    d.drawString("PHONE OFF", SCREEN_CENTER_X, NAV_STATUS_Y, 2);
+    d.drawString("PHONE OFF", SCREEN_CENTER_X, statusY, 2);
   }
   else
   {
-    drawBusyLine(d, "PHONE", NAV_STATUS_Y, TFT_ORANGE,
+    drawBusyLine(d, "PHONE", statusY, TFT_ORANGE,
                  v.busyPhase < 0 ? 0 : v.busyPhase, !bg);
   }
 
-  drawSwipeHint(d, "SWIPE UP - PHONE", NAV_HINT_Y, UI_DIM, !bg);
+  if (!linked) drawSwipeHint(d, "SWIPE UP - PHONE", NAV_HINT_Y, UI_DIM, !bg);
 
   flush();
 }
@@ -471,13 +492,32 @@ class NavScreen final : public ui::Screen {
  public:
   ui::Id id() const override { return ui::Id::Nav; }
   void invalidate() override { drawnValid_ = false; }
+  void enter(ui::Id) override {
+    navOff_ = false;
+    navOffSince_ = 0;
+  }
   void leave(ui::Id) override {
     // Состояния листания больше нет: экран каждый раз собирается заново по
     // текущей подсказке, а кэш кадра при возврате не нужен.
     drawnValid_ = false;
     built_ = false;
+    navOff_ = false;
+    navOffSince_ = 0;
   }
   void tick(const ui::Frame& f) override {
+    // Открытый экран Nav через NAV_AUTO_LINK_MS сам включает канал с телефоном.
+    // Таймер идёт, только пока канал выключен, и сбрасывается при включении:
+    // повторно просить радио незачем.
+    if (blelink_is_enabled()) {
+      navOff_ = false;
+    } else if (!navOff_) {
+      navOff_ = true;
+      navOffSince_ = f.now;
+    } else if (f.now - navOffSince_ >= NAV_AUTO_LINK_MS) {
+      blelink_set_enabled(true);
+      storage_log("UI nav auto link on");
+      navOff_ = false;
+    }
     // View строится не каждый такт: tick() зовётся сотни раз в секунду, а
     // подсказка меняется не чаще раза в секунду. Дешёвый ключ — версия
     // подсказки (растёт на каждый принятый пакет и на её сброс) и состояние линка.
@@ -532,6 +572,8 @@ class NavScreen final : public ui::Screen {
   LinkStatus status_ = LinkStatus::Off;
   bool linked_ = false;
   uint32_t staleCheckedAt_ = 0;
+  bool navOff_ = false;
+  uint32_t navOffSince_ = 0;
   int8_t busyPhase_ = -1;
 };
 
