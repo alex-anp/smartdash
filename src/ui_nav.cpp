@@ -19,6 +19,7 @@
 #include "nav_map.h"
 #include "storage.h"
 #include "ui_compositor.h"
+#include "web.h"
 
 namespace ui {
 namespace internal {
@@ -514,6 +515,7 @@ class NavScreen final : public ui::Screen {
       navOff_ = true;
       navOffSince_ = f.now;
     } else if (f.now - navOffSince_ >= NAV_AUTO_LINK_MS) {
+      web_set_enabled(false);
       blelink_set_enabled(true);
       storage_log("UI nav auto link on");
       navOff_ = false;

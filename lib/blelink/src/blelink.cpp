@@ -97,10 +97,11 @@ constexpr uint32_t LINK_INDICATE_TIMEOUT_MS = 3000;
 // ---------- Кольца ----------
 constexpr size_t CMD_RING = 8;
 constexpr size_t EVT_RING = 8;
-// Чанков в кольце IMG: при MTU 23 телефон шлёт по ~19 байт, и даже сцена в
-// 600 байт — это 30+ чанков подряд; запас должен покрывать всплеск между
-// тактами UI, иначе чанки теряются (img dropped).
-constexpr size_t IMG_RING = 64;
+// Кольцо чанков IMG — байтовое: каждая запись [len:2][payload]. Так мелкие
+// чанки при MTU 23 (~19 байт) помещаются сотнями, а крупные (до 512 байт)
+// десятками, при этом внутренняя DRAM не тратится на неиспользуемый хвост
+// фиксированного слота. 8 КБ оставляет место Wi-Fi-стеку при включении точки.
+constexpr size_t IMG_RING_BYTES = 8 * 1024;
 
 SemaphoreHandle_t cmdMutex = nullptr;
 // На байт больше строки: место под завершающий ноль, иначе запись ровно в
@@ -114,17 +115,31 @@ char evtRing[EVT_RING][BLELINK_TEXT_MAX + 1];
 volatile size_t evtWrite = 0;
 volatile size_t evtRead = 0;
 
-// Кольцо чанков IMG в внутренней DRAM: 64 × 512 = 32 КБ. PSRAM здесь нельзя:
-// колбэк BLE-хоста пишет в кольцо асинхронно с записью во флеш из других задач,
-// а во время записи во флеш кэш PSRAM выключается. Выделяется при инициализации.
+// Кольцо чанков IMG в внутренней DRAM: 8 КБ. PSRAM здесь нельзя: колбэк
+// BLE-хоста пишет в кольцо асинхронно с записью во флеш из других задач, а во
+// время записи во флеш кэш PSRAM выключается. Выделяется при инициализации.
 // У кольца один писатель (колбэк BLE-хоста) и один читатель (UI-задача),
-// поэтому индексы атомарные, без мьютекса: мьютекс с нулевым ожиданием в
-// колбэке терял бы чанк при одновременном чтении из UI и обрывал бы приём
-// всей сцены.
+// поэтому байтовые индексы атомарные, без мьютекса: мьютекс с нулевым
+// ожиданием в колбэке терял бы чанк при одновременном чтении из UI и обрывал
+// бы приём всей сцены. Один байт остаётся пустым, чтобы отличить полное
+// кольцо от пустого.
 uint8_t* imgRing = nullptr;
-uint16_t* imgRingLen = nullptr;
 std::atomic<size_t> imgWrite{0};
 std::atomic<size_t> imgRead{0};
+
+void imgRingPut(size_t& pos, const uint8_t* src, size_t len) {
+  const size_t first = len < IMG_RING_BYTES - pos ? len : IMG_RING_BYTES - pos;
+  memcpy(imgRing + pos, src, first);
+  if (len > first) memcpy(imgRing, src + first, len - first);
+  pos = (pos + len) % IMG_RING_BYTES;
+}
+
+void imgRingGet(size_t& pos, uint8_t* dst, size_t len) {
+  const size_t first = len < IMG_RING_BYTES - pos ? len : IMG_RING_BYTES - pos;
+  memcpy(dst, imgRing + pos, first);
+  if (len > first) memcpy(dst + first, imgRing, len - first);
+  pos = (pos + len) % IMG_RING_BYTES;
+}
 
 // Снимок состояния для чтения STATE и для blelink_get_info(): меняется из
 // двух задач, поэтому под мьютексом. Счётчики отдельно — у каждого один
@@ -323,19 +338,22 @@ void ImgCharacteristic::writeEvent(const uint8_t* val, uint16_t len, NimBLEConnI
     imgDropped++;
     return;
   }
-  if (!imgRing || !imgRingLen) {
+  if (!imgRing) {
     imgDropped++;
     return;
   }
   const size_t w = imgWrite.load(std::memory_order_relaxed);
-  const size_t next = (w + 1) % IMG_RING;
-  if (next == imgRead.load(std::memory_order_acquire)) {
+  const size_t r = imgRead.load(std::memory_order_acquire);
+  const size_t freeBytes = (r + IMG_RING_BYTES - w - 1) % IMG_RING_BYTES;
+  if (freeBytes < len + 2) {
     imgDropped++;
     return;
   }
-  memcpy(imgRing + w * BLELINK_IMG_CHUNK_MAX, val, len);
-  imgRingLen[w] = len;
-  imgWrite.store(next, std::memory_order_release);
+  const uint8_t hdr[2] = {(uint8_t)(len & 0xFF), (uint8_t)(len >> 8)};
+  size_t pos = w;
+  imgRingPut(pos, hdr, sizeof(hdr));
+  imgRingPut(pos, val, len);
+  imgWrite.store(pos, std::memory_order_release);
   imgChunks++;
 }
 
@@ -915,18 +933,10 @@ void blelink_init(BleLinkHost* h) {
   cmdMutex = xSemaphoreCreateMutex();
   evtMutex = xSemaphoreCreateMutex();
   infoMutex = xSemaphoreCreateMutex();
-  if (!imgRing || !imgRingLen) {
+  if (!imgRing) {
     imgRing = static_cast<uint8_t*>(
-        heap_caps_malloc(IMG_RING * BLELINK_IMG_CHUNK_MAX, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
-    imgRingLen = static_cast<uint16_t*>(
-        heap_caps_malloc(IMG_RING * sizeof(uint16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
-    if (!imgRing || !imgRingLen) {
-      if (imgRing) heap_caps_free(imgRing);
-      if (imgRingLen) heap_caps_free(imgRingLen);
-      imgRing = nullptr;
-      imgRingLen = nullptr;
-      alog("LINK no memory for img ring");
-    }
+        heap_caps_malloc(IMG_RING_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    if (!imgRing) alog("LINK no memory for img ring");
   }
   copyText(stateText, sizeof(stateText), "idle");
 
@@ -1107,16 +1117,23 @@ bool blelink_inject_command(const char* text) {
 }
 
 bool blelink_take_img_chunk(uint8_t* dst, size_t cap, size_t* outLen) {
-  if (!dst || cap < 4 || !imgRing || !imgRingLen) return false;
+  if (!dst || cap < 4 || !imgRing) return false;
   const size_t r = imgRead.load(std::memory_order_relaxed);
   if (r == imgWrite.load(std::memory_order_acquire)) return false;
-  const size_t len = imgRingLen[r];
+  size_t pos = r;
+  uint8_t hdr[2] = {0, 0};
+  imgRingGet(pos, hdr, sizeof(hdr));
+  const size_t len = (size_t)hdr[0] | ((size_t)hdr[1] << 8);
   bool got = false;
-  if (len <= cap) {
-    memcpy(dst, imgRing + r * BLELINK_IMG_CHUNK_MAX, len);
-    if (outLen) *outLen = len;
-    got = true;
+  if (len > 0 && len <= BLELINK_IMG_CHUNK_MAX) {
+    if (len <= cap) {
+      imgRingGet(pos, dst, len);
+      if (outLen) *outLen = len;
+      got = true;
+    } else {
+      pos = (pos + len) % IMG_RING_BYTES;
+    }
   }
-  imgRead.store((r + 1) % IMG_RING, std::memory_order_release);
+  imgRead.store(pos, std::memory_order_release);
   return got;
 }

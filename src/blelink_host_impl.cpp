@@ -12,10 +12,14 @@
 #include "config.h"
 #include "elm327.h"
 #include "storage.h"
+#include "web.h"
 
 void BleLinkHostImpl::radioAcquire() { elm_set_paused(true); }
 void BleLinkHostImpl::radioRelease() { elm_set_paused(false); }
-bool BleLinkHostImpl::radioReady() { return elm_is_paused(); }
+// Пока поднимается или уже поднята точка доступа, канал ждёт: радио у Wi-Fi.
+bool BleLinkHostImpl::radioReady() {
+  return elm_is_paused() && !web_is_enabled() && !web_is_busy();
+}
 
 void BleLinkHostImpl::log(const char* fmt, va_list args) { storage_log_v(fmt, args); }
 

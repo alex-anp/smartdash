@@ -20,6 +20,7 @@
 
 #include "blelink.h"
 #include "link_cmds.h"
+#include "web.h"
 
 namespace {
 
@@ -103,6 +104,7 @@ bool blelink_cli_handle_line(const char* line) {
     return true;
   }
   if (strcmp(arg, "on") == 0) {
+    web_set_enabled(false);
     blelink_set_enabled(true);
     console("%s\r\n", "LINK: mode on (waiting for radio)");
     return true;

@@ -11,6 +11,7 @@
  * и не блокировать запись новых событий.
  */
 #include "web.h"
+#include "blelink.h"
 #include "config.h"
 #include "elm327.h"
 #include "fuel_model.h"
@@ -22,6 +23,7 @@
 #include <WiFi.h>
 #include <WebServer.h>
 #include <DNSServer.h>
+#include <esp_heap_caps.h>
 #include <esp_random.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -45,6 +47,11 @@ static volatile bool webRan = false;
 static volatile bool webWanted = false;
 static volatile bool webWasRunning = false;
 static TaskHandle_t webTask = nullptr;
+// Переключение, заказанное во время текущей операции: применится после неё.
+// Нужно, когда включение канала с телефоном отменяет ещё идущий подъём AP
+// или наоборот.
+static volatile bool webNextSet = false;
+static volatile bool webNextEnabled = false;
 
 String web_ap_ssid() {
   // Суффикс для конкретного устройства, например SmartDash-A1B2C3D4.
@@ -1014,20 +1021,38 @@ void handle_settings_post() {
 static void applyRadio(bool enable, bool wasRunning) {
   bool actual = enable;
   if (enable && !wasRunning) {
-    WiFi.mode(WIFI_AP);
-    if (!WiFi.softAP(web_ap_ssid().c_str(), WIFI_AP_PASS)) {
+    // Точка доступа и канал с телефоном не работают одновременно: канал должен
+    // освободить радио и завершить рекламу до инициализации Wi-Fi.
+    if (blelink_is_enabled() || blelink_status() != LinkStatus::Off) {
+      blelink_set_enabled(false);
+      for (int i = 0; i < 200 && blelink_status() != LinkStatus::Off; ++i)
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+    // Свободная внутренняя DRAM важна при первом подъёме радио: Wi-Fi-стек
+    // выделяет буферы из внутренней RAM, а не из PSRAM. Пустая причина отказа
+    // без этой записи не видна: softAP() возвращает только false.
+    const uint32_t heapBefore = (uint32_t)heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    const char* fail = nullptr;
+    if (!WiFi.mode(WIFI_AP)) {
       actual = false;
+      fail = "mode";
+    } else if (!WiFi.softAP(web_ap_ssid().c_str(), WIFI_AP_PASS)) {
+      actual = false;
+      fail = "softAP";
     } else {
       // "*" — catch-all: любые домены из проверок интернета резолвятся в IP AP.
       // Обработка пакетов идёт в AsyncUDP сама, web_loop() её не опрашивает.
       const IPAddress ip = WiFi.softAPIP();
       if (!dnsServer.start(53, "*", ip)) {
         actual = false;
+        fail = "dns";
       } else {
         server.begin();
       }
     }
     if (!actual) {
+      storage_log("WEB enable failed at %s heap=%u B", fail ? fail : "?",
+                  (unsigned)heapBefore);
       server.stop();
       dnsServer.stop();
       WiFi.softAPdisconnect(true);
@@ -1182,9 +1207,13 @@ void web_init() {
 static void webApplyResult();  // объявление: определена ниже, рядом с web_loop()
 
 void web_set_enabled(bool enabled) {
-  // Предыдущая операция ещё не закончилась — новая кнопка просто игнорируется,
-  // экран About показывает промежуточное состояние.
-  if (webBusy) return;
+  // Предыдущая операция ещё не закончилась — запоминаем новый заказ, он
+  // применится сразу после завершения текущей (см. web_loop()).
+  if (webBusy) {
+    webNextSet = true;
+    webNextEnabled = enabled;
+    return;
+  }
   if (enabled == webRunning) {
     // Радио уже в нужном состоянии: остаётся только рассинхронизация флага.
     if (gSettings.webEnabled != enabled) {
@@ -1194,6 +1223,12 @@ void web_set_enabled(bool enabled) {
     return;
   }
 
+  // Точка доступа и канал с телефоном делят радио: при включении WEB канал
+  // выключается, а поиск адаптера придерживается сразу, до подъёма AP.
+  if (enabled) {
+    elm_set_scan_hold(true);
+    if (blelink_is_enabled() || blelink_status() != LinkStatus::Off) blelink_set_enabled(false);
+  }
   webWanted = enabled;
   webWasRunning = webRunning;
   webDone = false;
@@ -1243,6 +1278,10 @@ void web_loop() {
   if (webDone) {
     webDone = false;
     webApplyResult();
+  }
+  if (!webBusy && webNextSet) {
+    webNextSet = false;
+    web_set_enabled(webNextEnabled);
   }
   // Пока worker переключает радио, handleClient() трогать нельзя: server ещё не
   // begin() или уже stop()'нут.

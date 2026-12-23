@@ -15,6 +15,7 @@
 #include "blelink.h"
 #include "config.h"
 #include "ui_compositor.h"
+#include "web.h"
 
 namespace ui {
 namespace internal {
@@ -252,7 +253,9 @@ class PhoneScreen final : public ui::Screen {
 // новый режим в view.
 void phone_tap(int32_t x, int32_t y) {
   if (!PHONE_BTN.contains(x, y)) return;
-  blelink_set_enabled(!blelink_is_enabled());
+  const bool enable = !blelink_is_enabled();
+  if (enable) web_set_enabled(false);
+  blelink_set_enabled(enable);
   ui::screen_for(ui::Id::PhoneConnect).invalidate();
 }
 
