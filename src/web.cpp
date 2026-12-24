@@ -896,8 +896,8 @@ String settingsPage(bool saved) {
 
   p += "<fieldset><legend>Navigation</legend>";
   {
-    static const char* const themeNames[SETTINGS_NAV_THEME_COUNT] = {"Classic", "Blue",
-                                                                      "Gray"};
+    static const char* const themeNames[SETTINGS_NAV_THEME_COUNT] = {
+        "Classic", "Blue", "Gray", "Pink"};
     SelectOption opts[SETTINGS_NAV_THEME_COUNT];
     for (int i = 0; i < SETTINGS_NAV_THEME_COUNT; i++)
       opts[i] = {SETTINGS_NAV_THEME[i], themeNames[i]};

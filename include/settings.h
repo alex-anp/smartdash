@@ -38,8 +38,8 @@ constexpr int SETTINGS_BRIGHTNESS_COUNT = sizeof(SETTINGS_BRIGHTNESS) / sizeof(i
 
 // Фиксированный список тем векторной карты экрана Nav. Индексы совпадают с
 // палитрами в src/nav_map.cpp: 0 — классическая, 1 — синяя по референсу,
-// 2 — серая по второму референсу.
-constexpr int SETTINGS_NAV_THEME[] = {0, 1, 2};
+// 2 — серая по второму референсу, 3 — розовая по третьему референсу.
+constexpr int SETTINGS_NAV_THEME[] = {0, 1, 2, 3};
 constexpr int SETTINGS_NAV_THEME_COUNT = sizeof(SETTINGS_NAV_THEME) / sizeof(int);
 
 struct Settings {

@@ -943,7 +943,8 @@ void drawBuildingPolygon(uint16_t* buf, const float* xs, const float* ys, int n,
 
 // Палитра темы векторной карты. Индекс — значение настройки navTheme
 // (SETTINGS_NAV_THEME в include/settings.h): 0 — классическая, 1 — синяя по
-// референсу, 2 — серая по второму референсу.
+// референсу, 2 — серая по второму референсу, 3 — розовая по третьему
+// референсу.
 struct MapTheme {
   uint32_t background;
   uint32_t buildingFill;
@@ -956,22 +957,29 @@ struct MapTheme {
   uint32_t destination;
   uint32_t arrowFill;
   uint32_t arrowStroke;
+  uint32_t arrowCircleColor;
+  bool arrowCircle;
 };
 
 const MapTheme kThemes[] = {
     // Классическая: тёмно-синий фон, синие улицы, салатовый маршрут, белая
     // стрелка с тёмной обводкой.
     {0x0A1838, 0x0E1F36, 0x1E3E62, 0x4A9BE8, 0x2F6FA8, 0x1E4668,
-     0xA6FF3D, 0x96FF3C, 0xA6FF3D, 0xFFFFFF, 0x020816},
+     0xA6FF3D, 0x96FF3C, 0xA6FF3D, 0xFFFFFF, 0x020816, 0x000000, false},
     // Синяя по референсу: серо-синий фон, светлые здания, тёмные улицы,
     // голубой маршрут, голубая стрелка с белой обводкой.
     {0x3B4E6C, 0x4C6987, 0x33445A, 0x2E3442, 0x303B4D, 0x344357,
-     0x0D8CF5, 0x1479D0, 0x0D8CF5, 0x0D8CF5, 0xFFFFFF},
+     0x0D8CF5, 0x1479D0, 0x0D8CF5, 0x0D8CF5, 0xFFFFFF, 0x000000, false},
     // Серая по второму референсу: тёмно-серый фон, более тёмные здания,
     // светлые серые крупные улицы, серо-голубые обычные, зелёный маршрут,
     // белая стрелка с серой обводкой.
     {0x4B4B4B, 0x3E3E44, 0x5A5A60, 0x8A8A8A, 0x6E7778, 0x5C6668,
-     0x34C400, 0x2EA800, 0x34C400, 0xFFFFFF, 0x9E9E9E},
+     0x34C400, 0x2EA800, 0x34C400, 0xFFFFFF, 0x9E9E9E, 0x000000, false},
+    // Розовая по третьему референсу: светлый серо-розовый фон, серые здания,
+    // серо-голубые улицы, розовый маршрут со светлым ореолом, белая стрелка
+    // в чёрном круге.
+    {0xA8A0A0, 0x908A8E, 0x7E7A80, 0x858B99, 0x95929A, 0x9D989C,
+     0xF06CB8, 0xF8C8E4, 0xF06CB8, 0xFFFFFF, 0x000000, 0x000000, true},
 };
 constexpr uint8_t NAV_THEME_COUNT = sizeof(kThemes) / sizeof(kThemes[0]);
 
@@ -1417,6 +1425,18 @@ bool renderFrame(const MapSnapshot& snap) {
     }
   }
 
+  if (theme.arrowCircle) {
+    const uint16_t circle = rgb565(theme.arrowCircleColor);
+    const float r = 21.0f;
+    const int y0 = (int)floorf(CURSOR_Y - r), y1 = (int)ceilf(CURSOR_Y + r);
+    for (int y = y0; y <= y1; ++y) {
+      for (int x = y0; x <= y1; ++x) {
+        const float dx = x + 0.5f - CURSOR_X;
+        const float dy = y + 0.5f - CURSOR_Y;
+        if (dx * dx + dy * dy <= r * r) setPixelSafe(backBuf, x, y, circle, 32);
+      }
+    }
+  }
   drawArrow(backBuf, CURSOR_X, CURSOR_Y, rgb565(theme.arrowFill),
             rgb565(theme.arrowStroke));
   const uint32_t ts5 = micros();
