@@ -18,6 +18,7 @@
 #include "nav_arrows.h"
 #include "nav_bg.h"
 #include "nav_map.h"
+#include "settings.h"
 #include "storage.h"
 #include "ui_compositor.h"
 #include "web.h"
@@ -49,6 +50,7 @@ struct NavView {
   bool stale = false;  // пакет давно не обновлялся: цифры гаснут до серого
   bool hasBg = false;  // есть фон-карта с телефона
   bool hasMap = false;  // есть векторная карта (сцена + поза)
+  uint8_t theme = 0;    // тема векторной карты (значение navTheme)
   uint32_t bgVersion = 0;  // версия фона: меняется — кадр перерисовывается целиком
   uint32_t mapVersion = 0;  // версия векторной карты
 };
@@ -56,7 +58,7 @@ struct NavView {
 bool sameNavViewExceptBusy(const NavView& a, const NavView& b) {
   if (a.status != b.status || a.linked != b.linked || a.haveGuide != b.haveGuide ||
       a.stale != b.stale || a.hasBg != b.hasBg || a.bgVersion != b.bgVersion ||
-      a.hasMap != b.hasMap || a.mapVersion != b.mapVersion)
+      a.hasMap != b.hasMap || a.mapVersion != b.mapVersion || a.theme != b.theme)
     return false;
   if (a.haveGuide &&
       (a.maneuver != b.maneuver || a.dist_m != b.dist_m || a.speed != b.speed ||
@@ -80,6 +82,12 @@ bool sameNavView(const NavView& a, const NavView& b) {
 // серый цвет здесь страхует только от «приложение умерло молча».
 constexpr uint32_t NAV_STALE_MS = 45000;
 
+// Минимальный интервал между полными перерисовками кадра карты в UI-задаче.
+// Рендер открывает новый кадр ~20 раз в секунду, а полный вывод спрайта
+// занимает заметную часть времени UI; 60 мс (~16 кадров/с) оставляет окна
+// для разбора очереди тача и жестов.
+constexpr uint32_t NAV_MAP_FRAME_MS = 60;
+
 // Собрать view экрана навигации. Разбор NV|-пакета живёт в src/nav.cpp: экран
 // только копирует готовые поля. Нет пакета — нет подсказки: показывать вместо
 // неё произвольную строку канала нельзя, иначе чужие команды проскакивают на
@@ -97,6 +105,7 @@ NavView nav_view(uint32_t now) {
   v.bgVersion = nav_bg_version();
   v.hasMap = nav_map_available();
   v.mapVersion = nav_map_version();
+  v.theme = (uint8_t)gSettings.navTheme;
 
   NavGuidance g = {};
   if (nav_get(g)) {
@@ -201,8 +210,9 @@ inline uint32_t navSpread565(uint16_t c) {
 }
 
 // Залить скруглённый прямоугольник чёрным с прозрачностью в буфере цели
-// отрисовки (он хранится в порядке swap565, как буферы спрайтов). Края
-// сглаживаются по расстоянию до границы скругления.
+// отрисовки (он хранится в порядке swap565, как буферы спрайтов). Внутри
+// строки заливка сплошная, сглаживание считается только на краях скругления:
+// так подложка рисуется без sqrtf на каждый пиксель.
 void draw_nav_backing(int x, int y, int w, int h) {
   uint16_t* buf = ui::target_buffer();
   if (!buf || w <= 0 || h <= 0) return;
@@ -219,16 +229,23 @@ void draw_nav_backing(int x, int y, int w, int h) {
   const float r = fminf((float)NAV_PANEL_R, fminf(hw, hh));
   for (int py = y0; py < y1; ++py) {
     const float qy = fabsf(py + 0.5f - cy) - (hh - r);
-    for (int px = x0; px < x1; ++px) {
-      const float qx = fabsf(px + 0.5f - cx) - (hw - r);
-      const float ox = qx > 0.0f ? qx : 0.0f;
-      const float oy = qy > 0.0f ? qy : 0.0f;
-      const float outside = sqrtf(ox * ox + oy * oy) + fminf(fmaxf(qx, qy), 0.0f) - r;
-      const float cover = fminf(fmaxf(0.5f - outside, 0.0f), 1.0f);
+    if (qy >= r) continue;
+    float half = hw;
+    if (qy > 0.0f) half = (hw - r) + sqrtf(fmaxf(r * r - qy * qy, 0.0f));
+    const float left = cx - half;
+    const float right = cx + half;
+    int xa = (int)floorf(left) - 1;
+    int xb = (int)ceilf(right) + 1;
+    if (xa < x0) xa = x0;
+    if (xb > x1) xb = x1;
+    uint16_t* row = buf + py * SCREEN_WIDTH;
+    for (int px = xa; px < xb; ++px) {
+      const float cover =
+          fminf(fminf((float)(px + 1) - left, right - (float)px), 1.0f);
       if (cover <= 0.0f) continue;
       const int a = (int)(NAV_BACKING_ALPHA * cover + 0.5f);
       if (a <= 0) continue;
-      uint16_t* cell = buf + py * SCREEN_WIDTH + px;
+      uint16_t* cell = row + px;
       uint32_t v = navSpread565(navBswap16(*cell));
       v = ((v * (uint32_t)(32 - a)) >> 5) & 0x07E0F81F;
       *cell = navBswap16((uint16_t)(v | (v >> 16)));
@@ -522,6 +539,14 @@ void draw_nav_screen(const NavView* prev, const NavView& v)
     const char* line2 = linked ? "start a route in ScooterNav" : "open PHONE to connect";
     d.drawString(line1, SCREEN_CENTER_X, 164, &fonts::Font4);
     d.drawString(line2, SCREEN_CENTER_X, 196, &fonts::Font2);
+    if (!linked) {
+      char themeLine[32];
+      snprintf(themeLine, sizeof(themeLine), "THEME: %s",
+               settings_nav_theme_name(v.theme));
+      if (bg) d.setTextColor(UI_LABEL);
+      else d.setTextColor(UI_LABEL, TFT_BLACK);
+      d.drawString(themeLine, SCREEN_CENTER_X, 222, &fonts::Font2);
+    }
   }
 
   if (!linked && !v.haveGuide) drawRule(d, NAV_RULE_BOTTOM, 60, 240);
@@ -556,9 +581,25 @@ class NavScreen final : public ui::Screen {
  public:
   ui::Id id() const override { return ui::Id::Nav; }
   void invalidate() override { drawnValid_ = false; }
+  // Двойной тап по экрану Nav переключает тему векторной карты по кругу.
+  bool doubleTap(int32_t) override {
+    int cur = 0;
+    for (int i = 0; i < SETTINGS_NAV_THEME_COUNT; i++)
+      if (SETTINGS_NAV_THEME[i] == gSettings.navTheme) {
+        cur = i;
+        break;
+      }
+    cur = (cur + 1) % SETTINGS_NAV_THEME_COUNT;
+    gSettings.navTheme = SETTINGS_NAV_THEME[cur];
+    settings_save();
+    nav_map_set_theme((uint8_t)gSettings.navTheme);
+    storage_log("UI nav theme %s", settings_nav_theme_name(gSettings.navTheme));
+    return true;
+  }
   void enter(ui::Id) override {
     navOff_ = false;
     navOffSince_ = 0;
+    mapShownAt_ = 0;
   }
   void leave(ui::Id) override {
     // Состояния листания больше нет: экран каждый раз собирается заново по
@@ -567,6 +608,7 @@ class NavScreen final : public ui::Screen {
     built_ = false;
     navOff_ = false;
     navOffSince_ = 0;
+    mapShownAt_ = 0;
   }
   void tick(const ui::Frame& f) override {
     // Открытый экран Nav через NAV_AUTO_LINK_MS возвращает радио телефону:
@@ -594,7 +636,12 @@ class NavScreen final : public ui::Screen {
     const bool linked = blelink_get_info(info) && info.connected;
     const uint32_t gver = nav_version();
     const uint32_t bgver = nav_bg_version();
-    const uint32_t mapver = nav_map_available() ? nav_map_version() : 0;
+    uint32_t mapver = nav_map_available() ? nav_map_version() : 0;
+    if (built_ && mapver != 0 && mapVer_ != 0 && mapver != mapVer_ &&
+        (int32_t)(f.now - mapShownAt_) < (int32_t)NAV_MAP_FRAME_MS) {
+      mapver = mapVer_;
+    }
+    const uint8_t theme = (uint8_t)gSettings.navTheme;
     // Фаза сегментов меняется сама по времени, поэтому её тоже надо заметить,
     // иначе «PHONE» замрёт. Сама фаза — дешёвое поле: если изменилась только
     // она, копировать поля подсказки заново незачем.
@@ -605,7 +652,7 @@ class NavScreen final : public ui::Screen {
     // drawn_ тогда само заметит переход «живое → устаревшее».
     const bool staleTick = (f.now - staleCheckedAt_) >= NAV_STALE_MS / 8;
     if (built_ && !staleTick && gver == guideVer_ && st == status_ && linked == linked_ &&
-        bgver == bgVer_ && mapver == mapVer_) {
+        bgver == bgVer_ && mapver == mapVer_ && theme == theme_) {
       view_.busyPhase = phase;
       busyPhase_ = phase;
       return;
@@ -615,7 +662,9 @@ class NavScreen final : public ui::Screen {
     built_ = true;
     guideVer_ = gver;
     bgVer_ = bgver;
+    if (mapver != mapVer_ && mapver != 0) mapShownAt_ = f.now;
     mapVer_ = mapver;
+    theme_ = theme;
     status_ = st;
     linked_ = linked;
     busyPhase_ = phase;
@@ -637,6 +686,8 @@ class NavScreen final : public ui::Screen {
   uint32_t guideVer_ = 0;
   uint32_t bgVer_ = 0;
   uint32_t mapVer_ = 0;
+  uint32_t mapShownAt_ = 0;
+  uint8_t theme_ = 0xFF;
   LinkStatus status_ = LinkStatus::Off;
   bool linked_ = false;
   uint32_t staleCheckedAt_ = 0;

@@ -10,6 +10,8 @@
  */
 #include "ui.h"
 
+#include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
 #include <math.h>
 #include <string.h>
 
@@ -239,25 +241,42 @@ void handle_tap(int32_t x, int32_t y) {
   }
 }
 
-// Опрос CST816S. Свайп >=60 px за 1 с:
-//   вверх с Dash — ELM Monitor, вниз с Dash — About;
-//   вверх с Nav — Phone Monitor, вниз с Nav — About;
-//   вниз с ELM Monitor и Phone Monitor — назад, вверх с About — туда, откуда
-//   его открыли (Dash или Nav);
-//   влево — вперёд по карусели доступных экранов, вправо — назад.
-//   На Trip/Drag/Diag вертикальные свайпы игнорируются, на модалках карусели нет.
-// Диагонали — тоже.
-void poll_touch() {
-  int32_t x = 0, y = 0;
-  uint_fast8_t count = display_get().getTouch(&x, &y);
+// Сырые отсчёты CST816S читает отдельная задача с приоритетом выше UI: так
+// короткий тап или свайп попадает в очередь, даже когда UI-задача занята
+// полным кадром карты. poll_touch() разбирает очередь в UI-задаче.
+struct TouchSample {
+  int16_t x, y;
+  uint32_t ms;
+  bool down;
+};
+constexpr int TOUCH_QUEUE_LEN = 48;
+QueueHandle_t touchQueue = nullptr;
 
-  if (count > 0) {
+void touchTask(void*) {
+  for (;;) {
+    int32_t x = 0, y = 0;
+    const uint_fast8_t count = display_get().getTouch(&x, &y);
+    TouchSample s;
+    s.x = (int16_t)x;
+    s.y = (int16_t)y;
+    s.ms = millis();
+    s.down = count > 0;
+    xQueueSend(touchQueue, &s, 0);
+    vTaskDelay(pdMS_TO_TICKS(4));
+  }
+}
+
+// Разобрать один отсчёт тача. Время берётся из отсчёта, а не из текущего
+// millis(): при задержке UI длительность тапа и пауза двойного тапа остаются
+// реальными.
+void process_touch_sample(bool down, int32_t x, int32_t y, uint32_t now) {
+  if (down) {
     if (!touch.pressed) {
       touch.pressed = true;
       touch.swipeHandled = false;
       touch.startX = x;
       touch.startY = y;
-      touch.startedAt = millis();
+      touch.startedAt = now;
     }
     touch.x = x;
     touch.y = y;
@@ -269,7 +288,6 @@ void poll_touch() {
       int32_t dy = y - touch.startY;
       int32_t adx = dx < 0 ? -dx : dx;
       int32_t ady = dy < 0 ? -dy : dy;
-      uint32_t now = millis();
       // Новый переход не начинается, пока кадр едет: задний спрайт сейчас
       // наполовину виден, и подготовка в него была бы видна глазом.
       if (now - touch.startedAt < 1000 && now - touch.lastClick > 150 &&
@@ -337,7 +355,6 @@ void poll_touch() {
 
   if (touch.swipeHandled) return;
 
-  uint32_t now = millis();
   int32_t dx = touch.x - touch.startX;
   int32_t dy = touch.y - touch.startY;
   int32_t adx = dx < 0 ? -dx : dx;
@@ -345,10 +362,13 @@ void poll_touch() {
 
   const bool isTap = now - touch.startedAt < 800 && adx < TAP_MAX_SHIFT &&
                      ady < TAP_MAX_SHIFT;
-  // Двойной тап распознаётся по паре подряд идущих тапов не дальше 400 мс и
-  // в той же половине экрана. Серию собирает только Drag (сброс замера): на
-  // остальных экранах тап одиночный.
+  // Двойной тап распознаётся по паре подряд идущих тапов не дальше 400 мс.
+  // Серию собирают Drag (сброс замера) и Nav (смена темы карты): на остальных
+  // экранах тап одиночный.
   const bool secondTap = touch.lastTapAt && now - touch.lastTapAt <= 400;
+  const bool doubleTapScreen =
+      (SMARTDASH_FEATURE_SPORT && screen() == ui::Id::Drag) ||
+      (SMARTDASH_FEATURE_NAV && screen() == ui::Id::Nav);
   // Удержание на Trip. Сброс выполняется на отпускании, а не в момент порога:
   // так палец сначала видит подсказку RELEASE NOW, а увести палец в сторону до
   // отпускания — значит передумать. Условие пересчитывается по конечному
@@ -364,23 +384,48 @@ void poll_touch() {
     trip_reset_run();
     return;
   }
-  if (isTap && screen() != ui::Id::Drag) touch.lastTapAt = 0;
-  if (isTap && screen() == ui::Id::Drag && secondTap) {
-    // Второй тап за 400 мс — сброс замера. Третий не продолжает серию.
+#endif
+  if (isTap && !doubleTapScreen) touch.lastTapAt = 0;
+  if (isTap && doubleTapScreen && secondTap) {
+    // Второй тап за 400 мс; третий не продолжает серию.
     touch.lastTapAt = 0;
     touch.lastClick = now;
-    SD_LOGln("[UI] drag reset (double tap)");
-    drag_reset_run();
-    return;
-  }
-#else
-  if (isTap) touch.lastTapAt = 0;
+#if SMARTDASH_FEATURE_SPORT
+    if (screen() == ui::Id::Drag) {
+      SD_LOGln("[UI] drag reset (double tap)");
+      drag_reset_run();
+      return;
+    }
 #endif
+#if SMARTDASH_FEATURE_NAV
+    if (screen() == ui::Id::Nav) {
+      SD_LOGln("[UI] nav theme next (double tap)");
+      screen_for(ui::Id::Nav).doubleTap(touch.x);
+      return;
+    }
+#endif
+  }
   if (isTap) touch.lastTapAt = now;
   if (isTap && now - touch.lastClick > 250) {
     touch.lastClick = now;
     SD_LOG("[UI] tap %d,%d\n", (int)touch.x, (int)touch.y);
     handle_tap(touch.x, touch.y);
+  }
+}
+
+// Разобрать накопленные отсчёты тача. Если отдельной задачи нет (не удалось
+// создать), читаем CST816S напрямую в такте UI — экран остаётся рабочим.
+void poll_touch() {
+  if (!touchQueue) {
+    int32_t x = 0, y = 0;
+    const uint_fast8_t count = display_get().getTouch(&x, &y);
+    process_touch_sample(count > 0, x, y, millis());
+    return;
+  }
+  TouchSample s;
+  for (int i = 0; i < TOUCH_QUEUE_LEN; i++) {
+    if (xQueueReceive(touchQueue, &s, 0) != pdTRUE) break;
+    process_touch_sample(s.down, s.x, s.y, s.ms);
   }
 }
 
@@ -630,6 +675,14 @@ static void initUi() {
   // Все экраны начинают с чистого листа: в спрайтах ещё ничего нет.
   for (uint8_t i = 0; i < (uint8_t)ui::Id::Count; i++)
     kScreens[i]->invalidate();
+  if (!touchQueue) {
+    touchQueue = xQueueCreate(TOUCH_QUEUE_LEN, sizeof(TouchSample));
+    if (touchQueue &&
+        xTaskCreatePinnedToCore(touchTask, "touch", 3072, nullptr, 2, nullptr, 1) != pdPASS) {
+      vQueueDelete(touchQueue);
+      touchQueue = nullptr;
+    }
+  }
 }
 
 // Веб-форма сохранила новые значения. Обработка идёт в loopUi(), чтобы не

@@ -48,6 +48,14 @@ int snapTo(const int* list, int count, int v) {
 
 }  // namespace
 
+const char* settings_nav_theme_name(int theme) {
+  static const char* const names[SETTINGS_NAV_THEME_COUNT] = {"Classic", "Blue", "Gray",
+                                                              "Pink"};
+  for (int i = 0; i < SETTINGS_NAV_THEME_COUNT; i++)
+    if (SETTINGS_NAV_THEME[i] == theme) return names[i];
+  return names[0];
+}
+
 void settings_normalize() {
   // Значения из NVS могут быть какими угодно: не даём нечисловым float
   // попасть в lroundf().

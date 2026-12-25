@@ -42,6 +42,9 @@ constexpr int SETTINGS_BRIGHTNESS_COUNT = sizeof(SETTINGS_BRIGHTNESS) / sizeof(i
 constexpr int SETTINGS_NAV_THEME[] = {0, 1, 2, 3};
 constexpr int SETTINGS_NAV_THEME_COUNT = sizeof(SETTINGS_NAV_THEME) / sizeof(int);
 
+// Название темы для веб-формы и экрана Nav: "Classic", "Blue", "Gray", "Pink".
+const char* settings_nav_theme_name(int theme);
+
 struct Settings {
   int rpmMax;           // верхняя граница шкалы тахометра (фиксированный список)
   int rpmRed;           // начало красной зоны, об/мин; зелёная — до rpmRed - 2000

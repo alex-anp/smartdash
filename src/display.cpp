@@ -80,6 +80,9 @@ class LGFX : public lgfx::LGFX_Device {
       auto cfg = _touch.config();
       cfg.i2c_port = 0;
       cfg.i2c_addr = 0x15;  // адрес CST816S по умолчанию
+      // Тач на отдельной шине I2C: панельные SPI-транзакции он не трогает,
+      // поэтому чтение тача из своей задачи не прерывает вывод кадра.
+      cfg.bus_shared = false;
       cfg.pin_sda = TOUCH_PIN_NUM_I2C_SDA;
       cfg.pin_scl = TOUCH_PIN_NUM_I2C_SCL;
       cfg.pin_int = TOUCH_PIN_NUM_INT;

@@ -241,12 +241,32 @@ void drop_frame() {
   needFullFlush = false;
 }
 
+// Вывести прямоугольник спрайта в панель полосами через внутренний DMA-буфер.
+// Прямой pushSprite из PSRAM не годится: при одновременной записи PSRAM
+// (рендер карты) GDMA сбоит, а ожидание SPI_USR в Bus_SPI::dc_control может
+// зависнуть навсегда. Копируем полосу в internal DMA buffer, как flush_rect.
+void blit_sprite_rect(lgfx::LGFX_Device& dst, LGFX_Sprite* sprite, int srcX, int srcY,
+                      int w, int h, int dstX, int dstY) {
+  if (!partialBuf || !sprite || w <= 0 || h <= 0) return;
+  const uint16_t* src = static_cast<const uint16_t*>(sprite->getBuffer());
+  if (!src) return;
+  for (int y = 0; y < h; y += PARTIAL_SLICE_H) {
+    const int rows = min(PARTIAL_SLICE_H, h - y);
+    for (int row = 0; row < rows; ++row) {
+      memcpy(partialBuf + (size_t)row * w,
+             src + (size_t)(srcY + y + row) * SCREEN_WIDTH + srcX,
+             (size_t)w * sizeof(uint16_t));
+    }
+    dst.pushImageDMA(dstX, dstY + y, w, rows, partialBuf);
+  }
+}
+
 void carousel_blit(lgfx::LGFX_Device& dst, int32_t offset) {
   if (!canvasOk) return;
   const int32_t off = constrain(offset, -(int32_t)SCREEN_WIDTH, (int32_t)SCREEN_WIDTH);
   dst.clearClipRect();
   if (off == 0) {
-    frontSprite->pushSprite(&dst, 0, 0);
+    blit_sprite_rect(dst, frontSprite, 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, 0, 0);
     return;
   }
 
@@ -254,8 +274,7 @@ void carousel_blit(lgfx::LGFX_Device& dst, int32_t offset) {
   const int32_t fx0 = max((int32_t)0, off);
   const int32_t fx1 = min((int32_t)SCREEN_WIDTH, off + SCREEN_WIDTH);
   if (fx1 > fx0) {
-    dst.setClipRect(fx0, 0, fx1 - fx0, SCREEN_HEIGHT);
-    frontSprite->pushSprite(&dst, off, 0);
+    blit_sprite_rect(dst, frontSprite, fx0 - off, 0, fx1 - fx0, SCREEN_HEIGHT, fx0, 0);
   }
 
   // Задний кадр: вплотную к переднему.
@@ -263,8 +282,7 @@ void carousel_blit(lgfx::LGFX_Device& dst, int32_t offset) {
   const int32_t bx0 = max((int32_t)0, backX);
   const int32_t bx1 = min((int32_t)SCREEN_WIDTH, backX + SCREEN_WIDTH);
   if (bx1 > bx0) {
-    dst.setClipRect(bx0, 0, bx1 - bx0, SCREEN_HEIGHT);
-    backSprite->pushSprite(&dst, backX, 0);
+    blit_sprite_rect(dst, backSprite, bx0 - backX, 0, bx1 - bx0, SCREEN_HEIGHT, bx0, 0);
   }
   dst.clearClipRect();
 }

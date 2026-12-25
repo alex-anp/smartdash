@@ -905,11 +905,9 @@ String settingsPage(bool saved) {
 #if SMARTDASH_FEATURE_NAV
   p += "<fieldset><legend>Navigation</legend>";
   {
-    static const char* const themeNames[SETTINGS_NAV_THEME_COUNT] = {
-        "Classic", "Blue", "Gray", "Pink"};
     SelectOption opts[SETTINGS_NAV_THEME_COUNT];
     for (int i = 0; i < SETTINGS_NAV_THEME_COUNT; i++)
-      opts[i] = {SETTINGS_NAV_THEME[i], themeNames[i]};
+      opts[i] = {SETTINGS_NAV_THEME[i], settings_nav_theme_name(SETTINGS_NAV_THEME[i])};
     p += selectField("nav_theme", "MAP THEME", opts, SETTINGS_NAV_THEME_COUNT,
                      gSettings.navTheme);
   }
