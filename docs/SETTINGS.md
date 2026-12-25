@@ -21,6 +21,7 @@
 | `WIFI_AP_SSID` / `WIFI_AP_PASS` | `SmartDash` / `smartdash` | нет | AP отдаёт форму настроек и журнал; к SSID добавляется суффикс efuse |
 | `SCREEN_WIDTH/HEIGHT`, `TFT_*`, `TOUCH_*`, `BTN_PIN` | 360×360 и пины платы | нет | Распайка и геометрия железная |
 | `SMARTDASH_SERIAL_DEBUG` | `0` | нет | Флаг времени сборки в `platformio.ini`, не рантайм-настройка |
+| `SMARTDASH_VARIANT` | `0` | нет | Вариант сборки (`include/build_config.h`): 0 — dev, 1 — Nav-only, 2 — Dash-only, 3 — Dash+Trip/Drag/Diag, 4 — полный prod; в prod журнал, PERF и USB-консоль выключены |
 
 ## 2. `src/elm327.cpp`, `src/elm_ble.cpp`, `src/elm_obd.cpp` — связь и опрос
 

@@ -569,15 +569,18 @@ class NavScreen final : public ui::Screen {
     navOffSince_ = 0;
   }
   void tick(const ui::Frame& f) override {
-    // Открытый экран Nav через NAV_AUTO_LINK_MS сам включает канал с телефоном.
-    // Таймер идёт, только пока канал выключен, и сбрасывается при включении:
-    // повторно просить радио незачем.
+    // Открытый экран Nav через NAV_AUTO_LINK_MS возвращает радио телефону:
+    // если поднята точка доступа, она выключается (канал с телефоном включает
+    // следующая строка), а если канал уже включён — таймер сбрасывается. Пока
+    // экран About открыт, Nav не тикает, поэтому запущенная там точка доступа
+    // остаётся работать, пока пользователь не вернётся на Nav и не пробудет на
+    // нём NAV_AUTO_LINK_MS.
     if (blelink_is_enabled()) {
       navOff_ = false;
     } else if (!navOff_) {
       navOff_ = true;
       navOffSince_ = f.now;
-    } else if (f.now - navOffSince_ >= NAV_AUTO_LINK_MS) {
+    } else if ((int32_t)(f.now - navOffSince_) >= (int32_t)NAV_AUTO_LINK_MS) {
       web_set_enabled(false);
       blelink_set_enabled(true);
       storage_log("UI nav auto link on");

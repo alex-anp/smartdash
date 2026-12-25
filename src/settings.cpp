@@ -132,6 +132,7 @@ void settings_init() {
   gSettings.voltHigh = p.getUInt("cfg_volt_hi", (uint32_t)lroundf(gSettings.voltHigh * 10.0f)) / 10.0f;
   gSettings.bootAnim = p.getUInt("cfg_boot_anim", 1) != 0;
   gSettings.webEnabled = p.getUInt("cfg_web_enabled", 0) != 0;
+#if SMARTDASH_FEATURE_LOG
   gSettings.logElm = p.getUInt("cfg_log_elm", 1) != 0;
   // Миграция с двухуровневого флага (мастер `cfg_logs` + канал `cfg_log_elm`)
   // на один. Действовало «мастер И канал», поэтому так и пересчитываем — иначе
@@ -144,6 +145,9 @@ void settings_init() {
     p.remove("cfg_logs");
     gSettings.logElm = master && gSettings.logElm;
   }
+#else
+  gSettings.logElm = false;
+#endif
   gSettings.rotation = (int)p.getUInt("cfg_rotation", (uint32_t)gSettings.rotation);
   gSettings.brightness = (int)p.getUInt("cfg_brightness", (uint32_t)gSettings.brightness);
   gSettings.navTheme = (int)p.getUInt("cfg_nav_theme", (uint32_t)gSettings.navTheme);
@@ -167,7 +171,9 @@ void settings_save() {
   p.putUInt("cfg_volt_hi", (uint32_t)lroundf(gSettings.voltHigh * 10.0f));
   p.putUInt("cfg_boot_anim", gSettings.bootAnim ? 1u : 0u);
   p.putUInt("cfg_web_enabled", gSettings.webEnabled ? 1u : 0u);
+#if SMARTDASH_FEATURE_LOG
   p.putUInt("cfg_log_elm", gSettings.logElm ? 1u : 0u);
+#endif
   p.putUInt("cfg_rotation", (uint32_t)gSettings.rotation);
   p.putUInt("cfg_brightness", (uint32_t)gSettings.brightness);
   p.putUInt("cfg_nav_theme", (uint32_t)gSettings.navTheme);
@@ -176,9 +182,17 @@ void settings_save() {
   settings_apply_log();
 }
 
-void settings_apply_log() { storage_set_log_enabled(gSettings.logElm); }
+void settings_apply_log() {
+#if SMARTDASH_FEATURE_LOG
+  storage_set_log_enabled(gSettings.logElm);
+#endif
+}
 
 void settings_set_log_enabled(bool on) {
+#if SMARTDASH_FEATURE_LOG
   gSettings.logElm = on;
   settings_save();
+#else
+  (void)on;
+#endif
 }

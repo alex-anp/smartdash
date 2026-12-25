@@ -354,6 +354,7 @@ class ElmScreen final : public ui::Screen {
 // строки статуса (connectTarget) — часть этого экрана.
 void elm_tap(int32_t x, int32_t y) {
   if (ELM_SCAN_BTN.contains(x, y)) {
+#if SMARTDASH_FEATURE_NAV
     if (elm_is_paused()) {
       // Радио держит телефон (канал `link`): тап по Scan возвращает его
       // адаптеру. Канал снимается целиком — выключение уже выключенного ничего
@@ -362,6 +363,7 @@ void elm_tap(int32_t x, int32_t y) {
       ui::screen_for(ui::Id::ElmConnect).invalidate();
       return;
     }
+#endif
     connectTarget = "";
     elm_start_scan();
     // Текст статуса берётся из connectTarget и elm_status(): differ поймает

@@ -5,6 +5,8 @@
 #include <Preferences.h>
 #include <stdarg.h>
 
+#include "config.h"
+
 // Тонкая обёртка над Arduino Preferences (NVS) и microSD.
 // В NVS лежит адрес последнего успешного ELM и счётчик загрузок;
 // журнал и CSV заездов пишутся на внешнюю карту (SDMMC) и живут между поездками.
@@ -68,9 +70,15 @@ void storage_save_drag_best(uint16_t target, const String& line);
 // Вызов только форматирует строку и кладёт её в очередь: файл на карте пишет
 // отдельная loggerTask (core 0, приоритет 0). Никаких ожиданий диска и
 // мьютексов из задачи-источника; при переполнении очереди строка отбрасывается.
+// В продуктовых сборках журнал выключен: вызовы не делают ничего.
+#if SMARTDASH_FEATURE_LOG
 void storage_log(const char* fmt, ...);
 // То же для обёрток с va_list (мост к библиотеке канала с телефоном).
 void storage_log_v(const char* fmt, va_list args);
+#else
+#define storage_log(...)   ((void)0)
+#define storage_log_v(...) ((void)0)
+#endif
 // Сколько строк отброшено из-за переполнения очереди (для строки PERF).
 uint32_t storage_log_dropped();
 

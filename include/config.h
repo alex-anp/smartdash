@@ -1,6 +1,8 @@
 #ifndef CONFIG_H
 #define CONFIG_H
 
+#include "build_config.h"
+
 // Единый источник правды для пинов платы, геометрии экрана и параметров мотоцикла.
 // Значения, которые потенциально могут настраиваться, лучше держать здесь, а не
 // разбрасывать "магические числа" по модулям UI и BLE.
@@ -21,7 +23,12 @@
 
 // Serial.printf через USB CDC может блокировать задачу на сотни миллисекунд.
 // Поэтому служебные логи по умолчанию отключены; включать только для отладки
-// через -DSMARTDASH_SERIAL_DEBUG=1.
+// через -DSMARTDASH_SERIAL_DEBUG=1. В продуктовых вариантах отладка по USB
+// запрещена независимо от флага.
+#if SMARTDASH_PRODUCT
+#undef SMARTDASH_SERIAL_DEBUG
+#define SMARTDASH_SERIAL_DEBUG 0
+#endif
 #ifndef SMARTDASH_SERIAL_DEBUG
 #define SMARTDASH_SERIAL_DEBUG 0
 #endif

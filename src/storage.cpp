@@ -647,6 +647,7 @@ static void logPanicDetail() {}
 #endif
 
 static void logBootOnce() {
+#if SMARTDASH_FEATURE_LOG
   if (bootLogged) return;
   bootLogged = true;
   storage_log("BOOT reason=%s(%d) sd=%d", resetReasonText(currentBootReason()),
@@ -656,6 +657,7 @@ static void logBootOnce() {
                       why == ESP_RST_TASK_WDT || why == ESP_RST_WDT ||
                       why == ESP_RST_CPU_LOCKUP;
   if (crashy) logPanicDetail();
+#endif
 }
 
 
@@ -663,9 +665,12 @@ void storage_init() {
   prefs.begin(NS, false);  // Namespace на чтение/запись
   if (!elmLog.mutex) elmLog.mutex = xSemaphoreCreateMutex();
   if (!dragMutex) dragMutex = xSemaphoreCreateMutex();
+#if SMARTDASH_FEATURE_SD
   // Очереди и loggerTask — до первого storage_log(): строка BOOT пишется уже
   // при монтировании карты. Задаче нужен уже созданный мьютекс канала.
+#if SMARTDASH_FEATURE_LOG
   initLogQueues();
+#endif
   bootCount = prefs.getUInt(KEY_LOG_BOOT, 0) + 1;
   prefs.putUInt(KEY_LOG_BOOT, bootCount);
 
@@ -674,6 +679,7 @@ void storage_init() {
   // и дальше всё идёт обычным путём — как при карте, вставленной на ходу.
   sdRetryGapMs = SD_RETRY_MIN_MS;
   sdRetryAt = millis();
+#endif
 }
 
 // Закрывает файл канала, который выключили. Вызывается из storage_set_log_enabled()
@@ -779,6 +785,7 @@ bool storage_sd_ready() { return sdReady; }
 // Выключенный журнал сразу отпускает свой файл: иначе дескриптор останется на
 // карте до перезагрузки, а данные продолжали бы копиться в буфере FAT.
 void storage_set_log_enabled(bool on) {
+#if SMARTDASH_FEATURE_LOG
   const bool changed = (on != logElmOn);
   logElmOn = on;
   // При включении время следующей попытки open() обнуляем: иначе пауза
@@ -788,6 +795,9 @@ void storage_set_log_enabled(bool on) {
   // Маркер включения: строки BOOT в этом сеансе могло не быть (журнал был
   // выключен при монтировании), и без отметки непонятно, где началась запись.
   if (changed && on) storage_log("LOGS on");
+#else
+  (void)on;
+#endif
 }
 
 // Короткая подпись состояния карты для экрана About и веба: «32 GB» или
@@ -906,6 +916,7 @@ void storage_save_drag_best(uint16_t target, const String& line) {
   prefs.putString(key, line);
 }
 
+#if SMARTDASH_FEATURE_LOG
 void storage_log_v(const char* fmt, va_list ap) {
   // 168 байт текста — тот же размер строки, что и у остальных сообщений журнала.
   queueLog<LogMsgElm>(elmLog, elmQueue, fmt, ap);
@@ -917,6 +928,7 @@ void storage_log(const char* fmt, ...) {
   storage_log_v(fmt, ap);
   va_end(ap);
 }
+#endif
 
 // Счётчик строк, отброшенных из-за переполнения очереди. Без него «журнал
 // молчит» не отличить от «строки не дошли»: PERF пишет это число.

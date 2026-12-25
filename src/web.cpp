@@ -382,9 +382,15 @@ String rootPage() {
   p += "</p><p class='hint'>Wi-Fi is on only while WEB is enabled on the device.</p>";
   p += "</fieldset>";
   p += btnLink("SETTINGS", "/settings");
+#if SMARTDASH_FEATURE_SPORT
   p += btnLink("SET FUEL CALIBRATION", "/fuel");
+#endif
+#if SMARTDASH_FEATURE_DRAG_LOG
   p += btnLink("DRAG LOG", "/drag", "btn alt");
+#endif
+#if SMARTDASH_FEATURE_LOG
   p += btnLink("ELM LOG", "/log", "btn alt");
+#endif
   return p + pageTail();
 }
 
@@ -828,6 +834,7 @@ String settingsPage(bool saved) {
   if (saved) p += noticeBox("ok", "Saved.");
 
   p += "<form method='post' action='/settings'>" + csrfField();
+#if SMARTDASH_FEATURE_DASH
   // Тахометр — два селектора с фиксированными списками (SETTINGS_RPM_MAX /
   // SETTINGS_RPM_RED в settings.h). Свободный ввод убран: подбирать максимум
   // шкалы и красную зону «на глаз» нечего, а промах на 500 об/мин давал дугу,
@@ -875,6 +882,7 @@ String settingsPage(bool saved) {
   p += numField("volt_hi", "VOLT HIGH", String(gSettings.voltHigh, 1),
                 String(gSettings.voltMid + 0.5f, 1), "18", "0.5", "V");
   p += "</fieldset>";
+#endif
 
   // Панель ST77916 поддерживает только кратные 90°, остальные значения
   // settings_normalize() округляет до ближайшего.
@@ -894,6 +902,7 @@ String settingsPage(bool saved) {
   }
   p += "</fieldset>";
 
+#if SMARTDASH_FEATURE_NAV
   p += "<fieldset><legend>Navigation</legend>";
   {
     static const char* const themeNames[SETTINGS_NAV_THEME_COUNT] = {
@@ -907,29 +916,42 @@ String settingsPage(bool saved) {
   p += "<p class='hint'>Colors of the vector map on the Nav screen: background, "
        "buildings, streets, route line and position arrow.</p>";
   p += "</fieldset>";
+#endif
 
+#if SMARTDASH_FEATURE_LOG
   p += "<fieldset><legend>Log</legend>";
   p += onOffField("log_elm", "ELM LOG", gSettings.logElm);
   p += "<p class='hint'>Recording starts and stops immediately: the file is closed, "
        "already written data stays readable. Drag CSVs are always recorded.</p>";
   p += "</fieldset>";
+#endif
 
+#if SMARTDASH_FEATURE_DASH
   p += "<fieldset><legend>Other</legend>";
   p += onOffField("boot_anim", "BOOT ANIM", gSettings.bootAnim);
+#if !SMARTDASH_PRODUCT
   p += "<label><span>MODEL</span></label><input type='text' name='model' maxlength='";
   p += String(SETTINGS_MODEL_LEN - 1);
   p += "' value='";
   p += htmlEscape(gSettings.model);
   p += "'>";
+#endif
   p += "</fieldset>";
+#endif
 
   p += "<button type='submit'>SAVE</button></form>";
+#if SMARTDASH_FEATURE_DASH
   p += "<p class='hint'>Limits are clamped automatically. The red zone must start "
        "below the scale maximum; a choice equal to the maximum is pulled back to "
        "the nearest one that does.</p>";
+#endif
   p += btnLink("MAIN", "/", "btn alt");
+#if SMARTDASH_FEATURE_DRAG_LOG
   p += btnLink("DRAG LOG", "/drag", "btn alt");
+#endif
+#if SMARTDASH_FEATURE_LOG
   p += btnLink("ELM LOG", "/log", "btn alt");
+#endif
   return p + pageTail();
 }
 
@@ -967,6 +989,7 @@ void handle_settings_post() {
     dst = f;
   };
 
+#if SMARTDASH_FEATURE_DASH
   parseInt("rpm_max", next.rpmMax);
   parseInt("rpm_red", next.rpmRed);
   parseInt("cool_lo", next.coolantLow);
@@ -974,9 +997,12 @@ void handle_settings_post() {
   parseFloat("volt_lo", next.voltLow);
   parseFloat("volt_mid", next.voltMid);
   parseFloat("volt_hi", next.voltHigh);
+#endif
   parseInt("rotation", next.rotation);
   parseInt("brightness", next.brightness);
+#if SMARTDASH_FEATURE_NAV
   parseInt("nav_theme", next.navTheme);
+#endif
   // Флаг журнала: отсутствие поля (например, страница из кэша браузера)
   // означает «не трогать», а не «включить».
   auto parseFlag = [&ok](const char* key, bool& dst) {
@@ -986,17 +1012,23 @@ void handle_settings_post() {
     else if (v == "0") dst = false;
     else ok = false;
   };
+#if SMARTDASH_FEATURE_LOG
   parseFlag("log_elm", next.logElm);
+#endif
+#if SMARTDASH_FEATURE_DASH
   if (server.hasArg("boot_anim")) {
     const String v = server.arg("boot_anim");
     if (v != "0" && v != "1") ok = false;
     else next.bootAnim = v == "1";
   }
+#endif
+#if !SMARTDASH_PRODUCT
   if (server.hasArg("model")) {
     String model = server.arg("model");
     model.trim();
     snprintf(next.model, sizeof(next.model), "%s", model.c_str());
   }
+#endif
 
   // Калибровка модели расхода живёт не в gSettings, а в fuel_model, и правится
   // не здесь, а на отдельной странице /fuel: там вводят пробег и литры с
@@ -1023,11 +1055,19 @@ static void applyRadio(bool enable, bool wasRunning) {
   if (enable && !wasRunning) {
     // Точка доступа и канал с телефоном не работают одновременно: канал должен
     // освободить радио и завершить рекламу до инициализации Wi-Fi.
+#if SMARTDASH_FEATURE_NAV
     if (blelink_is_enabled() || blelink_status() != LinkStatus::Off) {
       blelink_set_enabled(false);
       for (int i = 0; i < 200 && blelink_status() != LinkStatus::Off; ++i)
         vTaskDelay(pdMS_TO_TICKS(5));
     }
+#endif
+#if SMARTDASH_FEATURE_ELM
+    // Драйвер адаптера тоже отпускает радио: пока AP поднята, на экране ELM OFF.
+    elm_set_paused(true);
+    for (int i = 0; i < 200 && !elm_is_paused(); ++i)
+      vTaskDelay(pdMS_TO_TICKS(2));
+#endif
     // Свободная внутренняя DRAM важна при первом подъёме радио: Wi-Fi-стек
     // выделяет буферы из внутренней RAM, а не из PSRAM. Пустая причина отказа
     // без этой записи не видна: softAP() возвращает только false.
@@ -1093,6 +1133,7 @@ void web_init() {
   });
   server.on("/settings", HTTP_POST, handle_settings_post);
 
+#if SMARTDASH_FEATURE_SPORT
   // Калибровка расхода: отдельная страница, на которую ведёт кнопка с главной.
   server.on("/fuel", HTTP_GET, []() {
     int err = 0;
@@ -1106,14 +1147,18 @@ void web_init() {
                 fuelCalPage(boolArg("saved"), boolArg("cleared"), err));
   });
   server.on("/fuel", HTTP_POST, handle_fuel_cal_post);
+#endif
 
+#if SMARTDASH_FEATURE_LOG
   // Журнал — отдельная страница в том же стиле; ?cleared=1 — подтверждение очистки.
   server.on("/log", HTTP_GET, []() {
     server.send(200, "text/html; charset=utf-8", logPage(boolArg("cleared")));
   });
   // Переключение записи ELM-журнала прямо со страницы журнала (PRG-редирект).
   server.on("/log", HTTP_POST, []() { handle_log_toggle("/log"); });
+#endif
 
+#if SMARTDASH_FEATURE_DRAG_LOG
   // Подробные данные заездов: по одному CSV на заезд в /drag.
   server.on("/drag", HTTP_GET, []() {
     server.send(200, "text/html; charset=utf-8",
@@ -1169,7 +1214,9 @@ void web_init() {
     streamChunks(&name, storage_drag_size_named(name), 0, readDragChunk,
                  "text/csv; charset=utf-8");
   });
+#endif
 
+#if SMARTDASH_FEATURE_LOG
   // Журнал подключений сохраняется во флэше и переживает перезагрузку.
   // GET ?all=1 — весь файл, POST с токеном — очистка и редирект на /log.
   server.on("/elm-log", HTTP_POST, []() {
@@ -1186,6 +1233,7 @@ void web_init() {
                         boolArg("all") ? "elm-full.log" : "elm-tail.log"};
     stream_log(log);
   });
+#endif
 
   // Проверки «есть ли интернет» у Android/Apple/Windows. На каждый такой запрос
   // отвечаем редиректом на корень — ОС показывает вкладку captive portal.
@@ -1212,9 +1260,11 @@ void web_set_enabled(bool enabled) {
   if (webBusy) {
     webNextSet = true;
     webNextEnabled = enabled;
+    webWanted = enabled;
     return;
   }
   if (enabled == webRunning) {
+    webWanted = enabled;
     // Радио уже в нужном состоянии: остаётся только рассинхронизация флага.
     if (gSettings.webEnabled != enabled) {
       gSettings.webEnabled = enabled;
@@ -1223,13 +1273,18 @@ void web_set_enabled(bool enabled) {
     return;
   }
 
-  // Точка доступа и канал с телефоном делят радио: при включении WEB канал
-  // выключается, а поиск адаптера придерживается сразу, до подъёма AP.
-  if (enabled) {
-    elm_set_scan_hold(true);
-    if (blelink_is_enabled() || blelink_status() != LinkStatus::Off) blelink_set_enabled(false);
-  }
+  // Целевое состояние видно арбитражу радио до того, как начнётся переключение.
   webWanted = enabled;
+  // Точка доступа и канал с телефоном делят радио: при включении WEB канал
+  // выключается, а драйвер ELM ставится на паузу (на экране ELM OFF).
+  if (enabled) {
+#if SMARTDASH_FEATURE_ELM
+    elm_set_paused(true);
+#endif
+#if SMARTDASH_FEATURE_NAV
+    if (blelink_is_enabled() || blelink_status() != LinkStatus::Off) blelink_set_enabled(false);
+#endif
+  }
   webWasRunning = webRunning;
   webDone = false;
   webRan = webRunning;
@@ -1249,13 +1304,23 @@ void web_set_enabled(bool enabled) {
 static void webApplyResult() {
   const bool actual = webRan;
   webRunning = actual;
+  webWanted = actual;
   // Токен мутирующих запросов живёт ровно одну сессию AP.
   csrfToken = "";
   if (actual) ensureCsrfToken();
-  // Пока точка поднята, поиск адаптера придерживается: активный BLE-скан занимает
-  // единственное радио, и телефон видит сеть через десятки секунд. Линк и опрос
-  // OBD при этом не рвутся — см. elm_set_scan_hold().
-  elm_set_scan_hold(actual);
+  // Пока точка поднята, драйвер ELM на паузе и показывает ELM OFF. Когда AP
+  // опускается, радио возвращается ELM, кроме случая, когда его уже запросил
+  // канал с телефоном (тогда пауза остаётся за телефоном).
+#if SMARTDASH_FEATURE_ELM
+#if SMARTDASH_FEATURE_NAV
+  if (actual)
+    elm_set_paused(true);
+  else if (!blelink_is_enabled())
+    elm_set_paused(false);
+#else
+  elm_set_paused(actual);
+#endif
+#endif
   // В NVS сохраняем реально работающее состояние, а не запрошенное.
   if (gSettings.webEnabled != actual) {
     gSettings.webEnabled = actual;

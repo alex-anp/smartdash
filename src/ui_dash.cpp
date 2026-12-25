@@ -17,6 +17,7 @@
 #include "sim.h"
 #include "storage.h"
 #include "ui_compositor.h"
+#include "web.h"
 
 namespace ui {
 namespace internal {
@@ -26,9 +27,9 @@ namespace {
 constexpr SpeedGauge DASH_SPEED_GAUGE = {
     SCREEN_CENTER_X, SCREEN_CENTER_Y - 56, 56, 96, 10, 14, 18, 2};
 
-// Через сколько секунд открытого Dash канал с телефоном выключается сам и радио
-// возвращается адаптеру ELM. На главном экране нужны данные OBD, поэтому
-// задержавшийся линк с телефоном не должен держать радио.
+// Через сколько секунд открытого Dash радио возвращается адаптеру ELM:
+// канал с телефоном и точка доступа выключаются сами. На главном экране нужны
+// данные OBD, поэтому задержавшийся линк или AP не должны держать радио.
 constexpr uint32_t DASH_AUTO_LINK_MS = 5000;
 
 // Инерция стрелки тахометра: дуга рисуется по сглаженному значению, а не по
@@ -156,12 +157,17 @@ class DashScreen final : public ui::Screen {
   void enter(ui::Id) override {
     linkOn_ = false;
     linkOffRequested_ = false;
+    webOn_ = false;
+    webOffRequested_ = false;
   }
   void leave(ui::Id) override {
     linkOn_ = false;
     linkOffRequested_ = false;
+    webOn_ = false;
+    webOffRequested_ = false;
   }
   void tick(const ui::Frame& f) override {
+#if SMARTDASH_FEATURE_NAV
     // Открытый Dash через DASH_AUTO_LINK_MS сам выключает канал с телефоном:
     // радио возвращается адаптеру ELM. Таймер идёт, только пока канал включён,
     // и сбрасывается, когда он уже выключен.
@@ -172,11 +178,30 @@ class DashScreen final : public ui::Screen {
       linkOn_ = true;
       linkOffRequested_ = false;
       linkOnSince_ = f.now;
-    } else if (!linkOffRequested_ && f.now - linkOnSince_ >= DASH_AUTO_LINK_MS) {
+    } else if (!linkOffRequested_ &&
+               (int32_t)(f.now - linkOnSince_) >= (int32_t)DASH_AUTO_LINK_MS) {
       blelink_set_enabled(false);
       storage_log("UI dash auto link off");
       linkOffRequested_ = true;
     }
+#endif
+#if SMARTDASH_FEATURE_ELM
+    // То же для точки доступа: на Dash она выключается через DASH_AUTO_LINK_MS,
+    // после чего драйвер ELM снимается с паузы и возвращается к поиску/опросу.
+    if (!web_is_enabled() && !web_is_busy()) {
+      webOn_ = false;
+      webOffRequested_ = false;
+    } else if (!webOn_) {
+      webOn_ = true;
+      webOffRequested_ = false;
+      webOnSince_ = f.now;
+    } else if (!webOffRequested_ &&
+               (int32_t)(f.now - webOnSince_) >= (int32_t)DASH_AUTO_LINK_MS) {
+      web_set_enabled(false);
+      storage_log("UI dash auto web off");
+      webOffRequested_ = true;
+    }
+#endif
     // Сглаживание идёт каждый такт, а не только по новым снимкам: иначе
     // стрелка дёргалась бы на «пропущенных» тактах.
     view_ = dash_view(f.now, !drawnValid_);
@@ -197,6 +222,9 @@ class DashScreen final : public ui::Screen {
   bool linkOn_ = false;
   bool linkOffRequested_ = false;
   uint32_t linkOnSince_ = 0;
+  bool webOn_ = false;
+  bool webOffRequested_ = false;
+  uint32_t webOnSince_ = 0;
 };
 
 }  // namespace

@@ -70,18 +70,25 @@ void draw_about_screen(const AboutView& v) {
   drawRule(d, 120);
 
   static const char* labels[] = {"BOARD", "DISPLAY", "BUILD", "STORAGE"};
+#if SMARTDASH_FEATURE_SD
+  constexpr int rowCount = 4;
+#else
+  constexpr int rowCount = 3;
+#endif
   d.setTextDatum(middle_left);
   d.setTextColor(UI_SUBTLE, TFT_BLACK);
-  for (int i = 0; i < 4; i++) d.drawString(labels[i], 58, 136 + i * 28, 1);
+  for (int i = 0; i < rowCount; i++) d.drawString(labels[i], 58, 136 + i * 28, 1);
   d.setTextDatum(middle_right);
   d.setTextColor(TFT_WHITE, TFT_BLACK);
   d.drawString("JC3636W518C", 302, 136, 1);
   d.drawString("360x360 ST77916", 302, 164, 1);
   d.drawString(__DATE__ " " __TIME__, 302, 192, 1);
+#if SMARTDASH_FEATURE_SD
   // Строка карты: без неё непонятно, почему журналы пустые. NO CARD — красный,
   // как и признак проблемы; рабочая карта — обычный белый.
   d.setTextColor(v.sdReady ? TFT_WHITE : 0xF800, TFT_BLACK);
   d.drawString(v.sdLabel, 302, 220, 1);
+#endif
 
   drawRule(d, 244);
   d.setTextDatum(middle_center);

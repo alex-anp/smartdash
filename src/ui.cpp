@@ -43,9 +43,10 @@ TouchInput touch;
 // разъехалось бы с отрисовкой и сбросом кэшей. screen() объявлен снаружи
 // анонимного namespace: его читают все экраны (include/ui_internal.h).
 struct ScreenState {
-  ui::Id cur = ui::Id::Dash;
-  ui::Id elmReturn = ui::Id::Dash;  // куда вернуться при свайпе вниз с ELM
-  ui::Id phoneReturn = ui::Id::Nav; // то же для окна подключения к телефону
+  ui::Id cur = SMARTDASH_FEATURE_DASH ? ui::Id::Dash : ui::Id::Nav;
+  ui::Id elmReturn = SMARTDASH_FEATURE_DASH ? ui::Id::Dash : ui::Id::Nav;
+  ui::Id phoneReturn = SMARTDASH_FEATURE_NAV ? ui::Id::Nav : ui::Id::Dash;
+  ui::Id aboutReturn = SMARTDASH_FEATURE_DASH ? ui::Id::Dash : ui::Id::Nav;
 };
 static ScreenState screenState;
 
@@ -53,35 +54,77 @@ ui::Id screen() { return screenState.cur; }
 
 namespace {
 
-bool radioHeldByPhone() { return elm_is_paused() && !sim_is_active(); }
+// Какой экран доступен в текущем варианте сборки. Выключенные экраны остаются
+// в таблице и в прошивке, но на них нельзя перейти ни свайпом, ни BOOT-ом, ни
+// отладочной командой.
+bool screenAvailable(ui::Id id) {
+  switch (id) {
+    case ui::Id::Dash: return SMARTDASH_FEATURE_DASH;
+    case ui::Id::Trip:
+    case ui::Id::Drag:
+    case ui::Id::Diag: return SMARTDASH_FEATURE_SPORT;
+    case ui::Id::Nav:
+    case ui::Id::PhoneConnect: return SMARTDASH_FEATURE_NAV;
+    case ui::Id::About: return SMARTDASH_FEATURE_ABOUT;
+    case ui::Id::ElmConnect: return SMARTDASH_FEATURE_ELM;
+    default: return false;
+  }
+}
+
+// Стартовый экран и точка возврата: в навигаторе без Dash это Nav.
+ui::Id homeScreen() {
+  return SMARTDASH_FEATURE_DASH ? ui::Id::Dash : ui::Id::Nav;
+}
+
+bool radioHeldByPhone() {
+#if SMARTDASH_FEATURE_ELM && SMARTDASH_FEATURE_NAV
+  return elm_is_paused() && !sim_is_active();
+#else
+  return false;
+#endif
+}
 
 // Навигация разделена по осям и по текущему экрану (ELM/About/Phone — модальные):
 //   с Dash: вверх — ELM Monitor, вниз — About;
-//   с Nav: вверх — Phone Monitor, вниз игнорируется;
-//   горизонтальная карусель: Dash → Trip → Drag → Diag → Nav → Dash;
-//     свайп влево — вперёд по карусели, свайп вправо — назад;
-//     BOOT всегда крутит вперёд, с модального экрана уходит на Dash;
+//   с Nav: вверх — Phone Monitor, вниз — About;
+//   горизонтальная карусель идёт по доступным экранам в порядке
+//   Dash → Trip → Drag → Diag → Nav; свайп влево — вперёд, вправо — назад;
+//     BOOT всегда крутит вперёд, с модального экрана уходит на домашний экран;
 //   с ELM Monitor и Phone Monitor: вниз — вернуться туда, откуда пришли;
-//   с About: вверх — Dash;
-//   на Trip/Drag/Diag/Nav вертикальные свайпы игнорируются.
+//   с About: вверх — вернуться на экран, с которого открыли About;
+//   на Trip/Drag/Diag/Nav вертикальные свайпы, кроме описанных выше, игнорируются.
 // Пока радио у телефона (индикатор «ELM OFF»), карусель сжимается до Dash ↔ Nav:
 // Trip, Drag и Diag без OBD показывать нечего.
 ui::Id carouselMainScreen(ui::Id s, bool forward) {
-  if (radioHeldByPhone()) {
+  ui::Id list[5];
+  size_t count = 0;
+  if (SMARTDASH_FEATURE_DASH) list[count++] = ui::Id::Dash;
+  if (SMARTDASH_FEATURE_SPORT) {
+    list[count++] = ui::Id::Trip;
+    list[count++] = ui::Id::Drag;
+    list[count++] = ui::Id::Diag;
+  }
+  if (SMARTDASH_FEATURE_NAV) list[count++] = ui::Id::Nav;
+  if (count == 0) return homeScreen();
+
+  if (radioHeldByPhone() && SMARTDASH_FEATURE_DASH && SMARTDASH_FEATURE_NAV) {
     // Из Dash в любую сторону — Nav, из Nav назад — Dash. Со «лишнего» экрана
     // (Trip/Drag/Diag) уводим на Dash: он не должен оставаться доступным.
     if (s == ui::Id::Dash) return ui::Id::Nav;
     return ui::Id::Dash;
   }
-  if (s == ui::Id::Dash)
-    return forward ? ui::Id::Trip : ui::Id::Nav;
-  if (s == ui::Id::Trip) return forward ? ui::Id::Drag : ui::Id::Dash;
-  if (s == ui::Id::Drag) return forward ? ui::Id::Diag : ui::Id::Trip;
-  if (s == ui::Id::Diag)
-    return forward ? ui::Id::Nav : ui::Id::Drag;
-  if (s == ui::Id::Nav)
-    return forward ? ui::Id::Dash : ui::Id::Diag;
-  return ui::Id::Dash;  // модальные экраны в карусели не участвуют
+
+  size_t idx = count;
+  for (size_t i = 0; i < count; i++) {
+    if (list[i] == s) {
+      idx = i;
+      break;
+    }
+  }
+  if (idx == count) return homeScreen();
+  if (count == 1) return list[0];
+  if (forward) return list[(idx + 1) % count];
+  return list[(idx + count - 1) % count];
 }
 
 // Кнопка BOOT: один шаг вперёд по той же карусели.
@@ -183,19 +226,26 @@ void apply_brightness() {
 // их кнопки могут перекрываться с чужими по координатам.
 void handle_tap(int32_t x, int32_t y) {
   switch (screen()) {
-    case ui::Id::About:        about_tap(x, y); return;
-    case ui::Id::PhoneConnect: phone_tap(x, y); return;
-    case ui::Id::ElmConnect:   elm_tap(x, y);   return;
+    case ui::Id::About:
+      if (SMARTDASH_FEATURE_ABOUT) about_tap(x, y);
+      return;
+    case ui::Id::PhoneConnect:
+      if (SMARTDASH_FEATURE_NAV) phone_tap(x, y);
+      return;
+    case ui::Id::ElmConnect:
+      if (SMARTDASH_FEATURE_ELM) elm_tap(x, y);
+      return;
     default: return;
   }
 }
 
 // Опрос CST816S. Свайп >=60 px за 1 с:
 //   вверх с Dash — ELM Monitor, вниз с Dash — About;
-//   вверх с Nav — Phone Monitor, вниз с Nav игнорируется;
-//   вниз с ELM Monitor и Phone Monitor — назад, вверх с About — Dash;
-//   влево — вперёд по карусели Dash → Trip → Drag → Diag → Nav → Dash, вправо — назад.
-//   С Drag/Diag/Nav вертикальные свайпы игнорируются, на модалках карусели нет.
+//   вверх с Nav — Phone Monitor, вниз с Nav — About;
+//   вниз с ELM Monitor и Phone Monitor — назад, вверх с About — туда, откуда
+//   его открыли (Dash или Nav);
+//   влево — вперёд по карусели доступных экранов, вправо — назад.
+//   На Trip/Drag/Diag вертикальные свайпы игнорируются, на модалках карусели нет.
 // Диагонали — тоже.
 void poll_touch() {
   int32_t x = 0, y = 0;
@@ -230,18 +280,26 @@ void poll_touch() {
                           screen() != ui::Id::ElmConnect && screen() != ui::Id::About &&
                           screen() != ui::Id::PhoneConnect;
 
-        if (vertical && dy < 0 && screen() == ui::Id::Dash) {
+        if (SMARTDASH_FEATURE_DASH && vertical && dy < 0 &&
+            screen() == ui::Id::Dash) {
           target = ui::Id::ElmConnect;
-        } else if (vertical && dy > 0 && screen() == ui::Id::Dash) {
+        } else if (SMARTDASH_FEATURE_DASH && vertical && dy > 0 &&
+                   screen() == ui::Id::Dash) {
           target = ui::Id::About;
         }
-        else if (vertical && dy < 0 && screen() == ui::Id::Nav)
+        else if (SMARTDASH_FEATURE_NAV && vertical && dy < 0 &&
+                 screen() == ui::Id::Nav)
         {
           target = ui::Id::PhoneConnect;
         }
+        else if (SMARTDASH_FEATURE_NAV && vertical && dy > 0 &&
+                 screen() == ui::Id::Nav)
+        {
+          target = ui::Id::About;
+        }
         else if (vertical && dy < 0 && screen() == ui::Id::About)
         {
-          target = ui::Id::Dash;
+          target = screenState.aboutReturn;
         }
         else if (vertical && dy > 0 && screen() == ui::Id::ElmConnect)
         {
@@ -257,7 +315,7 @@ void poll_touch() {
           target = carouselMainScreen(screen(), dx < 0);
         }
 
-        if (target != screen()) {
+        if (target != screen() && screenAvailable(target)) {
           touch.swipeHandled = true;
           touch.lastClick = now;
           SD_LOG("[UI] swipe %d,%d -> screen %d\n", (int)dx, (int)dy, (int)target);
@@ -296,6 +354,7 @@ void poll_touch() {
   // отпускания — значит передумать. Условие пересчитывается по конечному
   // положению пальца, поэтому «отмена» работает буквально. Порог и допуск
   // живут в ui_trip.cpp — там же, где подсказка удержания.
+#if SMARTDASH_FEATURE_SPORT
   if (screen() == ui::Id::Trip &&
       trip_hold_reset_gesture(adx, ady, now - touch.startedAt)) {
     // Касание не должно заодно засчитаться тапом и попасть в серию двойных.
@@ -314,6 +373,9 @@ void poll_touch() {
     drag_reset_run();
     return;
   }
+#else
+  if (isTap) touch.lastTapAt = 0;
+#endif
   if (isTap) touch.lastTapAt = now;
   if (isTap && now - touch.lastClick > 250) {
     touch.lastClick = now;
@@ -322,19 +384,19 @@ void poll_touch() {
   }
 }
 
-// Пин BOOT — резервная кнопка: с модального экрана (ELM/About) уходит
-// на дашборд, иначе делает один шаг вперёд по карусели
-// (Dash→Trip→Drag→Diag→Nav→Dash).
+// Пин BOOT — резервная кнопка: с модального экрана (ELM/About/Phone) уходит
+// на домашний экран, иначе делает один шаг вперёд по карусели доступных экранов.
 void poll_button() {
   static bool last = true;
   bool level = digitalRead(BTN_PIN) == LOW;
   if (level && !last && millis() - touch.lastClick > 250) {
     touch.lastClick = millis();
     SD_LOGln("[UI] button press");
-    bool modal = screen() == ui::Id::ElmConnect || screen() == ui::Id::About ||
-                 screen() == ui::Id::PhoneConnect;
-    ui::Id target = modal ? ui::Id::Dash : otherMainScreen(screen());
-    switchScreen(target);
+    bool modal = (SMARTDASH_FEATURE_ELM && screen() == ui::Id::ElmConnect) ||
+                 screen() == ui::Id::About ||
+                 (SMARTDASH_FEATURE_NAV && screen() == ui::Id::PhoneConnect);
+    ui::Id target = modal ? homeScreen() : otherMainScreen(screen());
+    if (screenAvailable(target)) switchScreen(target);
   }
   last = level;
 }
@@ -406,7 +468,8 @@ void carouselPrepare(ui::Id to) {
 // положена: крутится только карусель (Dash, Trip, Drag, Diag, Nav); модальные
 // экраны и About едут вбок.
 bool carouselBegin(ui::Id from, ui::Id to, int dir) {
-  if (!ui::screen_for(from).inCarousel() || !ui::screen_for(to).inCarousel() ||
+  if (!screenAvailable(from) || !screenAvailable(to) ||
+      !ui::screen_for(from).inCarousel() || !ui::screen_for(to).inCarousel() ||
       !ui::compositor_ready())
     return false;
 
@@ -491,10 +554,11 @@ void drawScreenFrame(ui::Id s) {
 // Порядок важен: leave(prev) → enter(next) → подготовка кадра. Иначе
 // drag_cancel() снял бы режим race уже после того, как Diag его включил.
 void applyScreenState(ui::Id next, bool resetCaches) {
-  if (screen() == next) return;
+  if (screen() == next || !screenAvailable(next)) return;
   const ui::Id prev = screen();
   if (next == ui::Id::ElmConnect) screenState.elmReturn = prev;
   if (next == ui::Id::PhoneConnect) screenState.phoneReturn = prev;
+  if (next == ui::Id::About && screenAvailable(prev)) screenState.aboutReturn = prev;
   screenState.cur = next;
   // Серия двойного тапа живёт внутри одного экрана: тап, которым ушли с Drag,
   // не должен «доклеиться» к тапу на About или ELM.
@@ -515,7 +579,7 @@ void carouselCancel() {
 }
 
 void switchScreen(ui::Id next) {
-  if (screen() == next) return;
+  if (screen() == next || !screenAvailable(next)) return;
   carouselCancel();
   applyScreenState(next, true);
   drawScreenFrame(screen());
@@ -549,6 +613,7 @@ static void initUi() {
 
   cur = {};
   ui::drop_frame();
+#if SMARTDASH_FEATURE_DASH
   boot_sweep_init(gSettings.bootAnim);
   if (boot_sweep_done()) {
     // Анимация отключена: сразу показываем нули.
@@ -557,8 +622,11 @@ static void initUi() {
     cur.coolant_c = 0;
     cur.volt = 0.0f;
   }
+#endif
   settingsRedrawPending = false;
+#if SMARTDASH_FEATURE_SPORT
   drag_screen_init();
+#endif
   // Все экраны начинают с чистого листа: в спрайтах ещё ничего нет.
   for (uint8_t i = 0; i < (uint8_t)ui::Id::Count; i++)
     kScreens[i]->invalidate();
@@ -568,7 +636,9 @@ static void initUi() {
 // рисовать из обработчика HTTP и не гнать полный кадр на каждое поле формы.
 static void settingsChanged() {
   settingsRedrawPending = true;
+#if SMARTDASH_FEATURE_NAV
   nav_map_set_theme((uint8_t)gSettings.navTheme);
+#endif
 }
 
 static void webStateChanged() { ui::screen_for(ui::Id::About).invalidate(); }
@@ -586,8 +656,10 @@ static void loopUi() {
     apply_rotation();
     apply_brightness();
     ui::request_full_frame();
+#if SMARTDASH_FEATURE_DASH
     // Выключение анимации действует сразу, включение — после перезагрузки.
     if (!gSettings.bootAnim) boot_sweep_finish();
+#endif
     // Изменились шкала, зоны дуги и подписи: перерисоваться обязан любой экран,
     // а не только тот, что открыт сейчас.
     for (uint8_t i = 0; i < (uint8_t)ui::Id::Count; i++)
@@ -598,7 +670,11 @@ static void loopUi() {
   // Тестовый режим имитирует подключённый адаптер: стартовая анимация
   // останавливается, индикатор "ELM OK" загорается.
   const bool sim = sim_is_active();
+#if SMARTDASH_FEATURE_ELM
   const bool connected = elm_is_connected() || sim;
+#else
+  const bool connected = sim;
+#endif
 
   // Забираем новый снимок до обработки ввода: экран замера получит сэмпл с
   // таймштампом, а дашборд — актуальные значения. Источник у снимка свой, но
@@ -608,6 +684,7 @@ static void loopUi() {
   bool haveSample = vehicle_take(sample);
   if (haveSample) {
     cur = sample;
+#if SMARTDASH_FEATURE_SPORT
     // Поездка копится непрерывно, независимо от открытого экрана. Расход
     // приходит редко (раз в 5 с, медленный слот), флаг hasFuel отделяет «PID не
     // поддерживается» от честного нуля. Состояние линка — из фасада ELM, а не
@@ -615,44 +692,60 @@ static void loopUi() {
     trip_feed(cur.t_ms, cur.speed_kmh, cur.rpm, cur.coolant_c, cur.volt, connected,
               cur.fuel_lph, cur.hasFuel, cur.fuel_ms,
               cur.engine_load, cur.hasLoad, cur.load_ms);
+#endif
   }
+#if SMARTDASH_FEATURE_SPORT
   // Раз в 30 с счётчики уходят в NVS: писать пробег в флеш чаще нельзя.
   trip_tick(now);
+#endif
 
   // Команды канала с телефоном разбираются здесь же, в UI-задаче: кольцо
   // отдаёт строку копией, а подсказка навигатора живёт в этой же задаче.
   // Пакет `NV|` обновляет подсказку, `nav end` её гасит, остальное — в журнал.
+#if SMARTDASH_FEATURE_NAV
   link_cmds_poll();
   nav_track();
   nav_map_poll();
   nav_bg_poll();
+#endif
 
   t = micros();
   const ui::Id screenBeforeInput = screen();
   poll_touch();
   poll_button();
+#if SMARTDASH_FEATURE_SPORT
   // Радио у телефона («ELM OFF»): Trip, Drag и Diag без OBD бессмысленны, а
   // свайпами обратно на них не попасть. Если экран открыт в этот момент, уводим
-  // его на Dash.
+  // его на домашний экран.
   if (radioHeldByPhone() && (screen() == ui::Id::Trip || screen() == ui::Id::Drag ||
                              screen() == ui::Id::Diag)) {
     storage_log("UI screen: phone holds radio, leave %s",
                 screen() == ui::Id::Trip ? "trip"
                                          : (screen() == ui::Id::Drag ? "drag" : "diag"));
-    switchScreen(ui::Id::Dash);
+    switchScreen(homeScreen());
   }
+#endif
   perf_add(PERF_UI_INPUT, micros() - t);
 
   t = micros();
+#if SMARTDASH_FEATURE_SPORT
   // Снимок взят до обработки ввода. На входе в Drag он ещё с дашборда: такой
   // сэмпл мог бы сразу прервать замер (ELM LOST) или испортить интерполяцию.
   if (screen() == ui::Id::Drag && screenBeforeInput != ui::Id::Drag) haveSample = false;
+#endif
 
+#if SMARTDASH_FEATURE_DASH
   // Стартовая анимация приборов: идёт только пока ELM не подключён и только на
   // экранах, где есть что анимировать. Подключившийся адаптер прерывает её —
   // дальше значения приходят из OBD, а кадр снова выводится кусками.
-  boot_sweep_tick(now, screen() != ui::Id::Drag && screen() != ui::Id::Diag &&
-                           screen() != ui::Id::Trip);
+#if SMARTDASH_FEATURE_SPORT
+  const bool sweepAllowed = screen() != ui::Id::Drag && screen() != ui::Id::Diag &&
+                            screen() != ui::Id::Trip;
+#else
+  const bool sweepAllowed = true;
+#endif
+  boot_sweep_tick(now, sweepAllowed);
+#endif
 
   // Состояние связи живёт в фасаде ELM, а не в снимке, поэтому переход
   // «был линк → линка нет» обрабатывается здесь:
@@ -663,10 +756,13 @@ static void loopUi() {
   const bool linkWas = linkWasConnected;
   linkWasConnected = connected;
   if (linkWas && !connected) {
+#if SMARTDASH_FEATURE_SPORT
     trip_feed(0, 0, 0, COOLANT_NO_DATA, 0.0f, false);
     if (screen() == ui::Id::Drag) drag_feed(0, 0, 0, false);
+#endif
   }
 
+#if SMARTDASH_FEATURE_ELM && SMARTDASH_FEATURE_NAV
   // Радио перешло к телефону: OBD молчит, и прошлые значения показывать нельзя —
   // иначе нулевой тахометр выглядит как потерянный адаптер.
   const bool phoneHolds = elm_is_paused() && !sim;
@@ -680,6 +776,7 @@ static void loopUi() {
       storage_log("UI dash cleared: radio held by phone");
     }
   }
+#endif
 
   // Анимация карусели: пока кадр едет, обычная отрисовка экрана не нужна — на
   // панель уходят две видимые половины спрайтов. Данные продолжают копиться,
@@ -725,6 +822,7 @@ static bool showScreenByName(const char *name)
   {
     if (strcmp(name, m.key) == 0)
     {
+      if (!screenAvailable(m.screen)) return false;
       switchScreen(m.screen);
       return true;
     }
