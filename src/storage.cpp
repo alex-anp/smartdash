@@ -32,6 +32,7 @@
 #include <freertos/task.h>
 #include <algorithm>
 #include <errno.h>
+#include <new>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -150,6 +151,17 @@ struct LogChannel {
 static LogChannel elmLog{nullptr, nullptr, File(), false, 0, 0, false,
                          "/elm.log", "/elm.prev.log", 1024 * 1024, &logElmOn};
 
+// Потоковое чтение одного файла или пары prev/current журнала. Файл держится
+// открытым до конца выгрузки; при переходе через границу журнала открывается
+// следующий, а уже прочитанный закрывается.
+struct StorageReadStream {
+  File file;
+  const char* nextPath = nullptr;
+  size_t nextSize = 0;
+  size_t remaining = 0;
+  size_t segmentLeft = 0;
+};
+
 static const char* NS = "smartdash";
 static const char* KEY_LAST_ELM = "last_elm";
 static const char* KEY_LAST_ELM_TYPE = "last_elm_type";
@@ -189,6 +201,25 @@ static uint32_t dragSeq = 0;
 // список правится инкрементально.
 static std::vector<String> dragCache;
 static bool dragCacheValid = false;
+// Кэш разбора пика для уже завершённых CSV: список заездов перечисляет все
+// файлы, и повторный разбор каждого на каждый запрос стоил сотни мс.
+struct DragPeakCacheEntry {
+  String name;
+  size_t size;
+  bool found;
+  int maxSpeed;
+  uint32_t elapsedMs;
+};
+static std::vector<DragPeakCacheEntry> dragPeakCache;
+
+static void forgetDragPeak(const String& name) {
+  for (size_t i = 0; i < dragPeakCache.size(); i++) {
+    if (dragPeakCache[i].name == name) {
+      dragPeakCache.erase(dragPeakCache.begin() + i);
+      return;
+    }
+  }
+}
 
 // Вызывается только под мьютексом своего канала.
 static void ensureLogOpen(LogChannel& ch) {
@@ -451,6 +482,7 @@ static void initDragDir() {
   // Тот же список оставляем в кэше, чтобы первый же заезд не сканировал каталог.
   dragCache = old;
   dragCacheValid = true;
+  dragPeakCache.clear();
 }
 
 // Монтирование карты. SD_MMC.begin() без format_if_mount_failed: чужую карту
@@ -1056,6 +1088,92 @@ void storage_hold_log_rotation(bool hold) { holdLogRotation(elmLog, hold); }
 size_t storage_log_tail_start(size_t tailBytes) { return logTailStart(elmLog, tailBytes); }
 void storage_clear_log() { clearLog(elmLog); }
 
+StorageReadStream* storage_log_stream_open(size_t start, size_t size) {
+  if (!elmLog.mutex || !sdReady || size <= start) return nullptr;
+  xSemaphoreTake(elmLog.mutex, portMAX_DELAY);
+  if (!sdReady) {
+    xSemaphoreGive(elmLog.mutex);
+    return nullptr;
+  }
+  if (elmLog.open) elmLog.file.flush();
+  const size_t prevSize = fileSize(elmLog.prevPath);
+  const size_t curSize = elmLog.open ? elmLog.bytes : fileSize(elmLog.path);
+  const char* path = nullptr;
+  size_t inFileOffset = 0;
+  size_t available = 0;
+  if (start < prevSize) {
+    path = elmLog.prevPath;
+    inFileOffset = start;
+    available = prevSize - start;
+  } else if (start < prevSize + curSize) {
+    path = elmLog.path;
+    inFileOffset = start - prevSize;
+    available = prevSize + curSize - start;
+  }
+  if (!path || !available) {
+    xSemaphoreGive(elmLog.mutex);
+    return nullptr;
+  }
+  size_t remaining = size - start;
+  if (remaining > available) remaining = available;
+  const char* nextPath = nullptr;
+  size_t nextSize = 0;
+  if (path == elmLog.prevPath && remaining > prevSize - start) {
+    nextPath = elmLog.path;
+    nextSize = curSize;
+  }
+  File f = SD_MMC.open(path, "r");
+  if (f && inFileOffset && !f.seek(inFileOffset, SeekSet)) {
+    f.close();
+    f = File();
+  }
+  xSemaphoreGive(elmLog.mutex);
+  if (!f) return nullptr;
+  StorageReadStream* stream = new (std::nothrow) StorageReadStream();
+  if (!stream) {
+    f.close();
+    return nullptr;
+  }
+  stream->file = f;
+  stream->nextPath = nextPath;
+  stream->nextSize = nextSize;
+  stream->remaining = remaining;
+  stream->segmentLeft = remaining < available ? remaining : available;
+  return stream;
+}
+
+size_t storage_stream_read(StorageReadStream* stream, char* buf, size_t len) {
+  if (!stream || !buf || !len || !stream->remaining) return 0;
+  size_t total = 0;
+  while (total < len && stream->remaining > 0) {
+    if (!stream->segmentLeft) {
+      if (!stream->nextPath) break;
+      stream->file.close();
+      stream->file = SD_MMC.open(stream->nextPath, "r");
+      stream->nextPath = nullptr;
+      if (!stream->file) break;
+      stream->segmentLeft =
+          stream->nextSize < stream->remaining ? stream->nextSize : stream->remaining;
+      if (!stream->segmentLeft) break;
+    }
+    size_t want = len - total;
+    if (want > stream->remaining) want = stream->remaining;
+    if (want > stream->segmentLeft) want = stream->segmentLeft;
+    const size_t n = stream->file.read((uint8_t*)(buf + total), want);
+    if (!n) break;
+    total += n;
+    stream->remaining -= n;
+    stream->segmentLeft -= n;
+  }
+  return total;
+}
+
+void storage_stream_close(StorageReadStream* stream) {
+  if (!stream) return;
+  if (stream->file) stream->file.close();
+  delete stream;
+}
+
 // Мьютекс файла заезда с повторной проверкой готовности карты: mount мог быть
 // снят между проверкой флага и захватом мьютекса.
 static bool lockDrag() {
@@ -1180,6 +1298,7 @@ void storage_drag_reset() {
     if (name.length()) {
       SD_MMC.remove(dragPath(name).c_str());
       dragListCached();
+      forgetDragPeak(name);
       for (size_t i = 0; i < dragCache.size(); i++) {
         if (dragCache[i] == name) {
           dragCache.erase(dragCache.begin() + i);
@@ -1231,6 +1350,28 @@ size_t storage_drag_read_named(const String& name, char* buf, size_t len, size_t
   return n;
 }
 
+StorageReadStream* storage_drag_stream_open(const String& name) {
+  if (!name.length()) return nullptr;
+  if (!lockDrag()) return nullptr;
+  if (dragFile) dragFile.flush();
+  File f = SD_MMC.open(dragPath(name).c_str(), "r");
+  const size_t size = f ? f.size() : 0;
+  xSemaphoreGive(dragMutex);
+  if (!f || !size) {
+    if (f) f.close();
+    return nullptr;
+  }
+  StorageReadStream* stream = new (std::nothrow) StorageReadStream();
+  if (!stream) {
+    f.close();
+    return nullptr;
+  }
+  stream->file = f;
+  stream->remaining = size;
+  stream->segmentLeft = size;
+  return stream;
+}
+
 // Разбор одной строки CSV; вызывается и для последней строки без перевода.
 static void parseDragPeakLine(const char* line, bool& haveT0, uint32_t& t0,
                               int& maxSpd, uint32_t& maxT, bool& found) {
@@ -1258,17 +1399,34 @@ static void parseDragPeakLine(const char* line, bool& haveT0, uint32_t& t0,
   }
 }
 
-bool storage_drag_peak_named(const String& name, int* maxSpeedKmh, uint32_t* elapsedMs) {
+bool storage_drag_peak_named(const String& name, int* maxSpeedKmh, uint32_t* elapsedMs,
+                             size_t* sizeBytes) {
   if (maxSpeedKmh) *maxSpeedKmh = 0;
   if (elapsedMs) *elapsedMs = 0;
+  if (sizeBytes) *sizeBytes = 0;
   if (!name.length()) return false;
   if (!lockDrag()) return false;
+  const bool active = dragFile && String(dragFile.name()) == dragPath(name);
+  if (!active) {
+    for (size_t i = 0; i < dragPeakCache.size(); i++) {
+      const DragPeakCacheEntry& e = dragPeakCache[i];
+      if (e.name == name) {
+        xSemaphoreGive(dragMutex);
+        if (sizeBytes) *sizeBytes = e.size;
+        if (!e.found) return false;
+        if (maxSpeedKmh) *maxSpeedKmh = e.maxSpeed;
+        if (elapsedMs) *elapsedMs = e.elapsedMs;
+        return true;
+      }
+    }
+  }
   if (dragFile) dragFile.flush();
   File f = SD_MMC.open(dragPath(name).c_str(), "r");
   if (!f) {
     xSemaphoreGive(dragMutex);
     return false;
   }
+  const size_t fileSizeBytes = f.size();
 
   bool haveT0 = false;
   uint32_t t0 = 0;
@@ -1277,17 +1435,21 @@ bool storage_drag_peak_named(const String& name, int* maxSpeedKmh, uint32_t* ela
   bool found = false;
   char line[160];
   size_t len = 0;
-  while (f.available()) {
-    int c = f.read();
-    if (c < 0) break;
-    if (c == '\r') continue;
-    if (c != '\n') {
-      if (len + 1 < sizeof(line)) line[len++] = (char)c;
-      continue;
+  char chunk[512];
+  while (true) {
+    const size_t got = f.read((uint8_t*)chunk, sizeof(chunk));
+    if (!got) break;
+    for (size_t i = 0; i < got; i++) {
+      const char c = chunk[i];
+      if (c == '\r') continue;
+      if (c != '\n') {
+        if (len + 1 < sizeof(line)) line[len++] = c;
+        continue;
+      }
+      line[len] = '\0';
+      len = 0;
+      parseDragPeakLine(line, haveT0, t0, maxSpd, maxT, found);
     }
-    line[len] = '\0';
-    len = 0;
-    parseDragPeakLine(line, haveT0, t0, maxSpd, maxT, found);
   }
   // Последняя строка может не заканчиваться переводом строки.
   if (len > 0) {
@@ -1295,11 +1457,26 @@ bool storage_drag_peak_named(const String& name, int* maxSpeedKmh, uint32_t* ela
     parseDragPeakLine(line, haveT0, t0, maxSpd, maxT, found);
   }
   f.close();
+  const uint32_t elapsed = found && maxT >= t0 ? (maxT - t0) : 0;
+  if (!active) {
+    DragPeakCacheEntry entry;
+    entry.name = name;
+    entry.size = fileSizeBytes;
+    entry.found = found;
+    entry.maxSpeed = maxSpd;
+    entry.elapsedMs = elapsed;
+    if (dragPeakCache.size() >= DRAG_MAX_FILES) {
+      const String oldest = dragPeakCache.front().name;
+      forgetDragPeak(oldest);
+    }
+    dragPeakCache.push_back(entry);
+  }
   xSemaphoreGive(dragMutex);
 
+  if (sizeBytes) *sizeBytes = fileSizeBytes;
   if (!found) return false;
   if (maxSpeedKmh) *maxSpeedKmh = maxSpd;
-  if (elapsedMs) *elapsedMs = maxT >= t0 ? (maxT - t0) : 0;
+  if (elapsedMs) *elapsedMs = elapsed;
   return true;
 }
 
@@ -1316,6 +1493,7 @@ void storage_drag_remove(const String& name) {
   }
   SD_MMC.remove(dragPath(name).c_str());
   dragListCached();
+  forgetDragPeak(name);
   for (size_t i = 0; i < dragCache.size(); i++) {
     if (dragCache[i] == name) {
       dragCache.erase(dragCache.begin() + i);
@@ -1345,6 +1523,7 @@ void storage_drag_clear() {
   }
   dragCache.clear();
   dragCacheValid = true;
+  dragPeakCache.clear();
   xSemaphoreGive(dragMutex);
 }
 

@@ -116,6 +116,12 @@ void sendForbidden() {
   server.send(403, "text/plain; charset=utf-8", "Forbidden");
 }
 
+// HTML-страницы не кэшируем: ссылки и CSS должны совпадать с текущей прошивкой.
+void sendHtml(const String& html) {
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "text/html; charset=utf-8", html);
+}
+
 // Все мутации — только POST с токеном из формы, полученной с этой же страницы.
 bool csrfValid() {
   return server.method() == HTTP_POST && csrfToken.length() && server.hasArg("csrf") &&
@@ -142,42 +148,30 @@ void handle_log_toggle(const char* redirectUri) {
 // Потоковая отдача журнала порциями: целиком (?all=1) или последние
 // HTTP_TAIL_BYTES. Чтение идёт с карты кусками, в памяти держится один буфер.
 struct LogStream {
-  size_t (*sizeFn)();                                   // полный размер файла
-  size_t (*tailStart)(size_t tailBytes);                // начало хвоста
-  size_t (*read)(char* dst, size_t len, size_t pos);    // чтение куска
-  void (*hold)(bool on);                                // запрет ротации
-  const char* downName;                                 // имя для ?dl=1
+  size_t (*sizeFn)();                    // полный размер файла
+  size_t (*tailStart)(size_t tailBytes); // начало хвоста
+  void (*hold)(bool on);                 // запрет ротации
+  const char* downName;                  // имя для ?dl=1
 };
 
-// Отдача содержимого порциями фиксированного размера: в памяти держится один
-// буфер, длина ответа неизвестна заранее (CONTENT_LENGTH_UNKNOWN). Контекст
-// чтения передаётся непрозрачным указателем — так потоковый CSV и журнал
-// используют один и тот же цикл.
-using ReadChunk = size_t (*)(const void* ctx, char* dst, size_t len, size_t pos);
-
-void streamChunks(const void* ctx, size_t size, size_t start, ReadChunk read,
-                  const char* mime) {
+// Потоковая отдача содержимого порциями фиксированного размера: в памяти
+// держится один буфер, а файл открыт один раз на всю выгрузку. Длина ответа
+// неизвестна заранее (CONTENT_LENGTH_UNKNOWN).
+void streamChunks(StorageReadStream* stream, size_t size, size_t start, const char* mime) {
   server.setContentLength(CONTENT_LENGTH_UNKNOWN);
   server.send(200, mime, "");
-  char buf[512];
+  char buf[1024];
   size_t pos = start;
-  while (pos < size) {
+  while (stream && pos < size) {
     size_t want = sizeof(buf);
     if (want > size - pos) want = size - pos;
-    const size_t n = read(ctx, buf, want, pos);
+    const size_t n = storage_stream_read(stream, buf, want);
     if (!n) break;
     server.sendContent(buf, n);
     pos += n;
   }
+  storage_stream_close(stream);
   server.sendContent("");
-}
-
-size_t readLogChunk(const void* ctx, char* dst, size_t len, size_t pos) {
-  return static_cast<const LogStream*>(ctx)->read(dst, len, pos);
-}
-
-size_t readDragChunk(const void* ctx, char* dst, size_t len, size_t pos) {
-  return storage_drag_read_named(*(const String*)ctx, dst, len, pos);
 }
 
 void stream_log(const LogStream& log) {
@@ -191,7 +185,8 @@ void stream_log(const LogStream& log) {
   log.hold(true);
   const size_t size = log.sizeFn();
   const size_t start = boolArg("all") ? 0 : log.tailStart(HTTP_TAIL_BYTES);
-  streamChunks(&log, size, start, readLogChunk, "text/plain; charset=utf-8");
+  StorageReadStream* stream = storage_log_stream_open(start, size);
+  streamChunks(stream, size, start, "text/plain; charset=utf-8");
   log.hold(false);
 }
 
@@ -240,7 +235,7 @@ bool decimalArg(const char* key, float& out) {
 String numField(const char* key, const char* label, const String& value,
                 const String& min, const String& max, const char* step,
                 const char* unit, const char* inputmode = "numeric") {
-  String h = "<label><span>";
+  String h = "<label>";
   h += label;
   h += " <em>(";
   h += unit;
@@ -269,9 +264,9 @@ struct SelectOption {
 
 String selectField(const char* name, const char* label,
                    const SelectOption* opts, size_t count, int current) {
-  String h = "<label><span>";
+  String h = "<label>";
   h += label;
-  h += "</span></label><select name='";
+  h += "</label><select name='";
   h += name;
   h += "'>";
   for (size_t i = 0; i < count; i++) {
@@ -340,29 +335,26 @@ String pageHead(const String& title) {
        "fieldset{border:1px solid #333;border-radius:8px;margin:0 0 14px;padding:8px 12px 12px}"
        "legend{color:#6c6;padding:0 6px}label{display:block;margin-top:10px;color:#bbb;font-size:14px}"
        "em{color:#888;font-style:normal}"
-       "input,select{box-sizing:border-box;width:100%;font-size:16px;padding:10px;margin-top:4px;"
+       "input,select,button,.btn{box-sizing:border-box}"
+       "input,select{width:100%;font-size:16px;padding:10px;margin-top:4px;"
        "border:1px solid #444;border-radius:6px;background:#1c1c22;color:#fff}"
-       "button,.btn{box-sizing:border-box;display:block;width:100%;padding:12px;font-family:inherit;"
+       "button,.btn{display:block;width:100%;padding:12px;font-family:inherit;"
        "font-size:17px;line-height:1.4;border:0;border-radius:8px;background:#2a8;color:#000;"
        "font-weight:bold;text-align:center;text-decoration:none;margin:8px 0}"
        ".btn.alt{background:#28323c;color:#dce}"
-        ".btn.danger{background:#a33;color:#fff}"
-        ".row{display:flex;gap:8px;align-items:stretch}"
-        ".row>*,.row form>*{flex:1;width:auto;margin:8px 0;padding:10px 4px;font-size:15px}"
-         ".row form{display:contents}"
-       "a{color:#7bd}.ok{background:#163;border-radius:6px;padding:8px 10px;margin-bottom:12px}"
+       ".btn.danger{background:#a33;color:#fff}"
+       ".row{display:flex;gap:8px;align-items:stretch}"
+       ".row>*,.row form>*{flex:1;width:auto;margin:8px 0;padding:10px 4px;font-size:15px}"
+       ".row form{display:contents}"
+       "a{color:#7bd}a,button{touch-action:manipulation;cursor:pointer}"
+       ".ok{background:#163;border-radius:6px;padding:8px 10px;margin-bottom:12px}"
        ".hint{color:#888;font-size:13px}"
-        ".err{background:#422;border-radius:6px;padding:8px 10px;margin-bottom:12px}"
-        "canvas{width:100%;height:260px;display:block;background:#15151b;"
-        "border:1px solid #333;border-radius:8px;margin:8px 0}"
-        ".legend{font-size:13px;color:#bbb;margin:4px 0 10px}"
-        ".legend i{display:inline-block;width:10px;height:10px;border-radius:2px;"
-        "margin:0 4px 0 10px}.legend i:first-child{margin-left:0}"
-        "table{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px}"
-        "th,td{padding:5px 4px;border-bottom:1px solid #333;text-align:right;"
-        "white-space:nowrap}th{color:#8a8}td.ev{text-align:left;color:#bbb}"
-        ".res td{background:#163;color:#fff;font-weight:bold}"
-        ".tablewrap{overflow-x:auto}</style></head><body><main><h1>SmartDash</h1>";
+       ".err{background:#422;border-radius:6px;padding:8px 10px;margin-bottom:12px}"
+       "table{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px}"
+       "th,td{padding:5px 4px;border-bottom:1px solid #333;text-align:right;"
+       "white-space:nowrap}th{color:#8a8}td.ev{text-align:left;color:#bbb}"
+       ".res td{background:#163;color:#fff;font-weight:bold}"
+       ".tablewrap{overflow-x:auto}</style></head><body><main><h1>SmartDash</h1>";
   if (title.length()) {
     p += "<p class='hint'>";
     p += htmlEscape(title);
@@ -544,6 +536,7 @@ String logPage(bool cleared) {
 // с графиком и таблицей (/drag-view), скачивание и удаление — рядом в одном ряду.
 String dragPage(bool cleared, bool deleted) {
   String p = pageHead("Drag log");
+  p.reserve(8192);
   if (cleared) p += noticeBox("ok", "Drag logs cleared.");
   if (deleted) p += noticeBox("ok", "Drag run deleted.");
   const size_t n = storage_drag_count();
@@ -562,7 +555,8 @@ String dragPage(bool cleared, bool deleted) {
       const String idx = String(i);
       int peakSpeed = 0;
       uint32_t peakMs = 0;
-      const bool hasPeak = storage_drag_peak_named(name, &peakSpeed, &peakMs);
+      size_t sizeBytes = 0;
+      const bool hasPeak = storage_drag_peak_named(name, &peakSpeed, &peakMs, &sizeBytes);
       p += "<fieldset><legend>RUN ";
       p += String(i + 1);
       if (hasPeak) {
@@ -575,7 +569,7 @@ String dragPage(bool cleared, bool deleted) {
       p += "</legend><p>";
       p += htmlEscape(name);
       p += "</p><p class='hint'>";
-      p += String(storage_drag_size_named(name));
+      p += String(sizeBytes);
       p += " bytes</p><div class='row'>";
       p += btnLink("VIEW", "/drag-view?n=" + idx);
       p += btnLink("DOWNLOAD", "/drag-csv?n=" + idx + "&amp;dl=1", "btn alt");
@@ -594,234 +588,353 @@ String dragPage(bool cleared, bool deleted) {
   return p + pageTail();
 }
 
-// Просмотр одного заезда: CSV читается браузером с /drag-csv, по нему рисуется
-// график скорости и оборотов, ниже — таблица сэмплов с интерполяцией.
+// Просмотр одного заезда: CSV читается браузером с /drag-csv, по нему строятся
+// сводка, график скорости и оборотов и таблица отметок.
 String dragViewPage(size_t index) {
   String p = pageHead("Drag run");
-  p += "<fieldset><legend>RUN " + String(index + 1) +
-       "</legend><p class='hint' id='meta'></p></fieldset>";
+  p.reserve(16384);
+  p += "<style>canvas{width:100%;height:260px;display:block;background:#15151b;"
+       "border:1px solid #333;border-radius:8px;margin:8px 0}"
+       ".legend{font-size:13px;color:#bbb;margin:4px 0 10px}"
+       ".legend i{display:inline-block;width:10px;height:10px;border-radius:2px;"
+       "margin:0 4px 0 10px}.legend i:first-child{margin-left:0}"
+       ".charthead{text-align:center;margin:10px 0 4px}"
+       ".charttitle{font-weight:bold;font-size:15px;letter-spacing:.5px}"
+       ".chartlegend{display:flex;justify-content:center;gap:12px;flex-wrap:wrap;margin:2px 0 6px}"
+       ".chartlegend span{white-space:nowrap}"
+       ".chartlegend i{margin:0 4px 0 0}"
+       ".summary{font-size:18px;font-weight:bold;margin-top:2px}"
+       ".abort{color:#ff9d2e;font-weight:bold;margin:10px 0}"
+       ".splits th,.splits td{text-align:center;font-variant-numeric:tabular-nums;"
+       "font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}"
+       "</style>";
+  p += "<fieldset><legend>RUN #" + String(index + 1) +
+       "</legend><div id='summary' class='summary'></div></fieldset>";
   p += "<div id='msg' class='hint'></div>";
+  p += "<div class='charthead'><div class='charttitle'>SPEED / RPM</div>";
+  p += "<div class='legend chartlegend'>"
+       "<span><i style='background:#3b9cff'></i>Speed, km/h</span>"
+       "<span><i style='background:#3ddc84'></i>RPM x1000</span></div></div>";
   p += "<canvas id='chart'></canvas>";
-  p += "<div class='legend'><i style='background:#4dd'></i>speed, km/h"
-       "<i style='background:#fa5'></i>rpm</div>";
-  p += "<p class='hint'>Decimals are estimates: OBD speed is integer km/h; "
-       "the fractional part comes from smoothed rpm inside each 1 km/h bin, "
-       "then interpolated to 50 ms.</p>";
-  p += "<div id='summary' class='hint'></div>";
-  p += "<div class='tablewrap'><table id='samples'></table></div>";
+  p += "<div class='tablewrap'><table id='splits' class='splits'>"
+       "<thead><tr><th>KM/H</th><th>TIME</th><th>SPLIT</th></tr></thead>"
+       "<tbody></tbody></table></div>";
+  p += "<div id='abort' class='abort' hidden></div>";
   p += "<div class='row'>";
   p += btnLink("BACK", "/drag", "btn alt");
   p += "<a class='btn' href='/drag-csv?n=" + String(index) +
-       "&amp;dl=1'>DOWNLOAD CSV</a></div>";
+       "&amp;dl=1'>Download full CSV</a></div>";
   p += "<script>";
   p += "const DRAG_INDEX = " + String(index) + ";\n";
   p += R"JS(
 (function(){
   const msg = document.getElementById('msg');
+
+  function fmtCs(cs){
+    return (Math.max(0, cs) / 100).toFixed(2);
+  }
+
+  // Пересечение порогов 10..100 км/ч по сэмплам, если в CSV нет строки
+  // RESULT/ABORT с готовыми отметками.
+  function computeSplits(samples, launchMilliseconds){
+    const out = [];
+    for (let speed = 10; speed <= 100; speed += 10) {
+      let cs = -1;
+      for (let i = 0; i < samples.length; i++) {
+        if (i === 0) {
+          if (samples[i].speed >= speed) {
+            cs = Math.max(0, Math.round((samples[i].t - launchMilliseconds) / 10));
+            break;
+          }
+          continue;
+        }
+        const a = samples[i - 1], b = samples[i];
+        if (a.speed < speed && b.speed >= speed && b.t > a.t) {
+          const f = (speed - a.speed) / (b.speed - a.speed);
+          const t = a.t + (b.t - a.t) * f;
+          cs = Math.max(0, Math.round((t - launchMilliseconds) / 10));
+          break;
+        }
+      }
+      out.push(cs);
+    }
+    return out;
+  }
+
   fetch('/drag-csv?n=' + DRAG_INDEX).then(function(r){
     if (!r.ok) throw new Error('HTTP ' + r.status);
     return r.text();
   }).then(function(text){
     const all = [];
     text.split(/\r?\n/).forEach(function(line){
-      if (!line.trim()) return;
-      if (line.charAt(0) === '#') {
-        document.getElementById('meta').textContent = line.slice(1).trim();
-        return;
-      }
+      if (!line.trim() || line.charAt(0) === '#') return;
       const c = line.split(',');
       if (c.length < 6 || c[0] === 't_ms') return;
       all.push(c);
     });
-    const isResult = function(c){ return c[5].indexOf('RESULT') === 0 || c[5].indexOf('ABORT') === 0; };
-    const samples = all.filter(function(c){ return !isResult(c); });
-    const result = all.filter(isResult).pop() || null;
-    let first = -1;
+    const isResult = function(c){
+      return c[5].indexOf('RESULT') === 0 || c[5].indexOf('ABORT') === 0;
+    };
+    const resultRow = all.filter(isResult).pop() || null;
+    const samples = all.filter(function(c){ return !isResult(c); }).map(function(c){
+      return {t: Number(c[0]), rpm: Number(c[3]), speed: Number(c[4]), event: c[5] || ''};
+    }).filter(function(s){
+      return isFinite(s.t) && isFinite(s.rpm) && isFinite(s.speed);
+    });
+    if (!samples.length) { msg.textContent = 'No samples in this run.'; return; }
+
+    // Точка старта: последний ARM перед первым RUN; стартовый сэмпл скачка
+    // оборотов записан ещё с событием ARM. Без RUN берём первый сэмпл.
+    let firstRun = -1;
     for (let i = 0; i < samples.length; i++) {
-      if (Number(samples[i][4]) > 0) { first = i; break; }
+      if (samples[i].event === 'RUN') { firstRun = i; break; }
     }
-    // Один сэмпл до начала движения — точка отсчёта; остальные нули (включая
-    // на остановке) не показываем.
-    const rows = [];
-    if (first >= 0) {
-      if (first > 0) rows.push(samples[first - 1]);
-      for (let i = first; i < samples.length; i++) {
-        if (Number(samples[i][4]) > 0) rows.push(samples[i]);
+    let launchMilliseconds = samples[0].t;
+    if (firstRun > 0) {
+      for (let i = firstRun - 1; i >= 0; i--) {
+        if (samples[i].event === 'ARM') {
+          launchMilliseconds = samples[i].t;
+          break;
+        }
       }
     }
-    if (!rows.length) { msg.textContent = 'No moving samples in this run.'; return; }
-    // OBD отдаёт целые км/ч. Дробную часть оцениваем по оборотам внутри
-    // интервала с одинаковой скоростью. Джиттер оборотов (~±1.5%) больше,
-    // чем шаг оборотов между соседними км/ч, поэтому деление на разность
-    // соседних групп давало выбросы до 100 км/ч. Сглаживаем обороты, берём
-    // наклон по окну ±10 сэмплов и ограничиваем дробную часть диапазоном [0,1).
-    const raw = rows.map(function(c){
-      return {t:Number(c[0]), r:Number(c[3]), s:Number(c[4])};
+
+    let maxSpeed = 0;
+    let maxSpeedT = samples[0].t;
+    samples.forEach(function(s){
+      if (s.speed > maxSpeed) {
+        maxSpeed = s.speed;
+        maxSpeedT = s.t;
+      }
     });
-    const n = raw.length;
-    const smoothRpm = [];
+    const maxSpeedCs = Math.max(0, Math.round((maxSpeedT - launchMilliseconds) / 10));
+    document.getElementById('summary').textContent =
+      Math.round(maxSpeed) + ' km/h - ' + fmtCs(maxSpeedCs);
+
+    let splits;
+    if (resultRow && resultRow[7] && resultRow[7].length) {
+      splits = resultRow[7].split('|').map(function(v){ return parseInt(v, 10); });
+    } else {
+      splits = computeSplits(samples, launchMilliseconds);
+    }
+
+    if (resultRow && resultRow[5].indexOf('ABORT') === 0) {
+      const reason = resultRow[5].slice(5).replace(/^:/, '').trim() || 'ABORT';
+      const abortEl = document.getElementById('abort');
+      abortEl.textContent = 'Run aborted: ' + reason;
+      abortEl.hidden = false;
+    }
+
+    const body = document.querySelector('#splits tbody');
+    const addRow = function(kmh, timeCs, splitCs){
+      const tr = document.createElement('tr');
+      [String(kmh), fmtCs(timeCs), fmtCs(splitCs)].forEach(function(v){
+        const td = document.createElement('td');
+        td.textContent = v;
+        tr.appendChild(td);
+      });
+      body.appendChild(tr);
+    };
+    const reached = [];
+    for (let i = 0; i < splits.length && i < 10; i++) {
+      const cs = splits[i];
+      if (isFinite(cs) && cs >= 0) reached.push({kmh: (i + 1) * 10, cs: cs});
+    }
+    let lastCs = 0;
+    reached.forEach(function(item){
+      addRow(item.kmh, item.cs, item.cs - lastCs);
+      lastCs = item.cs;
+    });
+    const lastKmh = reached.length ? reached[reached.length - 1].kmh : 0;
+    let maxSpeedDeltaCs = null;
+    if (maxSpeed > lastKmh) {
+      maxSpeedDeltaCs = maxSpeedCs - lastCs;
+      addRow(Math.round(maxSpeed), maxSpeedCs, maxSpeedDeltaCs);
+    }
+
+    const points = buildChartSeries(samples);
+    draw(points, samples, launchMilliseconds, maxSpeed, maxSpeedCs);
+  }).catch(function(e){ msg.textContent = 'Load error: ' + e.message; });
+
+  // Сглаживание линий графика: обороты усредняются по окну ±4 сэмпла, дробная
+  // часть скорости оценивается по оборотам внутри полосы одинаковой целой
+  // скорости, затем обе величины интерполируются на сетку 50 мс.
+  function buildChartSeries(samples){
+    const n = samples.length;
+    const smoothRpm = new Array(n);
     for (let i = 0; i < n; i++) {
       const a = Math.max(0, i - 4), b = Math.min(n - 1, i + 4);
       let sum = 0;
-      for (let k = a; k <= b; k++) sum += raw[k].r;
-      smoothRpm.push(sum / (b - a + 1));
+      for (let k = a; k <= b; k++) sum += samples[k].rpm;
+      smoothRpm[i] = sum / (b - a + 1);
     }
-    const groups = [];
-    raw.forEach(function(p, i){
-      if (i === 0 || p.s !== raw[i - 1].s) {
-        groups.push({s:p.s, sum:0, n:0, rpm:0});
-      }
-      groups[groups.length - 1].sum += smoothRpm[i];
-      groups[groups.length - 1].n++;
-    });
-    groups.forEach(function(g){ g.rpm = g.sum / g.n; });
-    const bySpeed = {};
-    groups.forEach(function(g){ bySpeed[g.s] = g; });
+    const speedEst = new Array(n);
+    const posIdx = [];
+    for (let i = 0; i < n; i++) {
+      speedEst[i] = samples[i].speed;
+      if (samples[i].speed > 0) posIdx.push(i);
+    }
+    if (posIdx.length >= 2) {
+      const posRpm = posIdx.map(function(idx){ return smoothRpm[idx]; });
+      const groups = [];
+      posIdx.forEach(function(idx, i) {
+        const sp = samples[idx].speed;
+        if (i === 0 || sp !== samples[posIdx[i - 1]].speed) {
+          groups.push({s: sp, sum: 0, n: 0, rpm: 0});
+        }
+        const g = groups[groups.length - 1];
+        g.sum += posRpm[i];
+        g.n++;
+      });
+      groups.forEach(function(g){ g.rpm = g.sum / g.n; });
+      const bySpeed = {};
+      groups.forEach(function(g){ bySpeed[g.s] = g; });
 
-    // Резервный наклон: регрессия оборотов по целой скорости всем заездом.
-    let sx = 0, sy = 0, sxx = 0, sxy = 0;
-    groups.forEach(function(g){
-      sx += g.s; sy += g.rpm; sxx += g.s * g.s; sxy += g.s * g.rpm;
-    });
-    const gn = groups.length;
-    const denom = gn * sxx - sx * sx;
-    const globalSlope = Math.abs(denom) > 1e-6 ? (gn * sxy - sx * sy) / denom : 1;
+      let sx = 0, sy = 0, sxx = 0, sxy = 0;
+      groups.forEach(function(g){
+        sx += g.s; sy += g.rpm; sxx += g.s * g.s; sxy += g.s * g.rpm;
+      });
+      const gn = groups.length;
+      const denom = gn * sxx - sx * sx;
+      const globalSlope = Math.abs(denom) > 1e-6 ? (gn * sxy - sx * sy) / denom : 1;
+      const est = [];
+      posIdx.forEach(function(idx, i) {
+        const sp = samples[idx].speed;
+        const a = Math.max(0, i - 10), b = Math.min(posIdx.length - 1, i + 10);
+        const ds = samples[posIdx[b]].speed - samples[posIdx[a]].speed;
+        const slope = Math.abs(ds) >= 3 ? (posRpm[b] - posRpm[a]) / ds : globalSlope;
+        const g = bySpeed[sp];
+        let d = Math.abs(slope) > 1e-6 ? slope : globalSlope;
+        if (Math.abs(d) <= 1e-6) d = 1;
+        const frac = 0.5 + (posRpm[i] - g.rpm) / d;
+        est.push(sp + Math.max(0, Math.min(0.999, frac)));
+      });
+      posIdx.forEach(function(idx, i) {
+        const a = Math.max(0, i - 2), b = Math.min(posIdx.length - 1, i + 2);
+        let sum = 0;
+        for (let k = a; k <= b; k++) sum += est[k];
+        speedEst[idx] = sum / (b - a + 1);
+      });
+    }
 
-    const est = [];
-    raw.forEach(function(p, i){
-      const a = Math.max(0, i - 10), b = Math.min(n - 1, i + 10);
-      const ds = raw[b].s - raw[a].s;
-      const slope = Math.abs(ds) >= 3 ? (smoothRpm[b] - smoothRpm[a]) / ds : globalSlope;
-      const g = bySpeed[p.s];
-      const d = Math.abs(slope) > 1e-6 ? slope : globalSlope;
-      // OBD округляет вниз: истинная скорость лежит в [v, v+1).
-      const frac = 0.5 + (smoothRpm[i] - g.rpm) / d;
-      est.push(p.s + Math.max(0, Math.min(0.999, frac)));
-    });
-    // Небольшое сглаживание убирает ступеньки на границах целых интервалов.
-    // Обороты на графике тоже берём сглаженными.
-    raw.forEach(function(p, i){
-      const a = Math.max(0, i - 2), b = Math.min(n - 1, i + 2);
-      let sum = 0;
-      for (let k = a; k <= b; k++) sum += est[k];
-      p.s = sum / (b - a + 1);
-      p.r = smoothRpm[i];
-    });
-    const t0 = raw[0].t;
-    const tEnd = raw[n - 1].t;
-    const series = [];
+    const t0 = samples[0].t, tEnd = samples[n - 1].t;
+    const out = [];
     let j = 0;
     for (let t = t0; t <= tEnd; t += 50) {
-      while (j < n - 1 && raw[j + 1].t < t) j++;
-      const a = raw[j], b = raw[j + 1] || a;
+      while (j < n - 1 && samples[j + 1].t < t) j++;
+      const j1 = Math.min(n - 1, j + 1);
+      const a = samples[j], b = samples[j1];
       const f = b.t > a.t ? (t - a.t) / (b.t - a.t) : 0;
-      series.push({t:t, s:a.s + (b.s - a.s) * f, r:a.r + (b.r - a.r) * f});
+      out.push({
+        t: t,
+        speed: speedEst[j] + (speedEst[j1] - speedEst[j]) * f,
+        rpm: smoothRpm[j] + (smoothRpm[j1] - smoothRpm[j]) * f
+      });
     }
-    draw(series);
-    fillTable(series, result);
-  }).catch(function(e){ msg.textContent = 'Load error: ' + e.message; });
+    return out;
+  }
 
-  function draw(series){
+  function draw(points, samples, launchMilliseconds, maxSpeed, maxSpeedCs){
     const cv = document.getElementById('chart');
     const dpr = window.devicePixelRatio || 1;
     const w = cv.clientWidth || 360, h = 260;
     cv.width = Math.round(w * dpr);
     cv.height = Math.round(h * dpr);
     const ctx = cv.getContext('2d');
-    ctx.scale(dpr, dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.fillStyle = '#15151b';
     ctx.fillRect(0, 0, w, h);
 
-    const padL = 38, padR = 38, padT = 14, padB = 26;
+    const padL = 42, padR = 42, padT = 16, padB = 28;
     const x0 = padL, x1 = w - padR, y0 = h - padB, y1 = padT;
-    const t0 = series[0].t, tEnd = series[series.length - 1].t;
-    let maxS = 10, maxR = 1000;
-    series.forEach(function(p){
-      maxS = Math.max(maxS, p.s);
-      maxR = Math.max(maxR, p.r);
-    });
-    maxS = Math.ceil((maxS + 5) / 10) * 10;
-    maxR = Math.ceil((maxR + 500) / 1000) * 1000;
 
-    const X = function(t){ return x0 + (t - t0) / Math.max(1, tEnd - t0) * (x1 - x0); };
-    const YS = function(v){ return y0 - v / maxS * (y0 - y1); };
-    const YR = function(v){ return y0 - v / maxR * (y0 - y1); };
+    let maxRpm = 0;
+    samples.forEach(function(s){ maxRpm = Math.max(maxRpm, s.rpm); });
+    const speedTop = Math.max(100, maxSpeed);
+    const speedStep = Math.max(10, speedTop / 5);
+    const rpmTop = Math.max(10000, Math.ceil(maxRpm / 2000) * 2000);
+    const rpmStep = 2000;
 
-    ctx.strokeStyle = '#2a2a32';
+    const firstRel = (points[0].t - launchMilliseconds) / 1000;
+    const lastRel = (points[points.length - 1].t - launchMilliseconds) / 1000;
+    const tMin = Math.min(-3, Math.floor(firstRel));
+    const tMax = Math.max(1, Math.ceil(lastRel));
+
+    const X = function(tSec){
+      return x0 + (tSec - tMin) / Math.max(1e-6, tMax - tMin) * (x1 - x0);
+    };
+    const Y = function(v){ return y0 - v / speedTop * (y0 - y1); };
+
     ctx.lineWidth = 1;
-    ctx.font = '11px system-ui';
-    ctx.fillStyle = '#888';
-    for (let i = 0; i <= 4; i++) {
-      const y = y1 + (y0 - y1) * i / 4;
-      ctx.beginPath(); ctx.moveTo(x0, y); ctx.lineTo(x1, y); ctx.stroke();
-      ctx.textAlign = 'right';
-      ctx.fillText(String(Math.round(maxS * (4 - i) / 4)), x0 - 4, y + 4);
-      ctx.textAlign = 'left';
-      ctx.fillText(String(Math.round(maxR * (4 - i) / 4)), x1 + 4, y + 4);
-    }
-    // Шкала времени: 5 подписей через равные интервалы, а не одна общая длительность.
+    ctx.font = '10px system-ui';
+
+    // Левая ось: скорость, деления от 0 до speedTop с шагом speedTop/5.
     for (let i = 0; i <= 5; i++) {
-      const x = x0 + (x1 - x0) * i / 5;
-      ctx.beginPath(); ctx.moveTo(x, y1); ctx.lineTo(x, y0); ctx.stroke();
-      const sec = (tEnd - t0) * i / 5 / 1000;
-      ctx.textAlign = 'center';
-      ctx.fillText(sec.toFixed(1) + 's', x, y0 + 14);
+      const v = i * speedStep;
+      const y = Y(v);
+      ctx.strokeStyle = '#2a2a32';
+      ctx.beginPath(); ctx.moveTo(x0, y); ctx.lineTo(x1, y); ctx.stroke();
+      ctx.fillStyle = '#5aa9ff';
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(String(Math.round(v)), x0 - 5, y);
     }
 
-    function plot(key, Y, color){
-      ctx.strokeStyle = color;
+    // Правая ось: обороты x1000, деления с шагом 2000 об/мин.
+    for (let v = 0; v <= rpmTop; v += rpmStep) {
+      const y = Y(v * speedTop / rpmTop);
+      ctx.strokeStyle = '#2a2a32';
+      ctx.beginPath(); ctx.moveTo(x1, y); ctx.lineTo(x1 + 3, y); ctx.stroke();
+      ctx.fillStyle = '#5fd47f';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(String(v / 1000), x1 + 6, y);
+    }
+
+    // Ось X: время разгона в секундах с шагом 1 с.
+    ctx.font = '9px system-ui';
+    for (let t = tMin; t <= tMax; t++) {
+      const x = X(t);
+      ctx.strokeStyle = '#2a2a32';
+      ctx.beginPath(); ctx.moveTo(x, y1); ctx.lineTo(x, y0); ctx.stroke();
+      ctx.fillStyle = '#888';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      ctx.fillText(String(t), x, y0 + 5);
+    }
+
+    // Старт разгона: сплошная серая линия на 0.
+    ctx.save();
+    ctx.strokeStyle = '#888';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.moveTo(X(0), y1); ctx.lineTo(X(0), y0); ctx.stroke();
+    ctx.restore();
+
+    // Момент максимальной скорости: пунктирная синяя линия.
+    ctx.save();
+    ctx.strokeStyle = '#5aa9ff';
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([5, 4]);
+    const maxSec = maxSpeedCs / 100;
+    ctx.beginPath(); ctx.moveTo(X(maxSec), y1); ctx.lineTo(X(maxSec), y0); ctx.stroke();
+    ctx.restore();
+
+    const plotSeries = [
+      {name: 'Speed', color: '#3b9cff', value: function(p){ return p.speed; }},
+      {name: 'RPM', color: '#3ddc84', value: function(p){ return p.rpm * speedTop / rpmTop; }}
+    ];
+    plotSeries.forEach(function(ser){
+      ctx.strokeStyle = ser.color;
       ctx.lineWidth = 2;
+      ctx.lineJoin = 'round';
       ctx.beginPath();
-      let first = true;
-      series.forEach(function(p){
-        const x = X(p.t), y = Y(p[key]);
-        if (first) { ctx.moveTo(x, y); first = false; } else { ctx.lineTo(x, y); }
+      points.forEach(function(p, i){
+        const x = X((p.t - launchMilliseconds) / 1000);
+        const y = Y(ser.value(p));
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
       });
       ctx.stroke();
-    }
-    plot('s', YS, '#4dd');
-    plot('r', YR, '#fa5');
-  }
-
-  function fillTable(series, result){
-    const table = document.getElementById('samples');
-    const t0 = series[0].t;
-    let maxSpd = -1, maxT = t0;
-    series.forEach(function(p){
-      if (p.s > maxSpd) { maxSpd = p.s; maxT = p.t; }
     });
-    const data = series.map(function(p){
-      return [String(Math.round(p.r)), p.s.toFixed(1), ((p.t - t0) / 1000).toFixed(2)];
-    });
-    if (result) {
-      // В итоговой строке — не время финиша, а момент максимальной скорости.
-      data.push(['', maxSpd >= 0 ? maxSpd.toFixed(1) : '', ((maxT - t0) / 1000).toFixed(2)]);
-      document.getElementById('summary').textContent =
-        (result[5] || 'RESULT') + ': max ' + (maxSpd >= 0 ? maxSpd.toFixed(1) : '-') +
-        ' km/h at ' + ((maxT - t0) / 1000).toFixed(2) + ' s';
-    }
-    const cols = ['RPM', 'SPEED', 'TIME, s'];
-    const head = document.createElement('thead');
-    const hr = document.createElement('tr');
-    cols.forEach(function(key){
-      const th = document.createElement('th');
-      th.textContent = key;
-      hr.appendChild(th);
-    });
-    head.appendChild(hr);
-    table.appendChild(head);
-    const body = document.createElement('tbody');
-    data.forEach(function(row, i){
-      const tr = document.createElement('tr');
-      if (result && i === data.length - 1) tr.className = 'res';
-      row.forEach(function(v){
-        const td = document.createElement('td');
-        td.textContent = v;
-        tr.appendChild(td);
-      });
-      body.appendChild(tr);
-    });
-    table.appendChild(body);
   }
 })();
 )JS";
@@ -864,9 +977,8 @@ String settingsPage(bool saved) {
   // Порядок порогов считает сервер: списки независимы, и выбранная красная зона
   // может оказаться на самом максимуме шкалы — тогда её ширина нулевая и на дуге
   // её не видно. Такое значение сервер зажимает до ближайшего допустимого.
-  p += "<p class='hint'>Orange zone starts 2000 rpm before the red one. "
-       "The red zone must start below the scale maximum; a red zone equal to "
-       "the maximum is pulled back on save.</p>";
+  p += "<p class='hint'>Orange zone starts 2000 rpm before red; red is pulled "
+       "back below the scale maximum on save.</p>";
   p += "</fieldset>";
 
   p += "<fieldset><legend>Temperature</legend>";
@@ -911,16 +1023,16 @@ String settingsPage(bool saved) {
     p += selectField("nav_theme", "MAP THEME", opts, SETTINGS_NAV_THEME_COUNT,
                      gSettings.navTheme);
   }
-  p += "<p class='hint'>Colors of the vector map on the Nav screen: background, "
-       "buildings, streets, route line and position arrow.</p>";
+  p += "<p class='hint'>Colors of the vector map on Nav: map, buildings, "
+       "streets, route line and arrow.</p>";
   p += "</fieldset>";
 #endif
 
 #if SMARTDASH_FEATURE_LOG
   p += "<fieldset><legend>Log</legend>";
   p += onOffField("log_elm", "ELM LOG", gSettings.logElm);
-  p += "<p class='hint'>Recording starts and stops immediately: the file is closed, "
-       "already written data stays readable. Drag CSVs are always recorded.</p>";
+  p += "<p class='hint'>Recording stops immediately; written data stays readable. "
+       "Drag CSVs are always recorded.</p>";
   p += "</fieldset>";
 #endif
 
@@ -928,7 +1040,7 @@ String settingsPage(bool saved) {
   p += "<fieldset><legend>Other</legend>";
   p += onOffField("boot_anim", "BOOT ANIM", gSettings.bootAnim);
 #if !SMARTDASH_PRODUCT
-  p += "<label><span>MODEL</span></label><input type='text' name='model' maxlength='";
+  p += "<label>MODEL</label><input type='text' name='model' maxlength='";
   p += String(SETTINGS_MODEL_LEN - 1);
   p += "' value='";
   p += htmlEscape(gSettings.model);
@@ -938,11 +1050,6 @@ String settingsPage(bool saved) {
 #endif
 
   p += "<button type='submit'>SAVE</button></form>";
-#if SMARTDASH_FEATURE_DASH
-  p += "<p class='hint'>Limits are clamped automatically. The red zone must start "
-       "below the scale maximum; a choice equal to the maximum is pulled back to "
-       "the nearest one that does.</p>";
-#endif
   p += btnLink("MAIN", "/", "btn alt");
 #if SMARTDASH_FEATURE_DRAG_LOG
   p += btnLink("DRAG LOG", "/drag", "btn alt");
@@ -1122,12 +1229,10 @@ void web_init() {
   server.enableDelay(false);
 
   // Маршруты регистрируются один раз; при выключении AP сервер только stop()/begin().
-  server.on("/", []() {
-    server.send(200, "text/html; charset=utf-8", rootPage());
-  });
+  server.on("/", []() { sendHtml(rootPage()); });
 
   server.on("/settings", HTTP_GET, []() {
-    server.send(200, "text/html; charset=utf-8", settingsPage(boolArg("saved")));
+    sendHtml(settingsPage(boolArg("saved")));
   });
   server.on("/settings", HTTP_POST, handle_settings_post);
 
@@ -1141,8 +1246,7 @@ void web_init() {
       else if (v == "2") err = 2;
       else if (v == "3") err = 3;
     }
-    server.send(200, "text/html; charset=utf-8",
-                fuelCalPage(boolArg("saved"), boolArg("cleared"), err));
+    sendHtml(fuelCalPage(boolArg("saved"), boolArg("cleared"), err));
   });
   server.on("/fuel", HTTP_POST, handle_fuel_cal_post);
 #endif
@@ -1150,7 +1254,7 @@ void web_init() {
 #if SMARTDASH_FEATURE_LOG
   // Журнал — отдельная страница в том же стиле; ?cleared=1 — подтверждение очистки.
   server.on("/log", HTTP_GET, []() {
-    server.send(200, "text/html; charset=utf-8", logPage(boolArg("cleared")));
+    sendHtml(logPage(boolArg("cleared")));
   });
   // Переключение записи ELM-журнала прямо со страницы журнала (PRG-редирект).
   server.on("/log", HTTP_POST, []() { handle_log_toggle("/log"); });
@@ -1159,8 +1263,7 @@ void web_init() {
 #if SMARTDASH_FEATURE_DRAG_LOG
   // Подробные данные заездов: по одному CSV на заезд в /drag.
   server.on("/drag", HTTP_GET, []() {
-    server.send(200, "text/html; charset=utf-8",
-                dragPage(boolArg("cleared"), boolArg("deleted")));
+    sendHtml(dragPage(boolArg("cleared"), boolArg("deleted")));
   });
   server.on("/drag", HTTP_POST, []() {
     if (!csrfValid() || server.arg("action") != "clear") {
@@ -1177,7 +1280,7 @@ void web_init() {
       sendDragNotFound();
       return;
     }
-    server.send(200, "text/html; charset=utf-8", dragViewPage((size_t)index));
+    sendHtml(dragViewPage((size_t)index));
   });
 
   // Удаление одного заезда: name сверяем с индексом, чтобы не удалить другой
@@ -1203,14 +1306,15 @@ void web_init() {
       sendDragNotFound();
       return;
     }
-    // Имя разрешаем один раз и используем для всех чанков: перечисление
-    // каталога на каждый 512-байтовый блок заметно замедляло выгрузку.
+    // Имя разрешаем один раз: перечисление каталога на каждый запрос стоит
+    // десятки миллисекунд.
     const String name = storage_drag_name((size_t)index);
     if (server.arg("dl") == "1") {
       server.sendHeader("Content-Disposition", "attachment; filename=\"" + name + "\"");
     }
-    streamChunks(&name, storage_drag_size_named(name), 0, readDragChunk,
-                 "text/csv; charset=utf-8");
+    const size_t size = storage_drag_size_named(name);
+    StorageReadStream* stream = storage_drag_stream_open(name);
+    streamChunks(stream, size, 0, "text/csv; charset=utf-8");
   });
 #endif
 
@@ -1227,7 +1331,7 @@ void web_init() {
   });
   server.on("/elm-log", HTTP_GET, []() {
     const LogStream log{storage_log_size, storage_log_tail_start,
-                        storage_read_log, storage_hold_log_rotation,
+                        storage_hold_log_rotation,
                         boolArg("all") ? "elm-full.log" : "elm-tail.log"};
     stream_log(log);
   });
@@ -1349,5 +1453,19 @@ void web_loop() {
   // Пока worker переключает радио, handleClient() трогать нельзя: server ещё не
   // begin() или уже stop()'нут.
   if (webBusy || !webRunning) return;
+  // Браузер может открыть заранее соединение без запроса; WebServer держал бы
+  // его до 5 с и не принимал реальный запрос. Закрываем такое соединение сами.
+  static uint32_t idleSince = 0;
+  NetworkClient& client = server.client();
+  if (client.connected() && !client.available()) {
+    if (!idleSince) {
+      idleSince = millis();
+    } else if ((uint32_t)(millis() - idleSince) >= 150) {
+      client.stop();
+      idleSince = 0;
+    }
+  } else {
+    idleSince = 0;
+  }
   server.handleClient();
 }

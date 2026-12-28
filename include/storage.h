@@ -105,6 +105,14 @@ void storage_hold_log_rotation(bool hold);
 size_t storage_log_tail_start(size_t tailBytes);
 void storage_clear_log();
 
+// Потоковое чтение файла с карты: дескриптор открывается один раз на всю
+// выгрузку и читает последовательно, без open/seek/close на каждый кусок.
+struct StorageReadStream;
+StorageReadStream* storage_log_stream_open(size_t start, size_t size);
+StorageReadStream* storage_drag_stream_open(const String& name);
+size_t storage_stream_read(StorageReadStream* stream, char* buf, size_t len);
+void storage_stream_close(StorageReadStream* stream);
+
 // Подробные данные заезда: по одному CSV-файлу на заезд в каталоге /drag
 // на карте. Имя вида "0001_t60_b52.csv" кодирует номер, цель и номер загрузки.
 void storage_drag_begin(uint16_t target, uint32_t startMs);
@@ -123,8 +131,11 @@ String storage_drag_name(size_t index);  // index 0 — самый старый
 size_t storage_drag_size_named(const String& name);
 size_t storage_drag_read_named(const String& name, char* buf, size_t len, size_t offset);
 // Максимальная скорость заезда и время её достижения от первого сэмпла.
-// Возвращает false, если файла нет или в нём нет сэмплов движения.
-bool storage_drag_peak_named(const String& name, int* maxSpeedKmh, uint32_t* elapsedMs);
+// Возвращает false, если файла нет или в нём нет сэмплов движения. В
+// sizeBytes (если передан) кладётся размер файла — чтобы список заездов не
+// открывал файл отдельно ради размера.
+bool storage_drag_peak_named(const String& name, int* maxSpeedKmh, uint32_t* elapsedMs,
+                             size_t* sizeBytes = nullptr);
 void storage_drag_remove(const String& name);  // удалить один заезд по имени файла
 void storage_drag_clear();
 
