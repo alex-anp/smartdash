@@ -188,7 +188,7 @@ void slideUpdate(uint32_t now);
 void slideDraw();
 void slidePrepare(ui::Id to);
 void applyScreenState(ui::Id next, bool resetCaches);
-void drawScreenFrame(ui::Id s);
+void drawScreenFrame(ui::Id s, bool preview = false);
 void resetDrawCaches();
 
 // phoneHoldsRadio помнит, что Dash уже переведён в «нет данных», пока радио
@@ -274,6 +274,10 @@ struct SlideAnim {
 };
 SlideAnim slideAnim;
 
+// Кадр в заднем спрайте перестал описывать текущее состояние экрана (сменились
+// настройки, тема карты, состояние кнопки): кэш перехода больше не годится.
+void slideInvalidateCache() { slideAnim.backValid = false; }
+
 // Пружина доводки: response — за сколько секунд почти доходит до цели,
 // damping 1 — без перелёта. Бросок решает переход по скорости от 0.6 размера
 // оси в секунду или по уходу дальше трети оси.
@@ -303,6 +307,7 @@ void apply_rotation() {
   if (appliedRotation == gSettings.rotation) return;
   appliedRotation = gSettings.rotation;
   display_set_rotation(appliedRotation);
+  slideInvalidateCache();
   ui::request_full_frame();
 }
 
@@ -373,15 +378,22 @@ void process_touch_sample(bool down, int32_t x, int32_t y, uint32_t now) {
 
   // Горизонтальный жест на экране карусели и вертикальный на экранах с
   // модальным соседом забирают слой перехода: кадр едет за пальцем, а на
-  // отпускании пружина доводит переход или возврат.
-  if (f.dragStart && f.owner == nullptr &&
+  // отпускании пружина доводит переход или возврат. Порог перетаскивания
+  // проверяется на каждом отчёте, пока жест никем не забран: на Trip сдвиг в
+  // пределах допуска удержания — ещё кандидат на сброс поездки, а не свайп.
+  if (f.owner == nullptr && (f.dragStart || f.dragging) &&
       slideAnim.phase == SlideAnim::Phase::Idle &&
-      now - navInput.lastClick > 150) {
+      now - f.t0 < 1000 && now - navInput.lastClick > 150) {
     const int32_t dx = f.x - f.x0;
     const int32_t dy = f.y - f.y0;
     bool started = false;
     if (f.horiz) {
-      started = carouselStartDrag(dx < 0 ? 1 : -1);
+      bool holdZone = false;
+#if SMARTDASH_FEATURE_SPORT
+      const int32_t adx = dx < 0 ? -dx : dx;
+      holdZone = screen() == ui::Id::Trip && adx <= trip_hold_shift();
+#endif
+      if (!holdZone) started = carouselStartDrag(dx < 0 ? 1 : -1);
     } else {
       const ui::Id to = verticalScreen(screen(), dy < 0 ? -1 : 1);
       if (to != screen()) started = modalStartDrag(to, dy < 0 ? 1 : -1);
@@ -552,11 +564,12 @@ void resetDrawCaches() {
 bool screenHasEntryEffects(ui::Id s) { return ui::screen_for(s).entryEffects(); }
 
 // Подготовить второй экран в заднем спрайте. Состояние экрана не меняется:
-// рисуем «как будто» мы уже на нём. Кэши виджетов при этом портятся (draw_*
-// пишут в них то, что попало в задний спрайт), поэтому перед отрисовкой их
-// сбрасывают, а после — сбрасывают ещё раз, уже под передний.
+// рисуем «как будто» мы уже на нём, а enter()/leave() выполнятся при фиксации
+// перехода. Кэши виджетов при этом портятся (draw_* пишут в них то, что
+// попало в задний спрайт), поэтому перед отрисовкой их сбрасывают; при отмене
+// жеста они сбрасываются ещё раз, чтобы передний экран перерисовался заново.
 void slidePrepare(ui::Id to) {
-  if (!ui::compositor_ready()) return;
+  if (!ui::slide_ready()) return;
   slideAnim.backDrawn = false;
   // Кадр уже лежит в заднем спрайте (обратный свайп после предыдущего) — он
   // снят с этого же экрана и не устарел, если прошло немного времени.
@@ -570,9 +583,10 @@ void slidePrepare(ui::Id to) {
   resetDrawCaches();
 
   // Кадр собирается в задний спрайт и молчит: flush()/flushDirty() из draw_*
-  // на панель не попадут, её выведет slideDraw() после подготовки.
+  // на панель не попадут, её выведет slideDraw() после подготовки. preview
+  // запрещает экрану побочные эффекты до фактического перехода.
   ui::begin_frame(ui::back_canvas(), true, true);
-  drawScreenFrame(to);
+  drawScreenFrame(to, true);
   ui::target_front();
   slideAnim.backDrawn = true;
   if (!screenHasEntryEffects(to)) {
@@ -580,7 +594,7 @@ void slidePrepare(ui::Id to) {
     slideAnim.backScreen = to;
     slideAnim.backAt = millis();
   } else {
-    // Готовый кадр есть, но повторно войти на экран без эффектов нельзя.
+    // Готовый кадр есть, но повторное открытие экрана без эффектов нельзя.
     slideAnim.backValid = false;
   }
 }
@@ -592,11 +606,11 @@ bool slideStartDrag(ui::Id to, bool vertical, int dir) {
   if (slideAnim.phase != SlideAnim::Phase::Idle) return false;
   const ui::Id from = screen();
   if (from == to || !screenAvailable(from) || !screenAvailable(to)) return false;
-  if (!ui::compositor_ready()) return false;
+  if (!ui::slide_ready()) return false;
 
-  // Сначала побочные эффекты ухода со старого экрана, потом отрисовка нового:
-  // иначе drag_cancel() снял бы режим race уже после того, как Diag его включил.
-  applyScreenState(to, false);
+  // Состояние экрана не меняется, пока жест не доведёт кадр до соседа:
+  // leave(from)/enter(to) выполнятся на фиксации перехода, поэтому отменённый
+  // жест не запускает и не отменяет замер Drag и не трогает режимы ELM.
   slidePrepare(to);
   slideAnim.from = from;
   slideAnim.to = to;
@@ -662,9 +676,11 @@ void slideUpdate(uint32_t now) {
 
   if (slideAnim.phase == SlideAnim::Phase::Settling) {
     static const SpringK k = makeSpringK(SLIDE_RESPONSE, SLIDE_DAMPING);
-    float dt = (now - slideAnim.stepAt) / 1000.0f;
+    // Метка отпускания приходит из очереди тача и может опережать now этого
+    // такта; знаковая разность не даёт переполнению превратить её в огромный dt.
+    const int32_t elapsedMs = (int32_t)(now - slideAnim.stepAt);
     slideAnim.stepAt = now;
-    if (dt < 0) dt = 0;
+    const float dt = elapsedMs > 0 ? (float)elapsedMs / 1000.0f : 0.0f;
     slideAnim.accum += dt;
     if (slideAnim.accum > 0.1f) slideAnim.accum = 0.1f;
     int steps = (int)(slideAnim.accum * 60.0f);
@@ -687,8 +703,10 @@ void slideUpdate(uint32_t now) {
       slideAnim.phase = SlideAnim::Phase::Idle;
       if (committed) {
         // Доехали. Меняем спрайты местами: приезжавший экран становится
-        // передним, и обычный путь снова работает без швов.
+        // передним, и обычный путь снова работает без швов. Только теперь
+        // применяются побочные эффекты перехода — leave(from) → enter(to).
         ui::swap_canvases();
+        applyScreenState(slideAnim.to, false);
         slideDraw();          // показать новый экран целиком
         // В заднем спрайте остался кадр, с которого уехали: обратный жест
         // покажет его без подготовки. Свежесть отсчитываем отсюда.
@@ -702,9 +720,8 @@ void slideUpdate(uint32_t now) {
         // задним, поэтому кэши сбрасываются, чтобы передний перерисовался.
         if (!slideAnim.backDrawn) resetDrawCaches();
       } else {
-        // Отмена: возвращаем состояние экрана, с которого начинали жест, и
-        // перерисовываем передний кадр с чистых кэшей.
-        applyScreenState(from, false);
+        // Отмена: состояние экрана не менялось, но кэши могли испортиться
+        // подготовкой заднего кадра — перерисовываем передний с нуля.
         resetDrawCaches();
         slideDraw();
       }
@@ -728,18 +745,18 @@ void slideUpdate(uint32_t now) {
 // tick() вызывается, потому что экран рисует не «живое состояние», а свою view:
 // без сборки кадр взялся бы из прошлого захода или из нулей. Снимка нет —
 // haveSample = false, поэтому автомат замера этот вызов не сдвинет.
-void drawScreenFrame(ui::Id s) {
-  const ui::Frame frame{cur, false, millis()};
+void drawScreenFrame(ui::Id s, bool preview) {
+  const ui::Frame frame{cur, false, millis(), preview};
   ui::Screen& scr = ui::screen_for(s);
   scr.tick(frame);
   scr.frame(frame);
 }
 
-// Побочные эффекты перехода и сброс кэшей — без отрисовки: переход с
-// перетаскиванием применяет состояние отдельно от рисования кадра, а вход на
-// экран (drag_begin, режимы ELM) выполняется один раз и в известном порядке.
-// Порядок важен: leave(prev) → enter(next) → подготовка кадра. Иначе
-// drag_cancel() снял бы режим race уже после того, как Diag его включил.
+// Побочные эффекты перехода и сброс кэшей — без отрисовки: вход на экран
+// (drag_begin, режимы ELM) выполняется один раз и в известном порядке.
+// Порядок важен: leave(prev) → enter(next). Иначе drag_cancel() снял бы
+// режим race уже после того, как Diag его включил. Переход с перетаскиванием
+// вызывает это на фиксации, обычный — сразу.
 void applyScreenState(ui::Id next, bool resetCaches) {
   if (screen() == next || !screenAvailable(next)) return;
   const ui::Id prev = screen();
@@ -755,6 +772,7 @@ void applyScreenState(ui::Id next, bool resetCaches) {
   ui::screen_for(next).enter(prev);
 
   if (!resetCaches) return;
+  slideInvalidateCache();
   resetDrawCaches();
 }
 
@@ -778,6 +796,13 @@ void switchScreen(ui::Id next) {
 }
 
 }  // namespace
+
+// Инвалидация экрана извне ui.cpp: вместе с кэшем differ сбрасывается и кадр в
+// заднем спрайте перехода, или следующий свайп показал бы устаревшую картинку.
+void invalidate_screen(ui::Id id) {
+  ui::screen_for(id).invalidate();
+  slideInvalidateCache();
+}
 
 // Таблица экранов. Порядок обязан совпадать с ui::Id: static_assert ниже не даст
 // им разъехаться, а обращение идёт по индексу, без поиска. Объекты экранов живут
@@ -837,12 +862,16 @@ static void initUi() {
 // рисовать из обработчика HTTP и не гнать полный кадр на каждое поле формы.
 static void settingsChanged() {
   settingsRedrawPending = true;
+  slideInvalidateCache();
 #if SMARTDASH_FEATURE_NAV
   nav_map_set_theme((uint8_t)gSettings.navTheme);
 #endif
 }
 
-static void webStateChanged() { ui::screen_for(ui::Id::About).invalidate(); }
+static void webStateChanged() {
+  slideInvalidateCache();
+  ui::screen_for(ui::Id::About).invalidate();
+}
 
 // Основной тик UI. Порядок важен: сначала ввод может сменить экран, затем
 // отрисовывается активный. Данные от реального ELM останавливают анимацию.
@@ -856,6 +885,7 @@ static void loopUi() {
     settingsRedrawPending = false;
     apply_rotation();
     apply_brightness();
+    slideInvalidateCache();
     ui::request_full_frame();
 #if SMARTDASH_FEATURE_DASH
     // Выключение анимации действует сразу, включение — после перезагрузки.
@@ -980,10 +1010,15 @@ static void loopUi() {
 #endif
 
   // Переход с перетаскиванием: пока кадр ведут пальцем или доводит пружина,
-  // обычная отрисовка экрана не нужна — на панель уходят две видимые половины
-  // спрайтов. Данные продолжают копиться, поэтому после фиксации экран актуален.
+  // frame() активного экрана не вызывается — на панель уходят две видимые
+  // половины спрайтов. tick() при этом идёт как обычно: экран, с которого
+  // уезжают, обязан продолжать принимать сэмплы (замер Drag и его CSV).
   if (slideAnim.phase != SlideAnim::Phase::Idle) {
     slideUpdate(now);
+    if (slideAnim.phase != SlideAnim::Phase::Idle) {
+      const ui::Frame frame{cur, haveSample, now, false};
+      ui::screen_for(screen()).tick(frame);
+    }
     perf_add(PERF_UI_DRAW, micros() - t);
     return;
   }

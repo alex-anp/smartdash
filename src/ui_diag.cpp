@@ -502,10 +502,11 @@ class DiagScreen final : public ui::Screen {
     drawnValid_ = false;
   }
   void invalidate() override { drawnValid_ = false; }
-  void tick(const ui::Frame&) override {
+  void tick(const ui::Frame& f) override {
     // Держим флаг включённым: если ELM инициализировался уже после входа на
-    // экран, профиль применится на ближайшем такте elmTask.
-    elm_set_diag_mode(true);
+    // экран, профиль применится на ближайшем такте elmTask. Кадр для
+    // перетаскивания (preview) экран ещё не открывает.
+    if (!f.preview) elm_set_diag_mode(true);
     // Снимок OBD приходит не каждый такт, поэтому view строится и здесь.
     view_ = diag_view();
   }

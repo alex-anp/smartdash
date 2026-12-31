@@ -216,7 +216,7 @@ void drag_reset_run() {
   storage_log("DRAG RESET");
   // Кадр соберётся в этом же такте: poll_touch() идёт до вызова экрана в
   // ui_loop(), а invalidate() сдвигает отсчёт таймера и сбрасывает drawn-копию.
-  ui::screen_for(ui::Id::Drag).invalidate();
+  invalidate_screen(ui::Id::Drag);
 }
 
 // Стартовое состояние экрана замера: после загрузки автомат выключен и сэмплов
@@ -293,6 +293,13 @@ class DragScreen final : public ui::Screen {
 };
 
 void DragScreen::tick(const ui::Frame& f) {
+  // Кадр для перетаскивания: показываем состояние сразу после входа
+  // (drag_begin), не трогая автомат, CSV и режим ELM — экран ещё не открыт.
+  if (f.preview) {
+    view_ = DragView{};
+    view_.state = (uint8_t)DragState::Waiting;
+    return;
+  }
   // Профиль опроса следует за подключением: если ELM инициализировался уже
   // после входа на Drag, флаг race-mode иначе остался бы выключенным.
   elm_set_race_mode(true);

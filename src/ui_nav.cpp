@@ -616,17 +616,20 @@ class NavScreen final : public ui::Screen {
     // следующая строка), а если канал уже включён — таймер сбрасывается. Пока
     // экран About открыт, Nav не тикает, поэтому запущенная там точка доступа
     // остаётся работать, пока пользователь не вернётся на Nav и не пробудет на
-    // нём NAV_AUTO_LINK_MS.
-    if (blelink_is_enabled()) {
-      navOff_ = false;
-    } else if (!navOff_) {
-      navOff_ = true;
-      navOffSince_ = f.now;
-    } else if ((int32_t)(f.now - navOffSince_) >= (int32_t)NAV_AUTO_LINK_MS) {
-      web_set_enabled(false);
-      blelink_set_enabled(true);
-      storage_log("UI nav auto link on");
-      navOff_ = false;
+    // нём NAV_AUTO_LINK_MS. Кадр для перетаскивания (preview) экран ещё не
+    // открывает.
+    if (!f.preview) {
+      if (blelink_is_enabled()) {
+        navOff_ = false;
+      } else if (!navOff_) {
+        navOff_ = true;
+        navOffSince_ = f.now;
+      } else if ((int32_t)(f.now - navOffSince_) >= (int32_t)NAV_AUTO_LINK_MS) {
+        web_set_enabled(false);
+        blelink_set_enabled(true);
+        storage_log("UI nav auto link on");
+        navOff_ = false;
+      }
     }
     // View строится не каждый такт: tick() зовётся сотни раз в секунду, а
     // подсказка меняется не чаще раза в секунду. Дешёвый ключ — версия

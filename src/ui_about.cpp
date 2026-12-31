@@ -167,7 +167,7 @@ class AboutScreen final : public ui::Screen {
 void about_tap(int32_t x, int32_t y) {
   if (!WEB_BTN.contains(x, y)) return;
   web_set_enabled(!web_is_enabled());
-  ui::screen_for(ui::Id::About).invalidate();
+  invalidate_screen(ui::Id::About);
 }
 
 Screen& about_screen() {

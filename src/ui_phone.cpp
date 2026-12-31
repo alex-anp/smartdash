@@ -256,7 +256,7 @@ void phone_tap(int32_t x, int32_t y) {
   const bool enable = !blelink_is_enabled();
   if (enable) web_set_enabled(false);
   blelink_set_enabled(enable);
-  ui::screen_for(ui::Id::PhoneConnect).invalidate();
+  invalidate_screen(ui::Id::PhoneConnect);
 }
 
 Screen& phone_screen() {

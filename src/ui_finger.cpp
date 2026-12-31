@@ -2,9 +2,9 @@
  * Слой жестов: палец по отчётам CST816S, скорость, направление и владелец.
  *
  * Отчёты приходят из touchTask в UI-задачу; здесь из них собирается состояние
- * пальца: касание, перетаскивание с зафиксированным направлением, тап,
- * скорость по последним 60 мс и край экрана, откуда началось касание.
- * Владелец жеста нужен слоям интерфейса, чтобы один жест не обработали двое.
+ * пальца: касание, перетаскивание с зафиксированным направлением, тап и
+ * скорость по последним 60 мс. Владелец жеста нужен слоям интерфейса, чтобы
+ * один жест не обработали двое.
  */
 #include "ui_finger.h"
 
@@ -28,20 +28,7 @@ struct HistSample {
 HistSample hist[FINGER_HIST];
 int histCount = 0;
 
-// Края экрана, с которых начинается жест: сверху и снизу полоса шире, чем
-// слева и справа (как у шторок и боковых жестов на телефоне).
-constexpr int EDGE_TOP_PX = 46;
-constexpr int EDGE_SIDE_PX = 36;
-
 int32_t abs32(int32_t v) { return v < 0 ? -v : v; }
-
-uint8_t edgeAt(int32_t x, int32_t y) {
-  if (y < EDGE_TOP_PX) return FINGER_EDGE_TOP;
-  if (y > SCREEN_HEIGHT - EDGE_TOP_PX) return FINGER_EDGE_BOTTOM;
-  if (x < EDGE_SIDE_PX) return FINGER_EDGE_LEFT;
-  if (x > SCREEN_WIDTH - EDGE_SIDE_PX) return FINGER_EDGE_RIGHT;
-  return FINGER_EDGE_NONE;
-}
 
 void pushHistory(int32_t x, int32_t y, uint32_t now) {
   if (histCount == FINGER_HIST) {
@@ -103,7 +90,6 @@ void finger_sample(bool down, int32_t x, int32_t y, uint32_t now) {
       f.dragging = false;
       f.horiz = false;
       f.owner = nullptr;
-      f.edge = edgeAt(x, y);
       f.vx = 0;
       f.vy = 0;
       histCount = 0;

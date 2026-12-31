@@ -360,7 +360,7 @@ void elm_tap(int32_t x, int32_t y) {
       // адаптеру. Канал снимается целиком — выключение уже выключенного ничего
       // не делает.
       blelink_set_enabled(false);
-      ui::screen_for(ui::Id::ElmConnect).invalidate();
+      invalidate_screen(ui::Id::ElmConnect);
       return;
     }
 #endif
@@ -368,7 +368,7 @@ void elm_tap(int32_t x, int32_t y) {
     elm_start_scan();
     // Текст статуса берётся из connectTarget и elm_status(): differ поймает
     // это сам, invalidate() нужен только чтобы список стёрся сразу.
-    ui::screen_for(ui::Id::ElmConnect).invalidate();
+    invalidate_screen(ui::Id::ElmConnect);
     return;
   }
   // Подключённый адаптер показывается как информация: тапы по области списка
@@ -381,7 +381,7 @@ void elm_tap(int32_t x, int32_t y) {
     if (row < (int)n) {
       connectTarget = entries[row].address;
       elm_connect(connectTarget);
-      ui::screen_for(ui::Id::ElmConnect).invalidate();
+      invalidate_screen(ui::Id::ElmConnect);
     }
   }
 }

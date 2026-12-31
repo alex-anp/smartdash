@@ -1,9 +1,9 @@
 /*
  * Композитор кадра: спрайты, изменённые области по строкам и вывод на панель.
  *
- * Вынесено из src/ui.cpp без изменения поведения: ui.cpp дёргает
- * begin_frame()/dirty()/end_frame(), а вся механика QSPI-вывода живёт здесь.
- * Архитектура и контракт — docs/UI_DEV.md.
+ * ui.cpp дёргает begin_frame()/dirty()/end_frame(), а вся механика QSPI-вывода
+ * живёт здесь: два полноэкранных спрайта, полосы через внутренний DMA-буфер,
+ * полный кадр и кадр перехода. Архитектура и контракт — docs/UI_DEV.md.
  */
 #include "ui_compositor.h"
 
@@ -222,6 +222,8 @@ void compositor_init() {
 
 bool compositor_ready() { return canvasOk; }
 
+bool slide_ready() { return canvasOk && partialBuf; }
+
 LGFX_Sprite* front_canvas() { return frontSprite; }
 LGFX_Sprite* back_canvas() { return backSprite; }
 
@@ -419,8 +421,14 @@ void slide_vertical(lgfx::LGFX_Device& dst, int32_t off) {
 }
 
 void slide_blit(lgfx::LGFX_Device& dst, int32_t dx, int32_t dy) {
-  if (!canvasOk || !partialBuf) return;
+  if (!canvasOk) return;
   dst.clearClipRect();
+  if (!partialBuf) {
+    // Без буфера полосы переход невозможен (slideStartDrag его не начнёт);
+    // аварийно показываем передний кадр целиком.
+    frontSprite->pushSprite(0, 0);
+    return;
+  }
   if (dy == 0) {
     const int32_t off = constrain(dx, -(int32_t)SCREEN_WIDTH, (int32_t)SCREEN_WIDTH);
     if (off == 0) {

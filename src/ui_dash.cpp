@@ -167,41 +167,45 @@ class DashScreen final : public ui::Screen {
     webOffRequested_ = false;
   }
   void tick(const ui::Frame& f) override {
+    // Кадр для перетаскивания (preview) экран ещё не открывает: автовыключение
+    // радио привязано к открытому Dash, а не к его появлению в заднем спрайте.
+    if (!f.preview) {
 #if SMARTDASH_FEATURE_NAV
-    // Открытый Dash через DASH_AUTO_LINK_MS сам выключает канал с телефоном:
-    // радио возвращается адаптеру ELM. Таймер идёт, только пока канал включён,
-    // и сбрасывается, когда он уже выключен.
-    if (!blelink_is_enabled()) {
-      linkOn_ = false;
-      linkOffRequested_ = false;
-    } else if (!linkOn_) {
-      linkOn_ = true;
-      linkOffRequested_ = false;
-      linkOnSince_ = f.now;
-    } else if (!linkOffRequested_ &&
-               (int32_t)(f.now - linkOnSince_) >= (int32_t)DASH_AUTO_LINK_MS) {
-      blelink_set_enabled(false);
-      storage_log("UI dash auto link off");
-      linkOffRequested_ = true;
-    }
+      // Открытый Dash через DASH_AUTO_LINK_MS сам выключает канал с телефоном:
+      // радио возвращается адаптеру ELM. Таймер идёт, только пока канал включён,
+      // и сбрасывается, когда он уже выключен.
+      if (!blelink_is_enabled()) {
+        linkOn_ = false;
+        linkOffRequested_ = false;
+      } else if (!linkOn_) {
+        linkOn_ = true;
+        linkOffRequested_ = false;
+        linkOnSince_ = f.now;
+      } else if (!linkOffRequested_ &&
+                 (int32_t)(f.now - linkOnSince_) >= (int32_t)DASH_AUTO_LINK_MS) {
+        blelink_set_enabled(false);
+        storage_log("UI dash auto link off");
+        linkOffRequested_ = true;
+      }
 #endif
 #if SMARTDASH_FEATURE_ELM
-    // То же для точки доступа: на Dash она выключается через DASH_AUTO_LINK_MS,
-    // после чего драйвер ELM снимается с паузы и возвращается к поиску/опросу.
-    if (!web_is_enabled() && !web_is_busy()) {
-      webOn_ = false;
-      webOffRequested_ = false;
-    } else if (!webOn_) {
-      webOn_ = true;
-      webOffRequested_ = false;
-      webOnSince_ = f.now;
-    } else if (!webOffRequested_ &&
-               (int32_t)(f.now - webOnSince_) >= (int32_t)DASH_AUTO_LINK_MS) {
-      web_set_enabled(false);
-      storage_log("UI dash auto web off");
-      webOffRequested_ = true;
-    }
+      // То же для точки доступа: на Dash она выключается через DASH_AUTO_LINK_MS,
+      // после чего драйвер ELM снимается с паузы и возвращается к поиску/опросу.
+      if (!web_is_enabled() && !web_is_busy()) {
+        webOn_ = false;
+        webOffRequested_ = false;
+      } else if (!webOn_) {
+        webOn_ = true;
+        webOffRequested_ = false;
+        webOnSince_ = f.now;
+      } else if (!webOffRequested_ &&
+                 (int32_t)(f.now - webOnSince_) >= (int32_t)DASH_AUTO_LINK_MS) {
+        web_set_enabled(false);
+        storage_log("UI dash auto web off");
+        webOffRequested_ = true;
+      }
 #endif
+    }
     // Сглаживание идёт каждый такт, а не только по новым снимкам: иначе
     // стрелка дёргалась бы на «пропущенных» тактах.
     view_ = dash_view(f.now, !drawnValid_);

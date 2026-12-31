@@ -15,14 +15,6 @@
 
 namespace ui {
 
-enum : uint8_t {
-  FINGER_EDGE_NONE = 0,
-  FINGER_EDGE_TOP,
-  FINGER_EDGE_BOTTOM,
-  FINGER_EDGE_LEFT,
-  FINGER_EDGE_RIGHT
-};
-
 // Порог начала перетаскивания: сдвиг больше 10 px по любой оси.
 constexpr int FINGER_DRAG_PX = 10;
 // Тап: отпустили быстрее 800 мс и со сдвигом меньше 24 px.
@@ -39,7 +31,6 @@ struct Finger {
   bool dragging = false;  // сдвинулся дальше FINGER_DRAG_PX
   bool dragStart = false; // перетаскивание началось в этом отчёте
   bool horiz = false;     // направление перетаскивания: по горизонтали
-  uint8_t edge = FINGER_EDGE_NONE;  // откуда началось касание
   int32_t x = 0, y = 0;   // текущее положение
   int32_t x0 = 0, y0 = 0; // где коснулся
   float vx = 0, vy = 0;   // скорость, px/с (по последним FINGER_VEL_MS)

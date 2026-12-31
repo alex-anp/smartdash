@@ -399,12 +399,14 @@ bool trip_hold_reset_gesture(int32_t adx, int32_t ady, uint32_t heldMs) {
          ady < TRIP_HOLD_SHIFT;
 }
 
+int trip_hold_shift() { return TRIP_HOLD_SHIFT; }
+
 void trip_reset_run() {
   trip_reset();
   // Кадр перерисуется в этом же такте: poll_touch() идёт до вызова экрана в
   // ui_loop(), а invalidate() заставляет его собрать view заново. Отдельный
   // немедленный кадр дал бы вторую полную передачу 252 КБ по QSPI.
-  ui::screen_for(ui::Id::Trip).invalidate();
+  invalidate_screen(ui::Id::Trip);
 }
 
 Screen& trip_screen() {
