@@ -76,7 +76,7 @@ constexpr uint32_t TRIP_HOLD_MS = 1200;
 // Меньше порога сброса, иначе текст менялся бы ровно в момент отпускания.
 // 400 мс — дольше обычного тапа.
 constexpr uint32_t TRIP_HOLD_HINT_MS = 400;
-// Допуск смещения пальца за время удержания. Больше TAP_MAX_SHIFT (24): за
+// Допуск смещения пальца за время удержания. Больше FINGER_TAP_SHIFT (24): за
 // 1.2 с рука сдвигается, но это ещё не свайп.
 constexpr int TRIP_HOLD_SHIFT = 40;
 
@@ -273,13 +273,13 @@ bool tripValueMissing(int kind, const TripView& v) {
 }
 
 TripHold tripHoldState() {
-  if (screen() != ui::Id::Trip || !touch.pressed) return TripHold::Idle;
-  const int32_t dx = touch.x - touch.startX;
-  const int32_t dy = touch.y - touch.startY;
+  if (screen() != ui::Id::Trip || !finger.down) return TripHold::Idle;
+  const int32_t dx = finger.x - finger.x0;
+  const int32_t dy = finger.y - finger.y0;
   const int32_t adx = dx < 0 ? -dx : dx;
   const int32_t ady = dy < 0 ? -dy : dy;
   if (adx >= TRIP_HOLD_SHIFT || ady >= TRIP_HOLD_SHIFT) return TripHold::Idle;
-  const uint32_t held = millis() - touch.startedAt;
+  const uint32_t held = millis() - finger.t0;
   if (held >= TRIP_HOLD_MS) return TripHold::Ready;
   return held >= TRIP_HOLD_HINT_MS ? TripHold::Hint : TripHold::Idle;
 }

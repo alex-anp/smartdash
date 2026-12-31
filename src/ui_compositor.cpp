@@ -1,5 +1,5 @@
 /*
- * Композитор кадра: спрайты, «грязные» прямоугольники и вывод на панель.
+ * Композитор кадра: спрайты, изменённые области по строкам и вывод на панель.
  *
  * Вынесено из src/ui.cpp без изменения поведения: ui.cpp дёргает
  * begin_frame()/dirty()/end_frame(), а вся механика QSPI-вывода живёт здесь.
@@ -30,11 +30,11 @@ LGFX_Sprite* backSprite = nullptr;
 bool canvasOk = false;
 
 // Спрайт, в который идёт рисование. Обычно передний; пока готовится второй
-// экран карусели — задний. nullptr до первого begin_frame().
+// экран перехода — задний. nullptr до первого begin_frame().
 LGFX_Sprite* drawSprite = nullptr;
 
 // Кадр собирается в задний спрайт: вывод на панель откладывается до
-// carousel_blit(), иначе анимация начнётся с мигания.
+// slide_blit(), иначе анимация начнётся с мигания.
 bool frameSilent = false;
 // Разрешён ли частичный вывод в этом кадре. Решает вызывающий: стартовая
 // анимация Dash гоняет десятки прямоугольников за 100 мс, её дешевле отдать
@@ -48,45 +48,129 @@ bool framePartialOk = true;
 constexpr int PARTIAL_SLICE_H = 32;
 uint16_t* partialBuf = nullptr;
 
-// Отложенные области спрайта, которые нужно вывести на панель. Обычно их 1–3:
-// дуга RPM, блок скорости, нижняя строка. Полный кадр — только при смене экрана.
-// Худший кадр экрана Diag — 21 прямоугольник. При переполнении dirty() включает
-// полный кадр, поэтому запас должен покрывать все элементы разом.
-constexpr uint8_t DIRTY_RECT_MAX = 24;
-struct DirtyRect { int16_t x, y, w, h; };
-DirtyRect dirtyRects[DIRTY_RECT_MAX];
-uint8_t dirtyRectCount = 0;
+// Изменения копятся по строкам: в каждой строке — до SPAN_MAX отрезков
+// столбцов [x0..x1] включительно. Отрезки, зазор между которыми не больше
+// SPAN_GAP, сливаются в один: пиксели в зазоре уже верны в спрайте, а лишняя
+// передача окна на панель дороже нескольких скопированных пикселей.
+// В end_frame() одинаковые отрезки соседних строк собираются в вертикальные
+// серии и выводятся одной областью на серию; лимита на число изменённых
+// прямоугольников за кадр нет.
+constexpr int SPAN_MAX = 4;
+constexpr int SPAN_GAP = 48;
+struct RowSpans {
+  int16_t x0[SPAN_MAX];
+  int16_t x1[SPAN_MAX];
+  uint8_t n;
+};
+RowSpans dirtyRows[SCREEN_HEIGHT];
+bool hasDirty = false;
 bool needFullFlush = false;
 
-// Вывести один прямоугольник спрайта полосами через внутренний DMA-буфер.
-void flush_rect(const DirtyRect& r) {
-  if (!partialBuf) { needFullFlush = true; return; }
-  auto& disp = display_get();
-  const uint16_t* src = static_cast<const uint16_t*>(frontSprite->getBuffer());
-  for (int y = r.y; y < r.y + r.h; y += PARTIAL_SLICE_H) {
-    const int rows = min(PARTIAL_SLICE_H, r.y + r.h - y);
-    if (r.x == 0 && r.w == SCREEN_WIDTH) {
-      memcpy(partialBuf, src + (size_t)y * SCREEN_WIDTH,
-             (size_t)rows * SCREEN_WIDTH * sizeof(uint16_t));
-    } else {
-      for (int row = 0; row < rows; ++row) {
-        memcpy(partialBuf + row * r.w, src + (y + row) * SCREEN_WIDTH + r.x,
-               (size_t)r.w * sizeof(uint16_t));
+// Убрать отрезок из строки, подставив на его место последний.
+void dropSpan(RowSpans& r, int i) {
+  r.n--;
+  r.x0[i] = r.x0[r.n];
+  r.x1[i] = r.x1[r.n];
+}
+
+// Добавить в строку отрезок [x0..x1]: слить с пересекающимися или близкими,
+// а если мест нет — расширить тот, который вырастет меньше всего.
+void addSpan(RowSpans& r, int x0, int x1) {
+  for (;;) {
+    bool joined = false;
+    for (int i = 0; i < r.n; i++) {
+      if (x0 > r.x1[i] + SPAN_GAP || x1 < r.x0[i] - SPAN_GAP) continue;
+      if (r.x0[i] < x0) x0 = r.x0[i];
+      if (r.x1[i] > x1) x1 = r.x1[i];
+      dropSpan(r, i);
+      joined = true;
+      break;
+    }
+    if (joined) continue;  // после расширения отрезок мог сойтись с соседним
+    if (r.n < SPAN_MAX) {
+      r.x0[r.n] = (int16_t)x0;
+      r.x1[r.n] = (int16_t)x1;
+      r.n++;
+      return;
+    }
+    int best = 0;
+    int grow = 1 << 30;
+    for (int i = 0; i < r.n; i++) {
+      const int a = x0 < r.x0[i] ? x0 : r.x0[i];
+      const int b = x1 > r.x1[i] ? x1 : r.x1[i];
+      const int g = (b - a) - (r.x1[i] - r.x0[i]);
+      if (g < grow) {
+        grow = g;
+        best = i;
       }
     }
-    disp.pushImageDMA(r.x, y, r.w, rows, partialBuf);
+    if (r.x0[best] < x0) x0 = r.x0[best];
+    if (r.x1[best] > x1) x1 = r.x1[best];
+    dropSpan(r, best);
+  }
+}
+
+void sortRowSpans(RowSpans& r) {
+  for (int i = 1; i < r.n; i++) {
+    for (int j = i; j > 0 && r.x0[j] < r.x0[j - 1]; j--) {
+      const int16_t a = r.x0[j], b = r.x1[j];
+      r.x0[j] = r.x0[j - 1];
+      r.x1[j] = r.x1[j - 1];
+      r.x0[j - 1] = a;
+      r.x1[j - 1] = b;
+    }
+  }
+}
+
+bool hasSpan(const RowSpans& r, int x0, int x1) {
+  for (int i = 0; i < r.n; i++) {
+    if (r.x0[i] == x0 && r.x1[i] == x1) return true;
+  }
+  return false;
+}
+
+void clearDirtyRows() {
+  if (!hasDirty) return;
+  for (int y = 0; y < SCREEN_HEIGHT; y++) dirtyRows[y].n = 0;
+  hasDirty = false;
+}
+
+// Вывести одну горизонтальную полосу спрайта [x, x+w) × [y, y+rows) через
+// внутренний DMA-буфер. Полная ширина копируется одним memcpy.
+void flush_span(int x, int y, int w, int rows) {
+  const uint16_t* src = static_cast<const uint16_t*>(frontSprite->getBuffer());
+  if (x == 0 && w == SCREEN_WIDTH) {
+    memcpy(partialBuf, src + (size_t)y * SCREEN_WIDTH,
+           (size_t)rows * SCREEN_WIDTH * sizeof(uint16_t));
+  } else {
+    for (int row = 0; row < rows; ++row) {
+      memcpy(partialBuf + (size_t)row * w, src + (size_t)(y + row) * SCREEN_WIDTH + x,
+             (size_t)w * sizeof(uint16_t));
+    }
+  }
+  display_get().pushImageDMA(x, y, w, rows, partialBuf);
+}
+
+// Вывести отрезок [x0..x1] за строки y..y1-1, резать на полосы по
+// PARTIAL_SLICE_H, потому что буфер полосы рассчитан на эту высоту.
+void flush_span_run(int x0, int x1, int y, int y1) {
+  const int w = x1 - x0 + 1;
+  for (int sy = y; sy < y1; sy += PARTIAL_SLICE_H) {
+    const int rows = min(PARTIAL_SLICE_H, y1 - sy);
+    flush_span(x0, sy, w, rows);
   }
 }
 
 void flush_full() {
-  dirtyRectCount = 0;
   needFullFlush = false;
   if (!canvasOk) return;
   if (frameSilent) return;  // кадр собирается для анимации, на панель рано
   display_get().clearClipRect();  // полный кадр не должен попасть под старый clip
   if (partialBuf) {
-    const DirtyRect all{0, 0, SCREEN_WIDTH, SCREEN_HEIGHT};
-    flush_rect(all);
+    for (int y = 0; y < SCREEN_HEIGHT; y += PARTIAL_SLICE_H) {
+      const int rows = min(PARTIAL_SLICE_H, SCREEN_HEIGHT - y);
+      flush_span(0, y, SCREEN_WIDTH, rows);
+    }
     return;
   }
   frontSprite->pushSprite(0, 0);
@@ -132,7 +216,7 @@ void compositor_init() {
   drawSprite = nullptr;
   frameSilent = false;
   framePartialOk = true;
-  dirtyRectCount = 0;
+  clearDirtyRows();
   needFullFlush = false;
 }
 
@@ -169,7 +253,7 @@ void begin_frame(LGFX_Sprite* sprite, bool silent, bool allow_partial) {
   framePartialOk = allow_partial;
   // Области прошлого кадра уже выведены end_frame(); если кадр не выводили,
   // они описывают другой спрайт и здесь только мешают.
-  dirtyRectCount = 0;
+  clearDirtyRows();
 }
 
 void target_front() { drawSprite = nullptr; frameSilent = false; framePartialOk = true; }
@@ -182,31 +266,10 @@ void dirty(int x, int y, int w, int h) {
   if (y + h > SCREEN_HEIGHT) h = SCREEN_HEIGHT - y;
   if (w <= 0 || h <= 0) return;
 
-  // Слипаем пересекающиеся области: их всё равно нельзя вывести независимо
-  // без риска затереть соседний виджет.
-  for (uint8_t i = 0; i < dirtyRectCount; i++) {
-    DirtyRect& r = dirtyRects[i];
-    const int rx = r.x, ry = r.y, rw = r.w, rh = r.h;
-    const int x1 = max(rx, x);
-    const int y1 = max(ry, y);
-    const int x2 = min(rx + rw, x + w);
-    const int y2 = min(ry + rh, y + h);
-    if (x1 < x2 && y1 < y2) {
-      const int nx = min(rx, x);
-      const int ny = min(ry, y);
-      r.w = max(rx + rw, x + w) - nx;
-      r.h = max(ry + rh, y + h) - ny;
-      r.x = nx;
-      r.y = ny;
-      return;
-    }
-  }
-  if (dirtyRectCount < DIRTY_RECT_MAX) {
-    dirtyRects[dirtyRectCount++] = {(int16_t)x, (int16_t)y, (int16_t)w, (int16_t)h};
-  } else {
-    // Хуже всего — вывести один кадр целиком, но никогда не теряем обновление.
-    needFullFlush = true;
-  }
+  const int x1 = x + w - 1;
+  const int y1 = y + h - 1;
+  for (int row = y; row <= y1; row++) addSpan(dirtyRows[row], x, x1);
+  hasDirty = true;
 }
 
 void request_full_frame() { needFullFlush = true; }
@@ -214,10 +277,18 @@ void request_full_frame() { needFullFlush = true; }
 void set_partial_allowed(bool allowed) { framePartialOk = allowed; }
 
 void end_frame() {
-  if (!canvasOk) { dirtyRectCount = 0; needFullFlush = false; return; }
+  if (!canvasOk) {
+    clearDirtyRows();
+    needFullFlush = false;
+    return;
+  }
   // Кадр собирается в задний спрайт для анимации: на панель его выведет
-  // carousel_blit(), когда оба экрана будут готовы.
-  if (frameSilent) { dirtyRectCount = 0; needFullFlush = false; return; }
+  // slide_blit(), когда оба экрана будут готовы.
+  if (frameSilent) {
+    clearDirtyRows();
+    needFullFlush = false;
+    return;
+  }
   // Стартовая анимация меняет за 100 мс сразу дугу, скорость и низ — за 4 с
   // это десятки передач. Выводим её целым кадром: анимация не влияет на опрос.
   //
@@ -229,62 +300,142 @@ void end_frame() {
   // направо в логических координатах — для поворота это ровно то, что ждёт
   // контроллер. Отличие от полного кадра — только размер окна, поэтому при
   // 0/90/180/270 работает один и тот же путь.
-  if (needFullFlush || !framePartialOk || !partialBuf) { flush_full(); return; }
-  if (dirtyRectCount == 0) return;
+  if (needFullFlush || !framePartialOk || !partialBuf) {
+    flush_full();
+    clearDirtyRows();
+    return;
+  }
+  if (!hasDirty) return;
 
-  for (uint8_t i = 0; i < dirtyRectCount; i++) flush_rect(dirtyRects[i]);
-  dirtyRectCount = 0;
+  // Сортируем отрезки в строках: одинаковые отрезки соседних строк ищем
+  // сравнением, а вертикальные серии выводим одним проходом на отрезок.
+  for (int y = 0; y < SCREEN_HEIGHT; y++) sortRowSpans(dirtyRows[y]);
+
+  for (int y = 0; y < SCREEN_HEIGHT; y++) {
+    const RowSpans& row = dirtyRows[y];
+    for (uint8_t i = 0; i < row.n; i++) {
+      const int x0 = row.x0[i];
+      const int x1 = row.x1[i];
+      // Серия уже началась выше — её выведет верхняя строка.
+      if (y > 0 && hasSpan(dirtyRows[y - 1], x0, x1)) continue;
+      int y1 = y + 1;
+      while (y1 < SCREEN_HEIGHT && hasSpan(dirtyRows[y1], x0, x1)) y1++;
+      flush_span_run(x0, x1, y, y1);
+    }
+  }
+  clearDirtyRows();
 }
 
 void drop_frame() {
-  dirtyRectCount = 0;
+  clearDirtyRows();
   needFullFlush = false;
 }
 
-// Вывести прямоугольник спрайта в панель полосами через внутренний DMA-буфер.
-// Прямой pushSprite из PSRAM не годится: при одновременной записи PSRAM
-// (рендер карты) GDMA сбоит, а ожидание SPI_USR в Bus_SPI::dc_control может
-// зависнуть навсегда. Копируем полосу в internal DMA buffer, как flush_rect.
-void blit_sprite_rect(lgfx::LGFX_Device& dst, LGFX_Sprite* sprite, int srcX, int srcY,
-                      int w, int h, int dstX, int dstY) {
-  if (!partialBuf || !sprite || w <= 0 || h <= 0) return;
-  const uint16_t* src = static_cast<const uint16_t*>(sprite->getBuffer());
+// Вывести передний спрайт целиком полосами ширины экрана: каждая полоса
+// копируется в partialBuf одним memcpy и уходит на панель одним pushImageDMA.
+void push_full_sprite(lgfx::LGFX_Device& dst) {
+  const uint16_t* src = static_cast<const uint16_t*>(frontSprite->getBuffer());
   if (!src) return;
-  for (int y = 0; y < h; y += PARTIAL_SLICE_H) {
-    const int rows = min(PARTIAL_SLICE_H, h - y);
-    for (int row = 0; row < rows; ++row) {
-      memcpy(partialBuf + (size_t)row * w,
-             src + (size_t)(srcY + y + row) * SCREEN_WIDTH + srcX,
-             (size_t)w * sizeof(uint16_t));
-    }
-    dst.pushImageDMA(dstX, dstY + y, w, rows, partialBuf);
+  for (int y = 0; y < SCREEN_HEIGHT; y += PARTIAL_SLICE_H) {
+    const int rows = min(PARTIAL_SLICE_H, SCREEN_HEIGHT - y);
+    memcpy(partialBuf, src + (size_t)y * SCREEN_WIDTH,
+           (size_t)rows * SCREEN_WIDTH * sizeof(uint16_t));
+    dst.pushImageDMA(0, y, SCREEN_WIDTH, rows, partialBuf);
   }
 }
 
-void carousel_blit(lgfx::LGFX_Device& dst, int32_t offset) {
-  if (!canvasOk) return;
-  const int32_t off = constrain(offset, -(int32_t)SCREEN_WIDTH, (int32_t)SCREEN_WIDTH);
-  dst.clearClipRect();
-  if (off == 0) {
-    blit_sprite_rect(dst, frontSprite, 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, 0, 0);
-    return;
-  }
+// Горизонтальный переход: в каждой полосе полной ширины слева и справа от
+// шва лежат видимые части переднего и заднего спрайтов. Полоса собирается в
+// partialBuf и уходит одним pushImageDMA, а не двумя отдельными окнами.
+void slide_horizontal(lgfx::LGFX_Device& dst, int32_t off) {
+  const uint16_t* f = static_cast<const uint16_t*>(frontSprite->getBuffer());
+  const uint16_t* b = static_cast<const uint16_t*>(backSprite->getBuffer());
+  if (!f || !b) return;
 
-  // Передний кадр: видимая часть [max(0,off), min(W, off+W)).
+  // Видимые столбцы переднего кадра — [fx0, fx1), исходный столбец fx0-off.
   const int32_t fx0 = max((int32_t)0, off);
   const int32_t fx1 = min((int32_t)SCREEN_WIDTH, off + SCREEN_WIDTH);
-  if (fx1 > fx0) {
-    blit_sprite_rect(dst, frontSprite, fx0 - off, 0, fx1 - fx0, SCREEN_HEIGHT, fx0, 0);
-  }
-
-  // Задний кадр: вплотную к переднему.
+  // Задний кадр примыкает к переднему швом.
   const int32_t backX = off > 0 ? off - SCREEN_WIDTH : SCREEN_WIDTH + off;
   const int32_t bx0 = max((int32_t)0, backX);
   const int32_t bx1 = min((int32_t)SCREEN_WIDTH, backX + SCREEN_WIDTH);
-  if (bx1 > bx0) {
-    blit_sprite_rect(dst, backSprite, bx0 - backX, 0, bx1 - bx0, SCREEN_HEIGHT, bx0, 0);
+
+  const int32_t fw = fx1 - fx0;
+  const int32_t bw = bx1 - bx0;
+  for (int y = 0; y < SCREEN_HEIGHT; y += PARTIAL_SLICE_H) {
+    const int rows = min(PARTIAL_SLICE_H, SCREEN_HEIGHT - y);
+    for (int row = 0; row < rows; ++row) {
+      uint16_t* dstRow = partialBuf + (size_t)row * SCREEN_WIDTH;
+      const size_t srcRow = (size_t)(y + row) * SCREEN_WIDTH;
+      if (fw > 0) {
+        memcpy(dstRow + fx0, f + srcRow + (fx0 - off),
+               (size_t)fw * sizeof(uint16_t));
+      }
+      if (bw > 0) {
+        memcpy(dstRow + bx0, b + srcRow + (bx0 - backX),
+               (size_t)bw * sizeof(uint16_t));
+      }
+    }
+    dst.pushImageDMA(0, y, SCREEN_WIDTH, rows, partialBuf);
   }
+}
+
+// Вертикальный переход: строки экрана принадлежат переднему кадру выше шва и
+// заднему ниже, либо наоборот. Полоса полной ширины копируется одним memcpy,
+// если не пересекает шов; через шов строки берутся из нужного спрайта.
+void slide_vertical(lgfx::LGFX_Device& dst, int32_t off) {
+  const uint16_t* f = static_cast<const uint16_t*>(frontSprite->getBuffer());
+  const uint16_t* b = static_cast<const uint16_t*>(backSprite->getBuffer());
+  if (!f || !b) return;
+
+  // Видимые строки переднего кадра — [fy0, fy1), исходная строка fy0-off.
+  const int32_t fy0 = max((int32_t)0, off);
+  const int32_t fy1 = min((int32_t)SCREEN_HEIGHT, off + SCREEN_HEIGHT);
+  const int32_t backY = off > 0 ? off - SCREEN_HEIGHT : SCREEN_HEIGHT + off;
+  const int32_t by0 = max((int32_t)0, backY);
+  const int32_t by1 = min((int32_t)SCREEN_HEIGHT, backY + SCREEN_HEIGHT);
+
+  for (int y = 0; y < SCREEN_HEIGHT; y += PARTIAL_SLICE_H) {
+    const int rows = min(PARTIAL_SLICE_H, SCREEN_HEIGHT - y);
+    if (y >= fy0 && y + rows <= fy1) {
+      memcpy(partialBuf, f + (size_t)(y - off) * SCREEN_WIDTH,
+             (size_t)rows * SCREEN_WIDTH * sizeof(uint16_t));
+    } else if (y >= by0 && y + rows <= by1) {
+      memcpy(partialBuf, b + (size_t)(y - backY) * SCREEN_WIDTH,
+             (size_t)rows * SCREEN_WIDTH * sizeof(uint16_t));
+    } else {
+      for (int row = 0; row < rows; ++row) {
+        const int v = y + row;
+        const uint16_t* src =
+            (v >= fy0 && v < fy1)
+                ? f + (size_t)(v - off) * SCREEN_WIDTH
+                : b + (size_t)(v - backY) * SCREEN_WIDTH;
+        memcpy(partialBuf + (size_t)row * SCREEN_WIDTH, src,
+               (size_t)SCREEN_WIDTH * sizeof(uint16_t));
+      }
+    }
+    dst.pushImageDMA(0, y, SCREEN_WIDTH, rows, partialBuf);
+  }
+}
+
+void slide_blit(lgfx::LGFX_Device& dst, int32_t dx, int32_t dy) {
+  if (!canvasOk || !partialBuf) return;
   dst.clearClipRect();
+  if (dy == 0) {
+    const int32_t off = constrain(dx, -(int32_t)SCREEN_WIDTH, (int32_t)SCREEN_WIDTH);
+    if (off == 0) {
+      push_full_sprite(dst);
+      return;
+    }
+    slide_horizontal(dst, off);
+    return;
+  }
+  const int32_t off = constrain(dy, -(int32_t)SCREEN_HEIGHT, (int32_t)SCREEN_HEIGHT);
+  if (off == 0) {
+    push_full_sprite(dst);
+    return;
+  }
+  slide_vertical(dst, off);
 }
 
 void swap_canvases() {

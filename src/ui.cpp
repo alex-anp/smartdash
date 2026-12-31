@@ -1,8 +1,8 @@
 /*
- * Оркестратор UI-задачи: такт loop(), ввод, карусель и таблица экранов.
+ * Оркестратор UI-задачи: такт loop(), ввод, переходы и таблица экранов.
  *
  * Здесь только общая логика: снимок OBD, распознавание жестов, переходы между
- * экранами и анимация карусели. Каждый экран целиком (view, differ, paint,
+ * экранами и анимация перетаскивания. Каждый экран целиком (view, differ, paint,
  * класс) живёт в своём файле src/ui_<экран>.cpp, общие примитивы отрисовки —
  * в src/ui_common.cpp, спрайты и вывод кадра — в src/ui_compositor.cpp.
  * Внутренний контракт этих файлов — include/ui_internal.h; архитектура описана
@@ -29,16 +29,16 @@
 #include "storage.h"
 #include "trip.h"
 #include "ui_compositor.h"
+#include "ui_finger.h"
 #include "ui_internal.h"
 #include "ui_screen.h"
 
 namespace ui {
 namespace internal {
 
-// Снимок OBD и автомат тача живут здесь: их видит любой экран через
-// include/ui_internal.h, а пишет только такт UI.
+// Снимок OBD живёт здесь: его видит любой экран через include/ui_internal.h,
+// а пишет только такт UI. Палец и жест ведёт ui_finger.cpp.
 VehicleSample cur;
-TouchInput touch;
 
 // Текущий экран и точки возврата модальных окон. Менять только через
 // switchScreen(), читать — через screen(): случайное присваивание «на месте»
@@ -55,6 +55,18 @@ static ScreenState screenState;
 ui::Id screen() { return screenState.cur; }
 
 namespace {
+
+// Состояние навигации по жестам: защита от повторного срабатывания и серия
+// двойных тапов. Сам палец и его жест живут в ui_finger.cpp.
+struct NavInput {
+  bool swipeHandled = false;
+  uint32_t lastClick = 0;   // защита от повторного свайпа/тапа/кнопки
+  uint32_t lastTapAt = 0;   // для двойного тапа: сброс замера на Drag
+};
+NavInput navInput;
+
+// Владелец жеста для finger_claim(): слой перехода экранов.
+const int slideGestureOwner = 0;
 
 // Какой экран доступен в текущем варианте сборки. Выключенные экраны остаются
 // в таблице и в прошивке, но на них нельзя перейти ни свайпом, ни BOOT-ом, ни
@@ -134,14 +146,47 @@ ui::Id otherMainScreen(ui::Id s) {
   return carouselMainScreen(s, true);
 }
 
-void switchScreen(ui::Id next);  // определено ниже, после анимации карусели
+// Куда ведёт вертикальный жест с экрана. dirY < 0 — палец вверх (экран едет
+// вверх, сосед приезжает снизу), dirY > 0 — вниз. Когда перехода нет,
+// возвращается исходный экран.
+ui::Id verticalScreen(ui::Id s, int dirY) {
+  switch (s) {
+    case ui::Id::Dash:
+      if (dirY < 0 && SMARTDASH_FEATURE_ELM) return ui::Id::ElmConnect;
+      if (dirY > 0 && SMARTDASH_FEATURE_ABOUT) return ui::Id::About;
+      break;
+    case ui::Id::Nav:
+      if (dirY < 0 && SMARTDASH_FEATURE_NAV) return ui::Id::PhoneConnect;
+      if (dirY > 0 && SMARTDASH_FEATURE_ABOUT) return ui::Id::About;
+      break;
+    case ui::Id::About:
+      if (dirY < 0 && screenAvailable(screenState.aboutReturn))
+        return screenState.aboutReturn;
+      break;
+    case ui::Id::ElmConnect:
+      if (dirY > 0 && screenAvailable(screenState.elmReturn))
+        return screenState.elmReturn;
+      break;
+    case ui::Id::PhoneConnect:
+      if (dirY > 0 && screenAvailable(screenState.phoneReturn))
+        return screenState.phoneReturn;
+      break;
+    default:
+      break;
+  }
+  return s;
+}
 
-// Анимация карусели: определена ниже, но нужна poll_touch() и loopUi(),
-// которые стоят раньше.
-bool carouselBegin(ui::Id from, ui::Id to, int dir);
-void carouselDraw();
-void carouselPrepare(ui::Id to);
-bool carouselStep();
+void switchScreen(ui::Id next);  // определено ниже, после анимации перехода
+
+// Переход с перетаскиванием: определён ниже, но нужен process_touch_sample()
+// и loopUi(), которые стоят раньше.
+bool carouselStartDrag(int dir);
+bool modalStartDrag(ui::Id to, int dir);
+void slideReleaseDrag(uint32_t now);
+void slideUpdate(uint32_t now);
+void slideDraw();
+void slidePrepare(ui::Id to);
 void applyScreenState(ui::Id next, bool resetCaches);
 void drawScreenFrame(ui::Id s);
 void resetDrawCaches();
@@ -154,46 +199,96 @@ bool phoneHoldsRadio = false; // elm_is_paused() в прошлом такте
 // него убран), а накопителю поездки нужно знать, что интервал разорван.
 bool linkWasConnected = false;
 
-// Переход карусели: экран не тащится за пальцем, а проигрывается анимация
-// фиксированной длительности — событие свайпа уже поймано, и его направление
-// известно. Пока кадр смещён, на панель уходят две обрезанные половины:
-// уезжающий кадр из frontSprite и приезжающий из backSprite. Как только
-// смещение добито до полной ширины, буферы меняются местами, и обычный путь
-// (один спрайт) снова работает без накладных расходов.
+// Пружина карусели: точный шаг 1/60 с матрицей 2×2 (по образцу Halo). Пока
+// палец ведёт кадр, offset задан пальцем напрямую; после отпускания
+// пружина доводит кадр до целевого смещения (0 — отмена, ±SCREEN_WIDTH —
+// переход) с сохранением скорости броска.
+struct Spring {
+  float x = 0;       // текущее значение
+  float target = 0;  // цель
+  float v = 0;       // скорость, единицы/с
+};
+struct SpringK {
+  float m00, m01, m10, m11;
+};
+
+SpringK makeSpringK(float response, float damping) {
+  const float pi = 3.14159265f;
+  const float dt = 1.0f / 60.0f;
+  const float w = 2.0f * pi / response;
+  const float zw = damping * w;
+  const float e = expf(-zw * dt);
+  SpringK k;
+  if (damping < 0.999f) {
+    const float wd = w * sqrtf(1.0f - damping * damping);
+    const float c = cosf(wd * dt);
+    const float s = sinf(wd * dt);
+    k = {e * (c + zw / wd * s), e * s / wd, -e * w * w / wd * s,
+         e * (c - zw / wd * s)};
+  } else {
+    k = {e * (1.0f + w * dt), e * dt, -e * w * w * dt, e * (1.0f - w * dt)};
+  }
+  return k;
+}
+
+void springStep(Spring& s, const SpringK& k) {
+  const float d = s.x - s.target;
+  const float nx = s.target + k.m00 * d + k.m01 * s.v;
+  s.v = k.m10 * d + k.m11 * s.v;
+  s.x = nx;
+}
+
+// Переход экранов с перетаскиванием: горизонтальный жест ведёт карусель,
+// вертикальный — модальные экраны (About, ELM Monitor, Phone). Кадр едет за
+// пальцем, а на отпускании пружина доводит смещение до перехода или возврата.
+// Пока кадр смещён, на панель уходят полосы полной ширины, собранные в
+// композиторе из frontSprite (уезжающий кадр) и backSprite (приезжающий).
+// Как только смещение добито до полного размера оси, буферы меняются местами,
+// и обычный путь (один спрайт) снова работает без накладных расходов.
 //
 // Состояния:
-//   Idle   — анимации нет, панель показывает frontSprite;
-//   Moving — идёт анимация перехода, offset едет к ±SCREEN_WIDTH.
-struct CarouselAnim {
-  enum class Phase { Idle, Moving };
+//   Idle      — анимации нет, панель показывает frontSprite;
+//   Dragging  — палец ведёт кадр, смещение = сдвигу пальца от касания;
+//   Settling  — пружина идёт к target (0 или ±размер оси).
+struct SlideAnim {
+  enum class Phase { Idle, Dragging, Settling };
   Phase phase = Phase::Idle;
+  bool vertical = false;        // ось перехода: false — горизонталь, true — вертикаль
   ui::Id from = ui::Id::Dash;   // экран в frontSprite
   ui::Id to = ui::Id::Dash;     // экран в backSprite
-  // +1 — следующий экран приезжает справа (свайп влево), -1 — слева.
+  // +1 — передний кадр едет влево/вверх (к следующему экрану), -1 — вправо/вниз.
   int dir = 1;
   int32_t offset = 0;           // смещение переднего кадра, px
   int32_t lastDrawn = 0;        // смещение, уже выведенное на панель
-  uint32_t moveStart = 0;
+  Spring spring;                // смещение и скорость во время Dragging/Settling
+  uint32_t stepAt = 0;          // время последнего шага пружины
+  float accum = 0;              // накопленное время для шагов по 1/60 с
   // Какой экран сейчас лежит в заднем спрайте. После обмена спрайтами там
   // остаётся кадр, с которого уехали, поэтому обратный свайп не требует
   // перерисовки: Dash в спрайт рисуется 41 мс, а Trip — 12.7 мс, и платить
   // это на старте анимации незачем.
   bool backValid = false;
-  bool backDrawn = false;      // кэши описывают задний экран (см. carouselPrepare)
+  bool backDrawn = false;      // кэши описывают задний экран (см. slidePrepare)
   ui::Id backScreen = ui::Id::Dash;
   uint32_t backAt = 0;          // когда задний кадр снят
 };
-CarouselAnim carousel;
+SlideAnim slideAnim;
 
-// Длительность перехода. 220 мс — привычный по мобильным ОС темп «смена
-// экрана»: движение читается, но ждать его не приходится. Кадр из двух
-// обрезанных половин стоит ~18 мс, это ~10 кадров.
-constexpr uint32_t CAROUSEL_MOVE_MS = 220;
+// Пружина доводки: response — за сколько секунд почти доходит до цели,
+// damping 1 — без перелёта. Бросок решает переход по скорости от 0.6 размера
+// оси в секунду или по уходу дальше трети оси.
+constexpr float SLIDE_RESPONSE = 0.20f;
+constexpr float SLIDE_DAMPING = 1.0f;
+constexpr float SLIDE_FLICK_AXIS = 0.6f;   // скорость, длин оси/с
+constexpr float SLIDE_SWIPE_FRAC = 0.33f;  // доля оси для перехода
+constexpr float SLIDE_SNAP_PX = 0.5f;
+constexpr float SLIDE_SNAP_V = 7.0f;
+
 // Сколько задний кадр считается свежим. Пока он актуален, обратный свайп
 // обходится без подготовки: у Dash это 41 мс, и на старте анимации они видны
 // как «кадр замер, потом поехал». Дольше держать нельзя: на приезжающем экране
 // видны значения с момента съёмки, а они успевают устареть.
-constexpr uint32_t CAROUSEL_CACHE_MS = 1500;
+constexpr uint32_t SLIDE_CACHE_MS = 1500;
 
 // Экран About показывает только данные устройства и кнопку WEB; настройки
 // правятся в веб-форме. web_loop() выставляет флаг, ui_loop() инвалидирует
@@ -268,104 +363,78 @@ void touchTask(void*) {
 
 // Разобрать один отсчёт тача. Время берётся из отсчёта, а не из текущего
 // millis(): при задержке UI длительность тапа и пауза двойного тапа остаются
-// реальными.
+// реальными. Состояние пальца и жест ведёт ui_finger.cpp, здесь — навигация
+// по экранам и разбор тапа, двойного тапа и удержания.
 void process_touch_sample(bool down, int32_t x, int32_t y, uint32_t now) {
-  if (down) {
-    if (!touch.pressed) {
-      touch.pressed = true;
-      touch.swipeHandled = false;
-      touch.startX = x;
-      touch.startY = y;
-      touch.startedAt = now;
+  ui::finger_sample(down, x, y, now);
+  const ui::Finger& f = ui::finger;
+
+  if (f.pressed) navInput.swipeHandled = false;
+
+  // Горизонтальный жест на экране карусели и вертикальный на экранах с
+  // модальным соседом забирают слой перехода: кадр едет за пальцем, а на
+  // отпускании пружина доводит переход или возврат.
+  if (f.dragStart && f.owner == nullptr &&
+      slideAnim.phase == SlideAnim::Phase::Idle &&
+      now - navInput.lastClick > 150) {
+    const int32_t dx = f.x - f.x0;
+    const int32_t dy = f.y - f.y0;
+    bool started = false;
+    if (f.horiz) {
+      started = carouselStartDrag(dx < 0 ? 1 : -1);
+    } else {
+      const ui::Id to = verticalScreen(screen(), dy < 0 ? -1 : 1);
+      if (to != screen()) started = modalStartDrag(to, dy < 0 ? 1 : -1);
     }
-    touch.x = x;
-    touch.y = y;
-
-    // Определяем свайп сразу после превышения порога, пока палец ещё движется:
-    // ожидание отпускания добавляет заметную задержку.
-    if (!touch.swipeHandled) {
-      int32_t dx = x - touch.startX;
-      int32_t dy = y - touch.startY;
-      int32_t adx = dx < 0 ? -dx : dx;
-      int32_t ady = dy < 0 ? -dy : dy;
-      // Новый переход не начинается, пока кадр едет: задний спрайт сейчас
-      // наполовину виден, и подготовка в него была бы видна глазом.
-      if (now - touch.startedAt < 1000 && now - touch.lastClick > 150 &&
-          carousel.phase == CarouselAnim::Phase::Idle) {
-        ui::Id target = screen();
-        bool vertical = ady >= SWIPE_MIN_PX && ady > adx * SWIPE_RATIO;
-        bool horizontal = adx >= SWIPE_MIN_PX && adx > ady * SWIPE_RATIO &&
-                          screen() != ui::Id::ElmConnect && screen() != ui::Id::About &&
-                          screen() != ui::Id::PhoneConnect;
-
-        if (SMARTDASH_FEATURE_DASH && vertical && dy < 0 &&
-            screen() == ui::Id::Dash) {
-          target = ui::Id::ElmConnect;
-        } else if (SMARTDASH_FEATURE_DASH && vertical && dy > 0 &&
-                   screen() == ui::Id::Dash) {
-          target = ui::Id::About;
-        }
-        else if (SMARTDASH_FEATURE_NAV && vertical && dy < 0 &&
-                 screen() == ui::Id::Nav)
-        {
-          target = ui::Id::PhoneConnect;
-        }
-        else if (SMARTDASH_FEATURE_NAV && vertical && dy > 0 &&
-                 screen() == ui::Id::Nav)
-        {
-          target = ui::Id::About;
-        }
-        else if (vertical && dy < 0 && screen() == ui::Id::About)
-        {
-          target = screenState.aboutReturn;
-        }
-        else if (vertical && dy > 0 && screen() == ui::Id::ElmConnect)
-        {
-          target = screenState.elmReturn;
-        }
-        else if (vertical && dy > 0 && screen() == ui::Id::PhoneConnect)
-        {
-          target = screenState.phoneReturn;
-        }
-        else if (horizontal)
-        {
-          // Свайп влево (dx < 0) листает карусель вперёд, вправо — назад.
-          target = carouselMainScreen(screen(), dx < 0);
-        }
-
-        if (target != screen() && screenAvailable(target)) {
-          touch.swipeHandled = true;
-          touch.lastClick = now;
-          SD_LOG("[UI] swipe %d,%d -> screen %d\n", (int)dx, (int)dy, (int)target);
-          // Переход внутри карусели проигрывается анимацией: кадр едет вбок.
-          // Если анимация для этого перехода не положена (модальный экран,
-          // About), экран меняется сразу.
-          const int dir = dx < 0 ? 1 : -1;  // влево — следующий приезжает справа
-          if (!carouselBegin(screen(), target, dir)) {
-            switchScreen(target);
-          }
-        }
+    if (started) {
+      finger_claim(&slideGestureOwner);
+      navInput.swipeHandled = true;
+      SD_LOG("[UI] swipe %d,%d -> screen %d\n", (int)dx, (int)dy, (int)slideAnim.to);
+    }
+  }
+  if (slideAnim.phase == SlideAnim::Phase::Dragging &&
+      f.owner == &slideGestureOwner) {
+    if (f.released) {
+      slideReleaseDrag(now);
+      return;
+    }
+    if (f.down) {
+      const float axisLen =
+          (float)(slideAnim.vertical ? SCREEN_HEIGHT : SCREEN_WIDTH);
+      const int32_t d = slideAnim.vertical ? (f.y - f.y0) : (f.x - f.x0);
+      float o = (float)d;
+      // Кадр едет только в сторону выбранного соседа и не дальше оси.
+      if (slideAnim.dir > 0) {
+        if (o > 0) o = 0;
+        if (o < -axisLen) o = -axisLen;
+      } else {
+        if (o < 0) o = 0;
+        if (o > axisLen) o = axisLen;
       }
+      slideAnim.spring.x = o;
+      slideAnim.spring.target = o;
+      slideAnim.spring.v = slideAnim.vertical ? f.vy : f.vx;
+      slideAnim.offset = (int32_t)lroundf(o);
     }
     return;
   }
 
-  if (!touch.pressed) return;
-  touch.pressed = false;
+  if (f.down) return;
+  if (!f.released) return;
+  if (navInput.swipeHandled) return;
+  // Жест забрал слой перехода — тап ему, а не навигации.
+  if (f.owner) return;
 
-  if (touch.swipeHandled) return;
+  const int32_t dx = f.x - f.x0;
+  const int32_t dy = f.y - f.y0;
+  const int32_t adx = dx < 0 ? -dx : dx;
+  const int32_t ady = dy < 0 ? -dy : dy;
 
-  int32_t dx = touch.x - touch.startX;
-  int32_t dy = touch.y - touch.startY;
-  int32_t adx = dx < 0 ? -dx : dx;
-  int32_t ady = dy < 0 ? -dy : dy;
-
-  const bool isTap = now - touch.startedAt < 800 && adx < TAP_MAX_SHIFT &&
-                     ady < TAP_MAX_SHIFT;
+  const bool isTap = f.tap;
   // Двойной тап распознаётся по паре подряд идущих тапов не дальше 400 мс.
   // Серию собирают Drag (сброс замера) и Nav (смена темы карты): на остальных
   // экранах тап одиночный.
-  const bool secondTap = touch.lastTapAt && now - touch.lastTapAt <= 400;
+  const bool secondTap = navInput.lastTapAt && now - navInput.lastTapAt <= 400;
   const bool doubleTapScreen =
       (SMARTDASH_FEATURE_SPORT && screen() == ui::Id::Drag) ||
       (SMARTDASH_FEATURE_NAV && screen() == ui::Id::Nav);
@@ -376,20 +445,20 @@ void process_touch_sample(bool down, int32_t x, int32_t y, uint32_t now) {
   // живут в ui_trip.cpp — там же, где подсказка удержания.
 #if SMARTDASH_FEATURE_SPORT
   if (screen() == ui::Id::Trip &&
-      trip_hold_reset_gesture(adx, ady, now - touch.startedAt)) {
+      trip_hold_reset_gesture(adx, ady, now - f.t0)) {
     // Касание не должно заодно засчитаться тапом и попасть в серию двойных.
-    touch.lastTapAt = 0;
-    touch.lastClick = now;
+    navInput.lastTapAt = 0;
+    navInput.lastClick = now;
     SD_LOGln("[UI] trip reset (hold)");
     trip_reset_run();
     return;
   }
 #endif
-  if (isTap && !doubleTapScreen) touch.lastTapAt = 0;
+  if (isTap && !doubleTapScreen) navInput.lastTapAt = 0;
   if (isTap && doubleTapScreen && secondTap) {
     // Второй тап за 400 мс; третий не продолжает серию.
-    touch.lastTapAt = 0;
-    touch.lastClick = now;
+    navInput.lastTapAt = 0;
+    navInput.lastClick = now;
 #if SMARTDASH_FEATURE_SPORT
     if (screen() == ui::Id::Drag) {
       SD_LOGln("[UI] drag reset (double tap)");
@@ -400,16 +469,16 @@ void process_touch_sample(bool down, int32_t x, int32_t y, uint32_t now) {
 #if SMARTDASH_FEATURE_NAV
     if (screen() == ui::Id::Nav) {
       SD_LOGln("[UI] nav theme next (double tap)");
-      screen_for(ui::Id::Nav).doubleTap(touch.x);
+      screen_for(ui::Id::Nav).doubleTap(f.x);
       return;
     }
 #endif
   }
-  if (isTap) touch.lastTapAt = now;
-  if (isTap && now - touch.lastClick > 250) {
-    touch.lastClick = now;
-    SD_LOG("[UI] tap %d,%d\n", (int)touch.x, (int)touch.y);
-    handle_tap(touch.x, touch.y);
+  if (isTap) navInput.lastTapAt = now;
+  if (isTap && now - navInput.lastClick > 250) {
+    navInput.lastClick = now;
+    SD_LOG("[UI] tap %d,%d\n", (int)f.x, (int)f.y);
+    handle_tap(f.x, f.y);
   }
 }
 
@@ -434,8 +503,8 @@ void poll_touch() {
 void poll_button() {
   static bool last = true;
   bool level = digitalRead(BTN_PIN) == LOW;
-  if (level && !last && millis() - touch.lastClick > 250) {
-    touch.lastClick = millis();
+  if (level && !last && millis() - navInput.lastClick > 250) {
+    navInput.lastClick = millis();
     SD_LOGln("[UI] button press");
     bool modal = (SMARTDASH_FEATURE_ELM && screen() == ui::Id::ElmConnect) ||
                  screen() == ui::Id::About ||
@@ -446,20 +515,26 @@ void poll_button() {
   last = level;
 }
 
-// --- Анимация карусели -----------------------------------------------------
-// Переход проигрывается после того, как свайп распознан: кадр уезжает вбок за
-// 220 мс, следующий приезжает на его место. Пока кадр смещён, панель
-// собирается из двух спрайтов: переднего (уезжающий экран) и заднего
-// (приезжающий). Шов идёт по offset, и каждый спрайт выводится только своей
-// видимой половиной.
+// --- Переход с перетаскиванием ----------------------------------------------
+// Горизонтальный жест на экране карусели и вертикальный на экранах с
+// модальным соседом ведут кадр за пальцем: передний экран съезжает по оси,
+// второй приезжает на его место. После отпускания пружина доводит смещение до
+// перехода (если ушли дальше трети оси или бросили с достаточной скоростью)
+// или возвращает кадр назад. Пока кадр смещён, панель собирается из двух
+// спрайтов: переднего (уезжающий экран) и заднего (приезжающий). Шов идёт по
+// offset, и каждый спрайт выводится только своей видимой половиной.
 //
-// Задний экран готовится целиком до начала движения: иначе второй экран
+// Задний экран готовится целиком в начале перетаскивания: иначе второй экран
 // пришлось бы рисовать уже на глазах.
 
 // Собрать сдвинутый кадр: механика двух спрайтов и обрезка видимых половин
 // живёт в композиторе (ui_compositor.cpp). Здесь остаётся только текущее
 // смещение анимации.
-void carouselDraw() { ui::carousel_blit(display_get(), carousel.offset); }
+void slideDraw() {
+  ui::slide_blit(display_get(),
+                 slideAnim.vertical ? 0 : slideAnim.offset,
+                 slideAnim.vertical ? slideAnim.offset : 0);
+}
 
 // Сбросить состояние отрисовки: следующий кадр соберётся с нуля. Вызывается
 // перед отрисовкой кадра в задний спрайт и после обмена спрайтов: экраны
@@ -480,107 +555,174 @@ bool screenHasEntryEffects(ui::Id s) { return ui::screen_for(s).entryEffects(); 
 // рисуем «как будто» мы уже на нём. Кэши виджетов при этом портятся (draw_*
 // пишут в них то, что попало в задний спрайт), поэтому перед отрисовкой их
 // сбрасывают, а после — сбрасывают ещё раз, уже под передний.
-void carouselPrepare(ui::Id to) {
+void slidePrepare(ui::Id to) {
   if (!ui::compositor_ready()) return;
-  carousel.backDrawn = false;
+  slideAnim.backDrawn = false;
   // Кадр уже лежит в заднем спрайте (обратный свайп после предыдущего) — он
   // снят с этого же экрана и не устарел, если прошло немного времени.
   // Перерисовка Dash стоит 41 мс, и делать её на старте анимации незачем.
   // Экраны с побочными эффектами входа кэшировать нельзя.
-  if (!screenHasEntryEffects(to) && carousel.backValid && carousel.backScreen == to &&
-      millis() - carousel.backAt <= CAROUSEL_CACHE_MS) {
+  if (!screenHasEntryEffects(to) && slideAnim.backValid &&
+      slideAnim.backScreen == to &&
+      millis() - slideAnim.backAt <= SLIDE_CACHE_MS) {
     return;
   }
   resetDrawCaches();
 
   // Кадр собирается в задний спрайт и молчит: flush()/flushDirty() из draw_*
-  // на панель не попадут, её выведет carouselDraw() после подготовки.
+  // на панель не попадут, её выведет slideDraw() после подготовки.
   ui::begin_frame(ui::back_canvas(), true, true);
   drawScreenFrame(to);
   ui::target_front();
-  carousel.backDrawn = true;
+  slideAnim.backDrawn = true;
   if (!screenHasEntryEffects(to)) {
-    carousel.backValid = true;
-    carousel.backScreen = to;
-    carousel.backAt = millis();
+    slideAnim.backValid = true;
+    slideAnim.backScreen = to;
+    slideAnim.backAt = millis();
   } else {
     // Готовый кадр есть, но повторно войти на экран без эффектов нельзя.
-    carousel.backValid = false;
+    slideAnim.backValid = false;
   }
 }
 
-// Начать переход. Возвращает false, если анимация для этого перехода не
-// положена: крутится только карусель (Dash, Trip, Drag, Diag, Nav); модальные
-// экраны и About едут вбок.
-bool carouselBegin(ui::Id from, ui::Id to, int dir) {
-  if (!screenAvailable(from) || !screenAvailable(to) ||
-      !ui::screen_for(from).inCarousel() || !ui::screen_for(to).inCarousel() ||
-      !ui::compositor_ready())
-    return false;
+// Начать переход с перетаскиванием. vertical — ось перехода, dir: +1 —
+// передний кадр едет влево/вверх (к следующему экрану), -1 — вправо/вниз.
+// Возвращает false, если переход сейчас не положен.
+bool slideStartDrag(ui::Id to, bool vertical, int dir) {
+  if (slideAnim.phase != SlideAnim::Phase::Idle) return false;
+  const ui::Id from = screen();
+  if (from == to || !screenAvailable(from) || !screenAvailable(to)) return false;
+  if (!ui::compositor_ready()) return false;
 
   // Сначала побочные эффекты ухода со старого экрана, потом отрисовка нового:
   // иначе drag_cancel() снял бы режим race уже после того, как Diag его включил.
   applyScreenState(to, false);
-  carouselPrepare(to);
-  carousel.from = from;
-  carousel.to = to;
-  carousel.dir = dir;
-  carousel.offset = 0;
-  carousel.lastDrawn = 0;
-  carousel.moveStart = millis();
-  carousel.phase = CarouselAnim::Phase::Moving;
+  slidePrepare(to);
+  slideAnim.from = from;
+  slideAnim.to = to;
+  slideAnim.vertical = vertical;
+  slideAnim.dir = dir;
+  slideAnim.spring = Spring{};
+  slideAnim.offset = 0;
+  slideAnim.lastDrawn = 0;
+  slideAnim.stepAt = millis();
+  slideAnim.accum = 0;
+  slideAnim.phase = SlideAnim::Phase::Dragging;
   return true;
 }
 
-// Шаг анимации перехода. Возвращает true, пока кадр ещё едет.
-bool carouselStep() {
-  if (carousel.phase != CarouselAnim::Phase::Moving) return false;
-  const uint32_t now = millis();
-  const uint32_t dt = now - carousel.moveStart;
-  const int32_t target = carousel.dir > 0 ? -SCREEN_WIDTH : SCREEN_WIDTH;
-  if (dt >= CAROUSEL_MOVE_MS) {
-    carousel.offset = target;
-  } else {
-    // ease-in-out: трогается мягко и так же мягко встаёт на место. Линейный
-    // проезд на 360 px читается как рывок в начале и удар в конце.
-    const float t = (float)dt / (float)CAROUSEL_MOVE_MS;
-    const float k = t < 0.5f ? 2.0f * t * t
-                             : 1.0f - 2.0f * (1.0f - t) * (1.0f - t);
-    carousel.offset = (int32_t)lroundf((float)target * k);
-  }
-
-  if (carousel.offset == target) {
-    // Доехали. Меняем спрайты местами: приезжавший экран становится передним,
-    // и обычный путь снова работает без швов.
-    ui::swap_canvases();
-    carousel.offset = 0;
-    carouselDraw();          // показать новый экран целиком
-    // В заднем спрайте остался кадр, с которого уехали: обратный свайп покажет
-    // его без подготовки. Свежесть отсчитываем отсюда.
-    // Экраны с побочными эффектами входа кэшировать нельзя: повторный вход в
-    // Drag обязан снова вызвать drag_begin().
-    carousel.backScreen = carousel.from;
-    carousel.backValid = !screenHasEntryEffects(carousel.from);
-    carousel.backAt = now;
-    // Кэши описывают задний экран, только если его перерисовывали. При
-    // попадании в кэш они относятся к уехавшему экрану, который стал задним,
-    // поэтому кэши сбрасываются, чтобы передний перерисовался.
-    if (!carousel.backDrawn) resetDrawCaches();
-    carousel.backDrawn = false;
-    carousel.phase = CarouselAnim::Phase::Idle;
+// Начать перетаскивание карусели в сторону dir (+1 — следующий экран
+// приезжает справа, -1 — слева). Возвращает false, если жест карусели не
+// положен: крутится только карусель (Dash, Trip, Drag, Diag, Nav), модальные
+// экраны и About остаются на месте.
+bool carouselStartDrag(int dir) {
+  const ui::Id from = screen();
+  if (!screenAvailable(from) || !ui::screen_for(from).inCarousel()) return false;
+  const ui::Id to = carouselMainScreen(from, dir > 0);
+  if (to == from || !screenAvailable(to) || !ui::screen_for(to).inCarousel())
     return false;
-  }
-
-  // Кадр выводим только при заметном сдвиге, а не каждый такт: два обрезанных
-  // вывода стоят ~18 мс, и на такте 2 мс это съело бы всю UI-задачу.
-  if (carousel.offset != carousel.lastDrawn) {
-    carousel.lastDrawn = carousel.offset;
-    carouselDraw();
-  }
-  return true;
+  return slideStartDrag(to, false, dir);
 }
 
-// Нарисовать кадр одного экрана в текущий спрайт. Анимации карусели нужно
+// Начать вертикальное перетаскивание на модальный экран: dir > 0 — передний
+// кадр едет вверх (палец вверх), dir < 0 — вниз.
+bool modalStartDrag(ui::Id to, int dir) {
+  return slideStartDrag(to, true, dir);
+}
+
+// Отпустили палец: решаем, переходит кадр к соседу или возвращается, и
+// запускаем пружину с сохранённой скоростью пальца. Порог — треть оси экрана
+// или бросок от 0.6 оси в секунду в нужную сторону.
+void slideReleaseDrag(uint32_t now) {
+  if (slideAnim.phase != SlideAnim::Phase::Dragging) return;
+  const float axisLen =
+      (float)(slideAnim.vertical ? SCREEN_HEIGHT : SCREEN_WIDTH);
+  const float targetPx = slideAnim.dir > 0 ? -axisLen : axisLen;
+  float progress = slideAnim.spring.x / targetPx;
+  if (progress < 0) progress = 0;
+  if (progress > 1) progress = 1;
+  const float along = slideAnim.dir > 0 ? -slideAnim.spring.v : slideAnim.spring.v;
+  const float flick = SLIDE_FLICK_AXIS * axisLen;
+  const bool commit = along > flick ||
+                      (progress > SLIDE_SWIPE_FRAC && along > -flick);
+  slideAnim.spring.target = commit ? targetPx : 0.0f;
+  slideAnim.stepAt = now;
+  slideAnim.accum = 0;
+  slideAnim.phase = SlideAnim::Phase::Settling;
+  navInput.lastClick = now;
+  SD_LOG("[UI] %s drag dir=%d offset=%d v=%.0f -> %s\n",
+         slideAnim.vertical ? "modal" : "carousel", slideAnim.dir,
+         (int)slideAnim.offset, along, commit ? "next" : "back");
+}
+
+// Довести перетаскивание или пружину на такте UI. Пока фаза не Idle, обычная
+// отрисовка экрана не идёт: на панель выводится сдвинутый кадр.
+void slideUpdate(uint32_t now) {
+  if (slideAnim.phase == SlideAnim::Phase::Idle) return;
+
+  if (slideAnim.phase == SlideAnim::Phase::Settling) {
+    static const SpringK k = makeSpringK(SLIDE_RESPONSE, SLIDE_DAMPING);
+    float dt = (now - slideAnim.stepAt) / 1000.0f;
+    slideAnim.stepAt = now;
+    if (dt < 0) dt = 0;
+    slideAnim.accum += dt;
+    if (slideAnim.accum > 0.1f) slideAnim.accum = 0.1f;
+    int steps = (int)(slideAnim.accum * 60.0f);
+    slideAnim.accum -= (float)steps / 60.0f;
+    for (int i = 0; i < steps; i++) springStep(slideAnim.spring, k);
+    if (fabsf(slideAnim.spring.x - slideAnim.spring.target) <= SLIDE_SNAP_PX &&
+        fabsf(slideAnim.spring.v) <= SLIDE_SNAP_V) {
+      slideAnim.spring.x = slideAnim.spring.target;
+      slideAnim.spring.v = 0;
+    }
+    slideAnim.offset = (int32_t)lroundf(slideAnim.spring.x);
+
+    if (slideAnim.spring.x == slideAnim.spring.target) {
+      const bool committed = slideAnim.spring.target != 0.0f;
+      const ui::Id from = slideAnim.from;
+      const uint32_t doneAt = millis();
+      slideAnim.spring = Spring{};
+      slideAnim.offset = 0;
+      slideAnim.lastDrawn = 0;
+      slideAnim.phase = SlideAnim::Phase::Idle;
+      if (committed) {
+        // Доехали. Меняем спрайты местами: приезжавший экран становится
+        // передним, и обычный путь снова работает без швов.
+        ui::swap_canvases();
+        slideDraw();          // показать новый экран целиком
+        // В заднем спрайте остался кадр, с которого уехали: обратный жест
+        // покажет его без подготовки. Свежесть отсчитываем отсюда.
+        // Экраны с побочными эффектами входа кэшировать нельзя: повторный вход
+        // в Drag обязан снова вызвать drag_begin().
+        slideAnim.backScreen = from;
+        slideAnim.backValid = !screenHasEntryEffects(from);
+        slideAnim.backAt = doneAt;
+        // Кэши описывают задний экран, только если его перерисовывали. При
+        // попадании в кэш они относятся к уехавшему экрану, который стал
+        // задним, поэтому кэши сбрасываются, чтобы передний перерисовался.
+        if (!slideAnim.backDrawn) resetDrawCaches();
+      } else {
+        // Отмена: возвращаем состояние экрана, с которого начинали жест, и
+        // перерисовываем передний кадр с чистых кэшей.
+        applyScreenState(from, false);
+        resetDrawCaches();
+        slideDraw();
+      }
+      slideAnim.backDrawn = false;
+      return;
+    }
+  }
+
+  // Кадр выводим только при изменении смещения, а не каждый такт: вывод
+  // полного экрана по QSPI стоит ~18 мс, и на такте 2 мс это съело бы всю
+  // UI-задачу.
+  if (slideAnim.offset != slideAnim.lastDrawn) {
+    slideAnim.lastDrawn = slideAnim.offset;
+    slideDraw();
+  }
+}
+
+// Нарисовать кадр одного экрана в текущий спрайт. Анимации перехода нужно
 // нарисовать второй экран заранее, в задний спрайт, ещё до начала движения.
 // Побочных эффектов входа здесь больше нет: их выполняет enter() при переходе.
 // tick() вызывается, потому что экран рисует не «живое состояние», а свою view:
@@ -593,9 +735,9 @@ void drawScreenFrame(ui::Id s) {
   scr.frame(frame);
 }
 
-// Побочные эффекты перехода и сброс кэшей — без отрисовки: анимация карусели
-// применяет состояние отдельно от рисования кадра, а вход на экран (drag_begin,
-// режимы ELM) выполняется один раз и в известном порядке.
+// Побочные эффекты перехода и сброс кэшей — без отрисовки: переход с
+// перетаскиванием применяет состояние отдельно от рисования кадра, а вход на
+// экран (drag_begin, режимы ELM) выполняется один раз и в известном порядке.
 // Порядок важен: leave(prev) → enter(next) → подготовка кадра. Иначе
 // drag_cancel() снял бы режим race уже после того, как Diag его включил.
 void applyScreenState(ui::Id next, bool resetCaches) {
@@ -607,7 +749,7 @@ void applyScreenState(ui::Id next, bool resetCaches) {
   screenState.cur = next;
   // Серия двойного тапа живёт внутри одного экрана: тап, которым ушли с Drag,
   // не должен «доклеиться» к тапу на About или ELM.
-  touch.lastTapAt = 0;
+  navInput.lastTapAt = 0;
 
   ui::screen_for(prev).leave(next);
   ui::screen_for(next).enter(prev);
@@ -616,16 +758,21 @@ void applyScreenState(ui::Id next, bool resetCaches) {
   resetDrawCaches();
 }
 
-// Сбросить анимацию, если она шла: спрайты и состояние экрана должны совпадать.
-void carouselCancel() {
-  carousel.phase = CarouselAnim::Phase::Idle;
-  carousel.offset = 0;
-  carousel.lastDrawn = 0;
+// Сбросить перетаскивание или пружину, если они шли: спрайты и состояние
+// экрана должны совпадать.
+void slideCancel() {
+  slideAnim.phase = SlideAnim::Phase::Idle;
+  slideAnim.vertical = false;
+  slideAnim.spring = Spring{};
+  slideAnim.offset = 0;
+  slideAnim.lastDrawn = 0;
+  slideAnim.accum = 0;
+  slideAnim.backDrawn = false;
 }
 
 void switchScreen(ui::Id next) {
   if (screen() == next || !screenAvailable(next)) return;
-  carouselCancel();
+  slideCancel();
   applyScreenState(next, true);
   drawScreenFrame(screen());
 }
@@ -645,9 +792,9 @@ static_assert(sizeof(kScreens) / sizeof(kScreens[0]) == (size_t)Id::Count,
 
 // --- Такт UI-задачи --------------------------------------------------------
 // Публичный фасад include/ui.h — пять обёрток внизу файла. Сами тела живут
-// здесь, внутри ui::internal: такт UI обращается к общему состоянию (cur, touch,
-// карусель, кэши экранов) без квалификации, а наружу торчат только имена из
-// заголовка.
+// здесь, внутри ui::internal: такт UI обращается к общему состоянию (cur,
+// finger, карусель, кэши экранов) без квалификации, а наружу торчат только
+// имена из заголовка.
 
 // Выделить спрайт и сбросить экраны, чтобы первый же кадр собрался с нуля.
 static void initUi() {
@@ -655,6 +802,7 @@ static void initUi() {
   apply_rotation();  // первый кадр рисуется в нужной ориентации
   apply_brightness();  // сохранённая в NVS яркость подсветки
   ui::compositor_init();
+  ui::finger_reset();
 
   cur = {};
   ui::drop_frame();
@@ -831,11 +979,11 @@ static void loopUi() {
   }
 #endif
 
-  // Анимация карусели: пока кадр едет, обычная отрисовка экрана не нужна — на
-  // панель уходят две видимые половины спрайтов. Данные продолжают копиться,
-  // поэтому после фиксации экран актуален.
-  if (carousel.phase != CarouselAnim::Phase::Idle) {
-    carouselStep();
+  // Переход с перетаскиванием: пока кадр ведут пальцем или доводит пружина,
+  // обычная отрисовка экрана не нужна — на панель уходят две видимые половины
+  // спрайтов. Данные продолжают копиться, поэтому после фиксации экран актуален.
+  if (slideAnim.phase != SlideAnim::Phase::Idle) {
+    slideUpdate(now);
     perf_add(PERF_UI_DRAW, micros() - t);
     return;
   }

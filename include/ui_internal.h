@@ -6,6 +6,7 @@
 // отрисовки между собой:
 //
 //   ui.cpp         — такт UI-задачи: снимок, ввод, карусель, таблица экранов;
+//   ui_finger.cpp  — слой жестов: палец, скорость, направление, владелец жеста;
 //   ui_common.cpp  — общие примитивы: дуга RPM, сегменты, маски, нижний блок,
 //                    индикатор «идёт попытка», заголовки и подписи экранов;
 //   ui_<экран>.cpp — один экран целиком: его view, differ, paint и класс.
@@ -20,6 +21,7 @@
 #include <LovyanGFX.hpp>
 
 #include "blelink.h"
+#include "ui_finger.h"
 #include "ui_screen.h"
 #include "vehicle_state.h"
 
@@ -83,26 +85,9 @@ constexpr int SPEED_GAUGE_MAX = 99;
 // экраны; публикует снимок производитель через vehicle_publish().
 extern VehicleSample cur;
 
-// Конечный автомат тача. Свайп определяется, пока палец ещё на экране (маленькая
-// задержка); тап формируется только при отпускании и смещении менее 24 px.
-struct TouchInput {
-  bool pressed = false;
-  bool swipeHandled = false;
-  int32_t x = 0;
-  int32_t y = 0;
-  int32_t startX = 0;
-  int32_t startY = 0;
-  uint32_t startedAt = 0;
-  uint32_t lastClick = 0;   // защита от повторного свайпа/тапа/кнопки
-  uint32_t lastTapAt = 0;   // для двойного тапа: сброс замера на Drag
-};
-extern TouchInput touch;
-
-// Порог жеста: свайп — от 60 px по одной оси и вдвое больше, чем по другой;
-// тап — смещение меньше 24 px и удержание меньше 800 мс.
-constexpr int SWIPE_MIN_PX = 60;
-constexpr int SWIPE_RATIO = 2;
-constexpr int TAP_MAX_SHIFT = 24;
+// Состояние пальца и жеста живёт в ui_finger.cpp (extern Finger finger из
+// ui_finger.h): свайп определяется, пока палец ещё на экране, тап — при
+// отпускании, удержание экран проверяет сам по finger.down/x0/t0.
 
 // Текущий экран. Менять только через switchScreen() (ui.cpp), читать — так:
 // случайное присваивание «на месте» разъехалось бы с отрисовкой и сбросом кэшей.
