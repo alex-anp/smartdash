@@ -24,6 +24,7 @@
 #include "sim.h"
 #include "snowflake_icon.h"
 #include "temp_icon.h"
+#include "ui_aa.h"
 #include "ui_compositor.h"
 
 namespace ui {
@@ -269,25 +270,41 @@ void draw_rpm_scale() {
   // Статичная геометрия шкалы. Рисуется один раз в спрайт и больше не трогается:
   // draw_rpm() работает только с внешними радиусами 160..176.
   //
-  // Тонкая опорная дуга внутри дуги индикатора.
-  d.fillArc(SCREEN_CENTER_X, SCREEN_CENTER_Y, RPM_SCALE_R_OUT, RPM_SCALE_R_OUT - 1,
-            RPM_ARC_START, RPM_ARC_START + RPM_ARC_SWEEP, RPM_SCALE_COLOR);
+  // Тонкая опорная дуга внутри дуги индикатора и риски каждые 1000 об/мин.
+  // При прямом буфере края сглажены; без него — обычные примитивы LovyanGFX.
+  const float tickHalf = RPM_SCALE_TICK_PX * 0.5f;
+  if (ui::aa::ready()) {
+    ui::aa::ringSector(SCREEN_CENTER_X, SCREEN_CENTER_Y,
+                       RPM_SCALE_R_OUT - 1.5f, RPM_SCALE_R_OUT + 0.5f,
+                       RPM_ARC_START, RPM_ARC_START + RPM_ARC_SWEEP,
+                       RPM_SCALE_COLOR);
+    for (int rpm = 0; rpm <= gSettings.rpmMax; rpm += 1000) {
+      const float a = rpm_angle(rpm) * (float)M_PI / 180.0f;
+      const float ca = cosf(a), sa = sinf(a);
+      ui::aa::line(SCREEN_CENTER_X + ca * (float)RPM_SCALE_R_OUT,
+                   SCREEN_CENTER_Y + sa * (float)RPM_SCALE_R_OUT,
+                   SCREEN_CENTER_X + ca * (float)RPM_SCALE_R_IN,
+                   SCREEN_CENTER_Y + sa * (float)RPM_SCALE_R_IN,
+                   tickHalf, RPM_SCALE_COLOR);
+    }
+  } else {
+    d.fillArc(SCREEN_CENTER_X, SCREEN_CENTER_Y, RPM_SCALE_R_OUT, RPM_SCALE_R_OUT - 1,
+              RPM_ARC_START, RPM_ARC_START + RPM_ARC_SWEEP, RPM_SCALE_COLOR);
+    for (int rpm = 0; rpm <= gSettings.rpmMax; rpm += 1000) {
+      float a = rpm_angle(rpm) * (float)M_PI / 180.0f;
+      float ca = cosf(a), sa = sinf(a);
+      float nx = -sa, ny = ca;
+      int x1 = SCREEN_CENTER_X + (int)(ca * RPM_SCALE_R_OUT);
+      int y1 = SCREEN_CENTER_Y + (int)(sa * RPM_SCALE_R_OUT);
+      int x2 = SCREEN_CENTER_X + (int)(ca * RPM_SCALE_R_IN);
+      int y2 = SCREEN_CENTER_Y + (int)(sa * RPM_SCALE_R_IN);
 
-  // Одна тонкая риска на каждые 1000 об/мин, полностью отделена от внешней дуги.
-  for (int rpm = 0; rpm <= gSettings.rpmMax; rpm += 1000) {
-    float a = rpm_angle(rpm) * (float)M_PI / 180.0f;
-    float ca = cosf(a), sa = sinf(a);
-    float nx = -sa, ny = ca;
-    int x1 = SCREEN_CENTER_X + (int)(ca * RPM_SCALE_R_OUT);
-    int y1 = SCREEN_CENTER_Y + (int)(sa * RPM_SCALE_R_OUT);
-    int x2 = SCREEN_CENTER_X + (int)(ca * RPM_SCALE_R_IN);
-    int y2 = SCREEN_CENTER_Y + (int)(sa * RPM_SCALE_R_IN);
-
-    int half = RPM_SCALE_TICK_PX / 2;
-    for (int off = -half; off < RPM_SCALE_TICK_PX - half; off++) {
-      int ox = (int)(nx * off);
-      int oy = (int)(ny * off);
-      d.drawLine(x1 + ox, y1 + oy, x2 + ox, y2 + oy, RPM_SCALE_COLOR);
+      int half = RPM_SCALE_TICK_PX / 2;
+      for (int off = -half; off < RPM_SCALE_TICK_PX - half; off++) {
+        int ox = (int)(nx * off);
+        int oy = (int)(ny * off);
+        d.drawLine(x1 + ox, y1 + oy, x2 + ox, y2 + oy, RPM_SCALE_COLOR);
+      }
     }
   }
 
@@ -356,6 +373,7 @@ static void getRpmZones(RpmZone zones[3]) {
 }
 
 // Залить один интервал дуги и пометить только его границы как грязные.
+// Используется в аварийном пути без буфера спрайта (тогда сглаживания нет).
 static void fillArcRange(int rpmFrom, int rpmTo, uint16_t color) {
   rpmFrom = constrain(rpmFrom, 0, gSettings.rpmMax);
   rpmTo = constrain(rpmTo, 0, gSettings.rpmMax);
@@ -397,9 +415,151 @@ static void rpmMarkerAngles(int rpm, float& from, float& to) {
   to = min(a + half, RPM_ARC_START + RPM_ARC_SWEEP);
 }
 
-// Красная полоска на горящем конце заливки. Выходит за оба края дуги, но не
-// выходит за пределы шкалы. Рисуется и на нуле.
-static void drawRpmMarker(int rpm) {
+// Геометрические границы колец со сглаживанием. Растр fillArc захватывает
+// радиус r ± 0.5 px, поэтому кольцо rOut..rIn занимает [rIn-0.5, rOut+0.5].
+// Внутренний край указателя отставлен от шкалы на её мягкий край (опорная дуга
+// и риски доходят покрытием до r≈151.5): перерисовка дуги не должна затирать
+// статичную шкалу. Наружный край так же не доходит до внешнего круга, полоса
+// которого (178.5..179.5) рисуется один раз в статике.
+constexpr float RPM_ARC_R_IN_EDGE = RPM_ARC_R_IN - 0.5f;
+constexpr float RPM_ARC_R_OUT_EDGE = RPM_ARC_R_OUT + 0.5f;
+constexpr float RPM_MARKER_R_IN_EDGE = RPM_MARKER_R_IN + 1.0f;
+constexpr float RPM_MARKER_R_OUT_EDGE = RPM_MARKER_R_OUT;
+constexpr float RPM_PAINT_R_MIN = RPM_MARKER_R_IN_EDGE - 0.5f;
+constexpr float RPM_PAINT_R_MAX = RPM_MARKER_R_OUT_EDGE;
+constexpr float RPM_PAINT_PAD_DEG = 2.0f;
+
+static inline float radialCoverage(float d, float rIn, float rOut) {
+  float a = d - rIn + 0.5f;
+  if (a < 0.0f) a = 0.0f;
+  else if (a > 1.0f) a = 1.0f;
+  float b = rOut - d + 0.5f;
+  if (b < 0.0f) b = 0.0f;
+  else if (b > 1.0f) b = 1.0f;
+  return a < b ? a : b;
+}
+
+// Прямоугольник, покрывающий перерисовываемый угловой участок кольца с
+// указателем. Обе границы радиусов берутся в выборку: у узкого сектора
+// внутренняя дуга может выходить за габарит наружной.
+static void rpmWindowBounds(float fromDeg, float toDeg, int& x0, int& y0,
+                            int& x1, int& y1) {
+  const float sweep = toDeg - fromDeg;
+  const int steps = max(1, (int)ceilf(sweep / 1.5f));
+  float minX = (float)SCREEN_CENTER_X, maxX = minX;
+  float minY = (float)SCREEN_CENTER_Y, maxY = minY;
+  for (int i = 0; i <= steps; ++i) {
+    const float a = (fromDeg + sweep * (float)i / (float)steps) *
+                    (float)M_PI / 180.0f;
+    const float ca = cosf(a), sa = sinf(a);
+    for (float r : {RPM_PAINT_R_MIN, RPM_PAINT_R_MAX}) {
+      const float px = SCREEN_CENTER_X + ca * r;
+      const float py = SCREEN_CENTER_Y + sa * r;
+      if (px < minX) minX = px;
+      if (px > maxX) maxX = px;
+      if (py < minY) minY = py;
+      if (py > maxY) maxY = py;
+    }
+  }
+  x0 = (int)floorf(minX - 2.0f);
+  y0 = (int)floorf(minY - 2.0f);
+  x1 = (int)ceilf(maxX + 2.0f);
+  y1 = (int)ceilf(maxY + 2.0f);
+  if (x0 < 0) x0 = 0;
+  if (y0 < 0) y0 = 0;
+  if (x1 >= SCREEN_WIDTH) x1 = SCREEN_WIDTH - 1;
+  if (y1 >= SCREEN_HEIGHT) y1 = SCREEN_HEIGHT - 1;
+}
+
+// Перерисовать участок дуги заново из состояния: фон (чёрный), дуга цветами
+// зон (неактивная часть приглушена, активная — до текущих оборотов) и красный
+// указатель. Пиксель в окне сразу получает итоговый цвет, поэтому на стыках
+// соседних участков и на краях зон нет двойного смешивания и швов.
+static void paintRpmWindow(float fromDeg, float toDeg, int rpm, bool withMarker) {
+  uint16_t* buf = ui::target_buffer();
+  if (!buf) return;
+  rpm = constrain(rpm, 0, gSettings.rpmMax);
+  RpmZone zones[3];
+  getRpmZones(zones);
+  const float aStart = RPM_ARC_START;
+  const float aEnd = RPM_ARC_START + RPM_ARC_SWEEP;
+  const float aActive = rpm_angle(rpm);
+  const float actSweep = aActive - aStart;
+  const float relB0 = rpm_angle(rpm_zone_mid()) - aStart;
+  const float relB1 = rpm_angle(gSettings.rpmRed) - aStart;
+  float mFrom = 0.0f, mTo = 0.0f;
+  if (withMarker) rpmMarkerAngles(rpm, mFrom, mTo);
+  const bool marker = withMarker && mTo > mFrom;
+
+  ui::aa::Sector winSec;
+  winSec.set(fromDeg, toDeg);
+  ui::aa::Sector wholeSec;
+  wholeSec.set(aStart, aEnd);
+  ui::aa::Sector activeSec;
+  if (actSweep > 0.01f && actSweep < RPM_ARC_SWEEP - 0.01f)
+    activeSec.set(aStart, aActive);
+  ui::aa::Sector markerSec;
+  if (marker) markerSec.set(mFrom, mTo);
+
+  int x0, y0, x1, y1;
+  rpmWindowBounds(fromDeg, toDeg, x0, y0, x1, y1);
+  const float rMin2 = RPM_PAINT_R_MIN * RPM_PAINT_R_MIN;
+  const float rMax2 = RPM_PAINT_R_MAX * RPM_PAINT_R_MAX;
+
+  for (int y = y0; y <= y1; ++y) {
+    const float dy = (float)(y - SCREEN_CENTER_Y);
+    uint16_t* row = buf + y * SCREEN_WIDTH;
+    for (int x = x0; x <= x1; ++x) {
+      const float dx = (float)(x - SCREEN_CENTER_X);
+      const float d2 = dx * dx + dy * dy;
+      if (d2 < rMin2 || d2 > rMax2) continue;
+      if (winSec.coverage(dx, dy) <= 0.0f) continue;
+      const float d = sqrtf(d2);
+      uint16_t out = 0;  // чёрный фон под дугой
+
+      const float arcRad = radialCoverage(d, RPM_ARC_R_IN_EDGE, RPM_ARC_R_OUT_EDGE);
+      if (arcRad > 0.0f) {
+        const float whole = wholeSec.coverage(dx, dy);
+        if (whole > 0.0f) {
+          float frac = 0.0f;
+          if (actSweep >= RPM_ARC_SWEEP - 0.01f) {
+            frac = 1.0f;
+          } else if (actSweep > 0.01f) {
+            frac = activeSec.coverage(dx, dy) / whole;
+            if (frac > 1.0f) frac = 1.0f;
+          }
+          float rel = atan2f(dy, dx) * 57.2957795f - aStart;
+          if (rel < 0.0f) rel += 360.0f;
+          if (rel >= 360.0f) rel -= 360.0f;
+          const int zi = rel < relB0 ? 0 : (rel < relB1 ? 1 : 2);
+          const int mix = (int)(frac * 32.0f + 0.5f);
+          const uint16_t col = ui::aa::blend565(zones[zi].bgColor, zones[zi].color, mix);
+          int ca = (int)(arcRad * whole * 32.0f + 0.5f);
+          if (ca > 32) ca = 32;
+          out = ui::aa::blend565(0, col, ca);
+        }
+      }
+
+      if (marker) {
+        const float markRad =
+            radialCoverage(d, RPM_MARKER_R_IN_EDGE, RPM_MARKER_R_OUT_EDGE);
+        if (markRad > 0.0f) {
+          const float wc = markerSec.coverage(dx, dy);
+          if (wc > 0.0f) {
+            int ma = (int)(markRad * wc * 32.0f + 0.5f);
+            if (ma > 32) ma = 32;
+            out = ui::aa::blend565(out, RPM_MARKER_COLOR, ma);
+          }
+        }
+      }
+
+      row[x] = (uint16_t)((out >> 8) | (out << 8));
+    }
+  }
+}
+
+// Красная полоска на горящем конце заливки (аварийный путь без сглаживания).
+static void drawRpmMarkerLegacy(int rpm) {
   rpm = constrain(rpm, 0, gSettings.rpmMax);
   float a0, a1;
   rpmMarkerAngles(rpm, a0, a1);
@@ -409,9 +569,8 @@ static void drawRpmMarker(int rpm) {
   markArcDirty(a0, a1);
 }
 
-// Стереть предыдущую полоску: середина возвращается цвету зоны (до указателя
-// была заливка, после — приглушённая подложка), выступы вне дуги — чёрному фону.
-static void eraseRpmMarker(int rpm) {
+// Стереть предыдущую полоску (аварийный путь без сглаживания).
+static void eraseRpmMarkerLegacy(int rpm) {
   rpm = constrain(rpm, 0, gSettings.rpmMax);
   float a0, a1;
   rpmMarkerAngles(rpm, a0, a1);
@@ -429,22 +588,42 @@ static void eraseRpmMarker(int rpm) {
 // Полная перерисовка дуги (после смены экрана/статики).
 void draw_rpm(int rpm) {
   rpm = constrain(rpm, 0, gSettings.rpmMax);
+  if (ui::target_buffer()) {
+    const float a0 = RPM_ARC_START - RPM_PAINT_PAD_DEG;
+    const float a1 = RPM_ARC_START + RPM_ARC_SWEEP + RPM_PAINT_PAD_DEG;
+    paintRpmWindow(a0, a1, rpm, true);
+    markArcDirty(RPM_ARC_START, RPM_ARC_START + RPM_ARC_SWEEP);
+    return;
+  }
   draw_arc_bg();
   drawRpmColorRange(0, rpm);
-  drawRpmMarker(rpm);
+  drawRpmMarkerLegacy(rpm);
 }
 
-// Инкрементальное обновление: при росте заливаем только новый участок активным
-// цветом зоны, при падении возвращаем убранный в приглушённый цвет. Указатель
-// переносим на новый конец заливки.
+// Инкрементальное обновление: перерисовывается только участок между старым и
+// новым концом заливки и оба положения указателя.
 void update_rpm(int oldRpm, int newRpm) {
   oldRpm = constrain(oldRpm, 0, gSettings.rpmMax);
   newRpm = constrain(newRpm, 0, gSettings.rpmMax);
   if (newRpm == oldRpm) return;
-  eraseRpmMarker(oldRpm);
-  if (newRpm < oldRpm) drawRpmBgRange(newRpm, oldRpm);
-  else drawRpmColorRange(oldRpm, newRpm);
-  drawRpmMarker(newRpm);
+  if (!ui::target_buffer()) {
+    eraseRpmMarkerLegacy(oldRpm);
+    if (newRpm < oldRpm) drawRpmBgRange(newRpm, oldRpm);
+    else drawRpmColorRange(oldRpm, newRpm);
+    drawRpmMarkerLegacy(newRpm);
+    return;
+  }
+  float oa0, oa1, na0, na1;
+  rpmMarkerAngles(oldRpm, oa0, oa1);
+  rpmMarkerAngles(newRpm, na0, na1);
+  const float oAct = rpm_angle(oldRpm);
+  const float nAct = rpm_angle(newRpm);
+  float lo = min(min(oa0, na0), min(oAct, nAct));
+  float hi = max(max(oa1, na1), max(oAct, nAct));
+  lo -= RPM_PAINT_PAD_DEG;
+  hi += RPM_PAINT_PAD_DEG;
+  paintRpmWindow(lo, hi, newRpm, true);
+  markArcDirty(lo, hi);
 }
 
 // Семисегментная цифра из скруглённых прямоугольников. Битовые маски — классическая
