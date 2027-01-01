@@ -402,6 +402,8 @@ bool nav_bg_debug_submit(const uint8_t* data, size_t len, int w, int h) {
   return true;
 }
 
+bool nav_bg_busy() { return decodeBusy || completedPending; }
+
 void nav_bg_abort_rx(const char* why) {
   if (rxActive) finishRx(false, why);
 }

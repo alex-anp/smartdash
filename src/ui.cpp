@@ -23,6 +23,7 @@
 #include "nav.h"
 #include "nav_bg.h"
 #include "nav_map.h"
+#include "ota.h"
 #include "perf.h"
 #include "settings.h"
 #include "sim.h"
@@ -294,9 +295,9 @@ constexpr float SLIDE_SNAP_V = 7.0f;
 // видны значения с момента съёмки, а они успевают устареть.
 constexpr uint32_t SLIDE_CACHE_MS = 1500;
 
-// Экран About показывает только данные устройства и кнопку WEB; настройки
-// правятся в веб-форме. web_loop() выставляет флаг, ui_loop() инвалидирует
-// экраны и перерисовывает кадр.
+// Экран About показывает данные устройства, состояние карты и кнопки WEB и
+// прошивки; настройки правятся в веб-форме. web_loop() выставляет флаг,
+// ui_loop() инвалидирует экраны и перерисовывает кадр.
 bool settingsRedrawPending = false;
 int appliedRotation = -1;  // уже применённый к панели поворот, градусы
 int appliedBrightness = -1;  // уже применённая к подсветке яркость, проценты
@@ -319,7 +320,7 @@ void apply_brightness() {
 }
 
 // Тап-зоны: на ELM — Scan/список, на Phone — Connect/Disconnect, на About —
-// только кнопка WEB. Дашборд, Nav, Drag и Diag тапы игнорируют: навигация
+// кнопки WEB и прошивки. Дашборд, Nav, Drag и Diag тапы игнорируют: навигация
 // свайпом, а случайное касание не должно меняться радио. Листания уведомлений
 // на Nav больше нет: экран показывает одну подсказку навигатора.
 //
@@ -327,6 +328,10 @@ void apply_brightness() {
 // побочные эффекты. Здесь только порядок — модальные экраны первыми, потому что
 // их кнопки могут перекрываться с чужими по координатам.
 void handle_tap(int32_t x, int32_t y) {
+  // Пока кадр едет или доводится пружиной, экран ещё прежний, а переход уже
+  // решён: тап не должен запускать действие уезжающего экрана (на About это
+  // могло бы включить прошивку под зафиксированный уход с экрана).
+  if (slideAnim.phase != SlideAnim::Phase::Idle) return;
   switch (screen()) {
     case ui::Id::About:
       if (SMARTDASH_FEATURE_ABOUT) about_tap(x, y);
@@ -606,6 +611,9 @@ bool slideStartDrag(ui::Id to, bool vertical, int dir) {
   if (slideAnim.phase != SlideAnim::Phase::Idle) return false;
   const ui::Id from = screen();
   if (from == to || !screenAvailable(from) || !screenAvailable(to)) return false;
+  // Пока прошивка записывается, экран About нельзя покидать: экран показывает
+  // прогресс, а сброс и возврат радио после ошибки привязаны к этой задаче.
+  if (from == ui::Id::About && ota_is_busy()) return false;
   if (!ui::slide_ready()) return false;
 
   // Состояние экрана не меняется, пока жест не доведёт кадр до соседа:
@@ -790,6 +798,7 @@ void slideCancel() {
 
 void switchScreen(ui::Id next) {
   if (screen() == next || !screenAvailable(next)) return;
+  if (screen() == ui::Id::About && ota_is_busy()) return;
   slideCancel();
   applyScreenState(next, true);
   drawScreenFrame(screen());
@@ -934,10 +943,16 @@ static void loopUi() {
   // отдаёт строку копией, а подсказка навигатора живёт в этой же задаче.
   // Пакет `NV|` обновляет подсказку, `nav end` её гасит, остальное — в журнал.
 #if SMARTDASH_FEATURE_NAV
-  link_cmds_poll();
+  // Пока прошивка пишется, команды канала не разбираются: иначе оставшиеся в
+  // кольце IMG/SCN команды и чанки заново запустили бы декодер фона или рендер
+  // карты на время стирания флеша. Подсказка при выключенном канале гаснет
+  // как обычно.
+  if (!ota_is_busy()) {
+    link_cmds_poll();
+    nav_map_poll();
+    nav_bg_poll();
+  }
   nav_track();
-  nav_map_poll();
-  nav_bg_poll();
 #endif
 
   t = micros();

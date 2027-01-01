@@ -51,6 +51,10 @@ bool nav_bg_draw(lgfx::LGFX_Device& dst);
 // Размеры кадра передаёт вызывающий: из файла они не разбираются.
 bool nav_bg_debug_submit(const uint8_t* data, size_t len, int w, int h);
 
+// Идёт декодирование или проверенный кадр ещё не отдан декодеру. Пока задача
+// декодера занята, она трогает PSRAM — запись флеша (OTA) ждёт её простоя.
+bool nav_bg_busy();
+
 // Прервать приём текущего кадра (например, началась векторная сцена).
 void nav_bg_abort_rx(const char* why);
 

@@ -193,6 +193,11 @@ static const char* KEY_DRAG_RUN_SEQ = "drag_run_seq";
 
 static SemaphoreHandle_t dragMutex = nullptr;
 static File dragFile;
+// Файл прошивки для OTA: открыт только на время чтения образа, держит карту
+// от размонтирования в storage_loop().
+static const char* FIRMWARE_PATH = "/firmware.bin";
+static File fwFile;
+static volatile bool fwActive = false;
 static uint32_t dragSeq = 0;
 // Отсортированный по имени (то есть по номеру заезда) список файлов каталога
 // /drag. Перечисление каталога с выделением String стоит десятки миллисекунд, а
@@ -283,6 +288,9 @@ static volatile uint32_t logDropped = 0;
 // файл — нет. Без флага выгрузка может прочитать журнал между dequeue и
 // записью и потерять последнюю строку.
 static volatile bool logWriterBusy = false;
+// Момент снятия флага журнала в storage_log_pause(): до него писатель мог
+// принять строку, проверенную до снятия флага.
+static uint32_t logMuteAt = 0;
 
 // Очередь и её хранилище. Память очереди — только внутренняя DRAM и никогда
 // PSRAM: во время записи во флеш (NVS, OTA) кэш отключается, и обращение к
@@ -504,6 +512,11 @@ static void closeFiles() {
     dragFile.close();
     dragFile = File();
   }
+  if (fwFile) {
+    fwFile.close();
+    fwFile = File();
+  }
+  fwActive = false;
 }
 
 // Оба мьютекса (журнал и файл заезда) берутся неблокирующе в одном порядке.
@@ -559,7 +572,9 @@ static bool attachCard() {
   // отложит открытие журнала на SD_OPEN_RETRY_MS.
   elmLog.openRetryAt = 0;
   resetWriteFails();
+#if SMARTDASH_FEATURE_LOG
   ensureLogOpen(elmLog);
+#endif
   // Неудачный open() во время самого монтирования ещё не значит, что карта
   // пропала (файл мог быть занят), — счёт начинаем после него.
   resetWriteFails();
@@ -766,6 +781,9 @@ void storage_loop() {
 
   if (sdReady) {
     if (sdLost) {
+      // Идёт чтение образа прошивки: карту не снимаем, ошибку чтения разберёт
+      // само обновление и закроет файл, тогда следующий такт снимет mount.
+      if (fwActive) return;
       // Писатель мог упереться не в пропажу карты, а в её заполнение или в
       // read-only: тогда mount снимать нельзя (цикл mount/unmount). Точную
       // причину писатель кладёт в sdLastErr; f_getfree — запасной путь, если
@@ -846,6 +864,67 @@ String storage_sd_label() {
     snprintf(buf, sizeof(buf), "%u MB", (unsigned)mb);
   }
   return String(buf);
+}
+
+// Пауза журнала на время записи во флеш: очередь живёт во внутренней DRAM,
+// но файл на карте трогает loggerTask — её работа должна закончиться до
+// первой записи сектора.
+bool storage_log_pause() {
+#if SMARTDASH_FEATURE_LOG
+  const uint32_t now = millis();
+  if (logElmOn) {
+    logElmOn = false;
+    logMuteAt = now;
+  }
+  closeDisabledLogFiles();
+  if (elmLog.open || !elmLog.mutex) return false;
+  if (logWriterBusy) return false;
+  if (elmQueue && uxQueueMessagesWaiting(elmQueue) > 0) return false;
+  // Строка, прошедшая проверку флага до его снятия, могла лечь в очередь
+  // парой микросекунд позже; короткая пауза гарантирует, что писатель уже
+  // закончил и больше ничего не появится.
+  if ((uint32_t)(now - logMuteAt) < 20) return false;
+  return true;
+#else
+  return true;
+#endif
+}
+
+StorageFirmwareInfo storage_firmware_info() {
+  StorageFirmwareInfo info{false, 0};
+  if (!sdReady || sdLost) return info;
+  File f = SD_MMC.open(FIRMWARE_PATH, "r");
+  if (!f) return info;
+  info.size = f.size();
+  f.close();
+  info.present = info.size > 0;
+  return info;
+}
+
+bool storage_firmware_open(size_t expectedSize) {
+  if (!sdReady || sdLost || fwFile) return false;
+  File f = SD_MMC.open(FIRMWARE_PATH, "r");
+  if (!f) return false;
+  if (!expectedSize || f.size() != expectedSize) {
+    f.close();
+    return false;
+  }
+  fwFile = f;
+  fwActive = true;
+  return true;
+}
+
+size_t storage_firmware_read(uint8_t* buf, size_t len) {
+  if (!fwFile || !buf || !len) return 0;
+  return fwFile.read(buf, len);
+}
+
+void storage_firmware_close() {
+  if (fwFile) {
+    fwFile.close();
+    fwFile = File();
+  }
+  fwActive = false;
 }
 
 String storage_get_last_elm() {

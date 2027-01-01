@@ -96,6 +96,24 @@ int storage_reset_reason_code();
 // переживает перезагрузку. CSV заездов от него не зависит.
 void storage_set_log_enabled(bool on);
 
+// Приостановить запись журнала на время записи флеша (обновление прошивки):
+// выключает канал без сохранения в NVS и возвращает true, когда файл закрыт,
+// а очередь и loggerTask пусты. В продуктовой сборке без журнала — сразу true.
+bool storage_log_pause();
+
+// Файл прошивки /firmware.bin на карте: наличие и размер для экрана About.
+struct StorageFirmwareInfo {
+  bool present;
+  size_t size;
+};
+StorageFirmwareInfo storage_firmware_info();
+// Открыть /firmware.bin для потокового чтения на время обновления. Пока файл
+// открыт, storage_loop() не снимает карту; размер сверяется с ожидаемым,
+// чтобы файл не подменили между проверкой и стартом.
+bool storage_firmware_open(size_t expectedSize);
+size_t storage_firmware_read(uint8_t* buf, size_t len);
+void storage_firmware_close();
+
 // Чтение журнала порциями: prev + current без лишней копии в памяти.
 size_t storage_log_size();
 size_t storage_read_log(char* buf, size_t len, size_t offset);

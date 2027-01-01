@@ -46,13 +46,14 @@
    SMARTDASH_VARIANT == SMARTDASH_VARIANT_DEV)
 #define SMARTDASH_FEATURE_ELM (SMARTDASH_FEATURE_DASH)
 
-// About есть во всех вариантах (в том числе в навигаторе — кнопка WEB).
+// About есть во всех вариантах (в том числе в навигаторе — кнопки WEB и прошивки).
 #define SMARTDASH_FEATURE_ABOUT 1
 // Drag есть только вместе с SPORT, поэтому CSV заездов идут за ним.
 #define SMARTDASH_FEATURE_DRAG_LOG (SMARTDASH_FEATURE_SPORT)
-// SD-карта нужна для журнала в dev и для CSV заездов в SPORT/FULL.
-#define SMARTDASH_FEATURE_SD \
-  (SMARTDASH_FEATURE_DRAG_LOG || !SMARTDASH_PRODUCT)
+// SD-карта нужна журналу в dev, CSV заездов в SPORT/FULL и обновлению
+// прошивки с /firmware.bin. Кнопка обновления есть на About во всех
+// вариантах, поэтому карта доступна везде.
+#define SMARTDASH_FEATURE_SD 1
 #define SMARTDASH_FEATURE_LOG (!SMARTDASH_PRODUCT)
 #define SMARTDASH_FEATURE_USB_CLI (!SMARTDASH_PRODUCT)
 #define SMARTDASH_FEATURE_PERF (!SMARTDASH_PRODUCT)

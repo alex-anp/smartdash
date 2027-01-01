@@ -35,6 +35,7 @@
 #include "fuel_model.h"
 #include "nav_bg.h"
 #include "nav_map.h"
+#include "ota.h"
 #include "screenshot.h"
 #include "settings.h"
 #include "sim.h"
@@ -123,6 +124,14 @@ void serial_cli_loop() {
   // Пока идёт бинарная выгрузка кадра, пришедшие команды только мешают потоку:
   // читаем и выбрасываем их, чтобы не испортить сэмплы и контрольную сумму.
   if (screenshot_busy()) {
+    while (Serial.available() > 0) (void)Serial.read();
+    return;
+  }
+
+  // Пока идёт запись прошивки, команды не выполняются: они могут снова поднять
+  // радио, открыть журнал или запустить фоновые задачи, которые OTA остановил.
+  if (ota_is_busy()) {
+    len = 0;
     while (Serial.available() > 0) (void)Serial.read();
     return;
   }

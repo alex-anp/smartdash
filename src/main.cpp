@@ -5,7 +5,7 @@
  * BT:      только BLE (у ESP32-S3 нет Bluetooth Classic)
  * ELM:     совместимый адаптер ELM327, автоподключение к последнему MAC
  * UI:      полноэкранный спрайт в PSRAM, одноразовая анимация, навигация свайпами
- * Настройки: только веб-форма /settings в Wi-Fi AP; на приборе — экран About с кнопкой WEB
+ * Настройки: только веб-форма /settings в Wi-Fi AP; на приборе — экран About с кнопками WEB и прошивки
  *
  * setup() выполняется строго по порядку: NVS -> дисплей -> UI -> AP -> BLE.
  * loop() остаётся лёгким: блокирующая логика BLE живёт в задаче elmTask
@@ -27,6 +27,7 @@
 #include "nav.h"
 #include "nav_bg.h"
 #include "nav_map.h"
+#include "ota.h"
 #include "ui.h"
 #include "perf.h"
 #include "screenshot.h"
@@ -67,6 +68,7 @@ void setup() {
 #endif
   display_init();  // ST77916 + подсветка + CST816S
   ui_init();       // Выделить спрайт и сбросить кэши отрисовки
+  ota_init();      // Обновление прошивки с /firmware.bin; шаги идут в loop()
 #if SMARTDASH_FEATURE_NAV
   nav_bg_init();   // Спрайты фона-карты и задача декодирования JPEG
   nav_map_init();  // Векторная навигационная карта
@@ -118,6 +120,11 @@ void loop() {
 #if SMARTDASH_FEATURE_PERF
   perf_add(PERF_WEB, micros() - t);
 #endif
+
+  // Обновление прошивки: одна порция чтения/записи за такт. Идёт после
+  // web_loop(), чтобы видеть результат остановки точки доступа, и до
+  // storage_loop(), чтобы файл на карте был открыт раньше возможного detach.
+  ota_step();
 
   t = micros();
 #if SMARTDASH_FEATURE_USB_CLI

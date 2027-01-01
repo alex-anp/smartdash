@@ -121,6 +121,10 @@ volatile bool frameReady = false;         // frontBuf хотя бы раз со�
 volatile bool framePending = false;       // новый кадр ещё не забрала UI-задача
 // Какие слоты сейчас читает задача рендера: писатель выбирает другой слот.
 volatile bool renderBusy = false;
+// Задача рендера не спит в ожидании работы: собирает кадр или продолжает
+// двигать позу. В отличие от renderBusy не сбрасывается между кадрами, поэтому
+// UI-задача надёжно видит, что рендер ещё будет трогать PSRAM.
+volatile bool renderWork = false;
 volatile int renderScene = 0, renderBg = 0, renderBd = 0;
 
 // Счётчики задачи рендера за отчётный интервал (PERF): сколько кадров
@@ -986,7 +990,7 @@ constexpr uint8_t NAV_THEME_COUNT = sizeof(kThemes) / sizeof(kThemes[0]);
 // Тема, запрошенная UI-задачей; задача рендера сравнивает её с builtTheme и
 // при расхождении собирает кадр заново. Невалидный индекс — классическая тема.
 volatile uint8_t requestedTheme = 0;
-uint8_t builtTheme = 0xFF;
+volatile uint8_t builtTheme = 0xFF;
 
 const MapTheme& themeFor(uint8_t idx) {
   return kThemes[idx < NAV_THEME_COUNT ? idx : 0];
@@ -1478,6 +1482,7 @@ void renderTask(void*) {
              (frameReady || !haveScene) && (!haveScene || theme == builtTheme);
       if (!idle && haveSnap) {
         renderBusy = true;
+        renderWork = true;
         renderScene = sSlot;
         renderBg = bSlot;
         renderBd = dSlot;
@@ -1485,6 +1490,7 @@ void renderTask(void*) {
       xSemaphoreGive(dataMutex);
     }
     if (idle) {
+      renderWork = false;
       vTaskDelay(pdMS_TO_TICKS(8));
       continue;
     }
@@ -1523,8 +1529,9 @@ void renderTask(void*) {
         xSemaphoreGive(frameMutex);
       }
       renderBusy = false;
-    } else if (!haveScene) {
-      builtVersion = v;
+    } else {
+      renderWork = false;
+      if (!haveScene) builtVersion = v;
     }
     // Уступаем процессор idle-задаче core 0 (сторожевой таймер) и остальным
     // задачам, даже если поза обновляется непрерывно.
@@ -1590,6 +1597,28 @@ bool nav_map_wait_frame(uint32_t timeoutMs) {
     vTaskDelay(pdMS_TO_TICKS(1));
   }
   return framePending;
+}
+
+bool nav_map_busy() {
+  // Признаки занятости и готовность сцены читаем под одним dataMutex: задача
+  // рендера ставит renderBusy/renderWork под ним же, поэтому нельзя увидеть
+  // сцену готовой до того, как станет видна начавшаяся сборка кадра.
+  bool ready = false;
+  bool working = false;
+  if (dataMutex && xSemaphoreTake(dataMutex, portMAX_DELAY) == pdTRUE) {
+    working = renderBusy || renderWork;
+    const SceneData& s = scenes[activeScene];
+    ready = s.ready && s.count >= 2 && s.x && s.y && frontBuf && backBuf &&
+            routeSx && routeSy;
+    xSemaphoreGive(dataMutex);
+  }
+  if (working) return true;
+  // Без готовой сцены задача рендера кадр не собирает и PSRAM не трогает:
+  // поза, пришедшая до первой сцены, не должна держать запись прошивки.
+  if (!ready) return false;
+  // Позу и тему рендер сверяет сам; здесь достаточно признаков, которые
+  // меняет UI-задача. Сглаживание позы отражает renderWork.
+  return stateVersion != builtVersion || requestedTheme != builtTheme;
 }
 
 void nav_map_abort_rx(const char* why) {
