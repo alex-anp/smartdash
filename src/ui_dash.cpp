@@ -16,6 +16,7 @@
 #include "settings.h"
 #include "sim.h"
 #include "storage.h"
+#include "ui_aa.h"
 #include "ui_compositor.h"
 #include "web.h"
 
@@ -54,8 +55,11 @@ bool sweep_done = false;
 void draw_static() {
   auto& d = g();
   d.fillScreen(TFT_BLACK);
-  d.drawCircle(SCREEN_CENTER_X, SCREEN_CENTER_Y, 179, UI_FRAME);
-  draw_arc_bg();
+  if (ui::aa::ready()) {
+    ui::aa::ringFull(SCREEN_CENTER_X, SCREEN_CENTER_Y, 178.5f, 179.5f, UI_FRAME);
+  } else {
+    d.drawCircle(SCREEN_CENTER_X, SCREEN_CENTER_Y, 179, UI_FRAME);
+  }
   draw_rpm_scale();
   // Подпись скорости тем же шрифтом, что и статус ELM (Font2, без масштабирования).
   draw_speed_label(DASH_SPEED_GAUGE, UI_SUBTLE);

@@ -20,6 +20,7 @@
 #include "nav_map.h"
 #include "settings.h"
 #include "storage.h"
+#include "ui_aa.h"
 #include "ui_compositor.h"
 #include "web.h"
 
@@ -364,7 +365,10 @@ void draw_nav_badge(lgfx::LGFX_Device& d, int cx, int cy, const char* const* row
   // бы о живых данных сильнее, чем посеревшая стрелка.
   const uint16_t bg = dim ? UI_FRAME : NAV_BADGE_BG;
   const uint16_t ink = dim ? UI_DIM : NAV_BADGE_INK;
-  d.fillRoundRect(x, y, NAV_BADGE_W, NAV_BADGE_W, NAV_BADGE_R, bg);
+  if (ui::aa::ready())
+    ui::aa::roundRect(x, y, NAV_BADGE_W, NAV_BADGE_W, (float)NAV_BADGE_R, bg);
+  else
+    d.fillRoundRect(x, y, NAV_BADGE_W, NAV_BADGE_W, NAV_BADGE_R, bg);
   if (rows)
     draw_icon_mask(d, cx, cy, NAV_ARROW_W, NAV_ARROW_H, rows, ink);
 }
